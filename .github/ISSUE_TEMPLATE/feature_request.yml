@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for the suggestion! Before filing, check if your request
         overlaps with existing issues or with the
-        [roadmap notes](https://github.com/lyr1cs/rein/blob/master/README.md#recent-releases).
+        [roadmap notes](https://github.com/lyr1cs/rein/blob/master/docs/release-history.md).
 
   - type: textarea
     id: problem

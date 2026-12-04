@@ -23,6 +23,8 @@ surfaces over one local SQLite memory store.
 5. [Algorithms](05-algorithms.md)
 6. [Operations](06-operations.md)
 7. [Security](07-security.md)
+8. [Agent integrations](integrations.md): hooks, proxy, HTTP/SSE, GUI
+9. [Feature reference](feature-reference.md): features, defaults and diagrams in one place
 
 ## References
 

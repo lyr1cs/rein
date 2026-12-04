@@ -829,7 +829,7 @@ fn check_claude_hooks_at(settings_path: &Path) -> DoctorCheck {
             DoctorCategory::Configuration,
             "claude_hooks",
             "Claude Code settings.json is not valid JSON",
-            "fix ~/.claude/settings.json, then add the rein hook entries from the README",
+            "fix ~/.claude/settings.json, then add the rein hook entries from docs/manual/integrations.md (Claude Code hooks)",
         );
     };
     let hooks = root.get("hooks").and_then(|value| value.as_object());
@@ -879,7 +879,7 @@ fn check_claude_hooks_at(settings_path: &Path) -> DoctorCheck {
             DoctorCategory::Configuration,
             "claude_hooks",
             message,
-            "add the PostToolUse / PreCompact / Stop (and optional UserPromptSubmit) `rein hook` entries from the README \"Hook Setup for Claude Code\" section",
+            "add the PostToolUse / PreCompact / Stop (and optional UserPromptSubmit) `rein hook` entries (README \"Agent integrations\"; full settings in docs/manual/integrations.md)",
         );
     }
     let mut message = format!("Claude Code hooks installed: {}", installed.join(", "));

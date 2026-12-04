@@ -270,7 +270,7 @@ The current DXT ships only macOS Apple Silicon binaries. Intel Mac, Linux,
 and Windows users have two alternatives:
 
 1. **Claude Code plugin marketplace** — see the project README's
-   `Install via Claude Code plugin marketplace` section. Requires
+   [Claude Code (plugin marketplace)](../../README.md#claude-code-plugin-marketplace) section. Requires
    `cargo install --git https://github.com/lyr1cs/rein --tag v0.37.0 --locked rein` separately.
 2. **Manual MCP entry** — edit
    `~/Library/Application Support/Claude/claude_desktop_config.json`:

@@ -1179,8 +1179,8 @@ mod tests {
     }
 
     #[test]
-    fn readme_documents_codexsubp_contract() {
-        let readme = include_str!("../../../README.md");
+    fn integrations_doc_documents_codexsubp_contract() {
+        let readme = include_str!("../../../docs/manual/integrations.md");
         assert!(readme.contains("scripts/codexsubp_provider.toml.tmpl"));
         assert!(readme.contains("requires_openai_auth = true"));
         assert!(readme.contains("supports_websockets = false"));

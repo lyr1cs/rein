@@ -383,8 +383,7 @@ no Supermemory, no remote embedding) and emits a `RecallComplete` event. The
 injected context ends with `rein_feedback: request_id=<id> memory_ids=<ids>`
 so the agent can call `rein_feedback` with what it actually used; without
 that feedback the recall is traffic, not a training sample. Register the hook
-in `~/.claude/settings.json` (see the README "Hook Setup for Claude Code"
-section, `timeout` 10 recommended; Claude Code discards the output and lets
+in `~/.claude/settings.json` (see [Integrations → Claude Code hooks](integrations.md#claude-code-hooks), `timeout` 10 recommended; Claude Code discards the output and lets
 the prompt through if the hook exceeds its timeout). `rein doctor` lists the
 installed Claude Code hooks under `claude_hooks`.
 
