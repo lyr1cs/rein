@@ -121,6 +121,7 @@ pub async fn run(config: &ReinConfig, options: DoctorOptions) -> DoctorReport {
     checks.push(check_proxy_auth(config));
     checks.push(check_codex_hooks());
     checks.push(check_claude_hooks());
+    checks.push(check_mcp_clients());
     checks.push(check_codex_mcp_server(config));
     checks.push(check_gui_runtime(config));
     checks.push(check_mcp_session_store(config));
@@ -795,6 +796,119 @@ fn check_mcp_session_store_at(path: &Path) -> DoctorCheck {
     }
 }
 
+fn check_mcp_clients() -> DoctorCheck {
+    let Some(home) = crate::init::user_home() else {
+        return ok_in(
+            DoctorCategory::Configuration,
+            "mcp_clients",
+            "HOME not set; skipping MCP client checks",
+        );
+    };
+    check_mcp_clients_in(
+        &crate::init::known_mcp_clients(&home),
+        &crate::init::command_resolves,
+    )
+}
+
+/// Which MCP clients have a `rein` entry, and whether each entry's command
+/// can actually be started. Codex has its own deeper check
+/// (`codex_mcp_server`), so it is skipped here.
+fn check_mcp_clients_in(
+    clients: &[crate::init::McpClient],
+    command_resolves: &dyn Fn(&str) -> bool,
+) -> DoctorCheck {
+    use crate::init::{rein_entry_command, ClientShape};
+    let mut configured: Vec<String> = Vec::new();
+    let mut without_rein: Vec<String> = Vec::new();
+    let mut bare_gui = Vec::new();
+    let mut unverified = Vec::new();
+    let mut problems = Vec::new();
+    let cursor_has_rein = clients.iter().any(|c| {
+        c.id == "cursor" && c.path.exists() && matches!(rein_entry_command(c), Ok(Some(_)))
+    });
+    for client in clients {
+        if client.shape == ClientShape::CodexToml || !client.path.exists() {
+            continue;
+        }
+        match rein_entry_command(client) {
+            Err(e) => problems.push(format!(
+                "{}: cannot read {} ({e})",
+                client.name,
+                client.path.display()
+            )),
+            Ok(None)
+                if client.shape == ClientShape::GrokToml
+                    && cursor_has_rein
+                    && crate::init::grok_imports_cursor(&client.path) =>
+            {
+                configured.push(format!("{} (via Cursor's mcp.json)", client.name))
+            }
+            Ok(None) => without_rein.push(client.name.to_string()),
+            Ok(Some(command))
+                if !command_resolves(&command)
+                    && crate::init::rein_entry_command_is_client_resolved(client, &command) =>
+            {
+                configured.push(client.name.to_string());
+                unverified.push(client.name);
+            }
+            Ok(Some(command)) => {
+                if !command_resolves(&command) {
+                    problems.push(format!(
+                        "{}: rein command `{command}` not found",
+                        client.name
+                    ));
+                } else {
+                    configured.push(client.name.to_string());
+                    if client.gui_app && command == "rein" {
+                        bare_gui.push(client.name);
+                    }
+                }
+            }
+        }
+    }
+
+    let list = |names: &[String]| {
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    };
+    let mut message = format!(
+        "rein configured in: {}; config without rein: {}",
+        list(&configured),
+        list(&without_rein)
+    );
+    if !unverified.is_empty() {
+        message.push_str(&format!(
+            "; command not checked (resolved by the client via `${{...}}` or its own PATH): {}",
+            unverified.join(", ")
+        ));
+    }
+    if !bare_gui.is_empty() {
+        message.push_str(&format!(
+            "; desktop apps using bare `rein` (fails if the app lacks your shell PATH): {}",
+            bare_gui.join(", ")
+        ));
+    }
+    if problems.is_empty() {
+        return ok_in(DoctorCategory::Configuration, "mcp_clients", message);
+    }
+    DoctorCheck {
+        name: "mcp_clients",
+        category: DoctorCategory::Configuration,
+        severity: DoctorSeverity::Warning,
+        status: CheckStatus::Warn,
+        fixable: false,
+        message: format!("{}; {message}", problems.join("; ")),
+        repair_hint: Some(
+            "point the client's rein entry at an existing binary (`type -a rein`), fix the config \
+             file syntax, then restart the client; `rein init` adds missing entries"
+                .to_string(),
+        ),
+    }
+}
+
 fn check_claude_hooks() -> DoctorCheck {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return ok_in(
@@ -890,10 +1004,7 @@ fn check_claude_hooks_at(settings_path: &Path) -> DoctorCheck {
 }
 
 fn check_codex_hooks() -> DoctorCheck {
-    let Some(codex_dir) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|p| p.join(".codex"))
-    else {
+    let Some(codex_dir) = crate::init::user_home().map(|h| crate::init::codex_home(&h)) else {
         return ok_in(
             DoctorCategory::Configuration,
             "codex_hooks",
@@ -904,10 +1015,7 @@ fn check_codex_hooks() -> DoctorCheck {
 }
 
 fn check_codex_mcp_server(config: &ReinConfig) -> DoctorCheck {
-    let Some(codex_dir) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|p| p.join(".codex"))
-    else {
+    let Some(codex_dir) = crate::init::user_home().map(|h| crate::init::codex_home(&h)) else {
         return ok_in(
             DoctorCategory::Configuration,
             "codex_mcp",
@@ -936,7 +1044,7 @@ fn check_codex_mcp_server_at(codex_dir: &Path, local_db_path: &Path) -> DoctorCh
                 DoctorCategory::Configuration,
                 "codex_mcp",
                 "Codex config.toml is not valid TOML",
-                "fix ~/.codex/config.toml or rerun rein init",
+                "fix ~/.codex/config.toml or rerun `rein init --only codex`",
             );
         }
     };
@@ -962,7 +1070,7 @@ fn check_codex_mcp_server_at(codex_dir: &Path, local_db_path: &Path) -> DoctorCh
             DoctorCategory::Configuration,
             "codex_mcp",
             "Codex rein MCP server is not configured",
-            "run rein init",
+            "run rein init --only codex",
         );
     }
 
@@ -995,7 +1103,7 @@ fn check_codex_mcp_entry(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} entry has neither url nor command"),
-            "run rein init or edit ~/.codex/config.toml",
+            "run `rein init --only codex` or edit ~/.codex/config.toml",
         ));
     };
     let command = command.trim();
@@ -1004,7 +1112,18 @@ fn check_codex_mcp_entry(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} command is empty"),
-            "run rein init or set command = \"rein\"",
+            "run `rein init --only codex` or set command = \"rein\"",
+        ));
+    }
+
+    // Only an absolute path is checked: a bare name is looked up on the
+    // PATH Codex starts with, and a relative one against the entry's `cwd`.
+    if Path::new(command).is_absolute() && !crate::init::command_resolves(command) {
+        return Err(warn_with_hint(
+            DoctorCategory::Configuration,
+            "codex_mcp",
+            format!("Codex {label} command `{command}` not found or not executable"),
+            "point command at an existing rein binary (`type -a rein`) or rerun `rein init --only codex`",
         ));
     }
 
@@ -1030,7 +1149,7 @@ fn validate_codex_mcp_stdio_args(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} does not set args = [\"serve\"]"),
-            "run rein init or set args = [\"serve\"] for stdio MCP",
+            "run `rein init --only codex` or set args = [\"serve\"] for stdio MCP",
         ));
     };
     let mut arg_strings = Vec::with_capacity(args.len());
@@ -1040,7 +1159,7 @@ fn validate_codex_mcp_stdio_args(
                 DoctorCategory::Configuration,
                 "codex_mcp",
                 format!("Codex {label} args must be strings"),
-                "run rein init or set args = [\"serve\"]",
+                "run `rein init --only codex` or set args = [\"serve\"]",
             ));
         };
         arg_strings.push(arg);
@@ -1051,7 +1170,7 @@ fn validate_codex_mcp_stdio_args(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} does not start rein with `serve`"),
-            "run rein init or set args = [\"serve\"]",
+            "run `rein init --only codex` or set args = [\"serve\"]",
         ));
     }
 
@@ -1183,7 +1302,7 @@ fn check_codex_mcp_url(label: &str, url: &str) -> Result<String, DoctorCheck> {
                 DoctorCategory::Configuration,
                 "codex_mcp",
                 format!("Codex {label} url is not a valid URI: {url}"),
-                "fix ~/.codex/config.toml or rerun rein init",
+                "fix ~/.codex/config.toml or rerun `rein init --only codex`",
             ));
         }
     };
@@ -1251,7 +1370,7 @@ fn check_codex_hooks_at(codex_dir: &Path) -> DoctorCheck {
             DoctorCategory::Configuration,
             "codex_hooks",
             "Codex [features].hooks = true is not configured",
-            "run rein init",
+            "run rein init --only codex",
         );
     }
 
@@ -1264,7 +1383,7 @@ fn check_codex_hooks_at(codex_dir: &Path) -> DoctorCheck {
                     DoctorCategory::Configuration,
                     "codex_hooks",
                     "Codex hooks.json is not valid JSON",
-                    "run rein init",
+                    "run rein init --only codex",
                 );
             }
         },
@@ -1273,7 +1392,7 @@ fn check_codex_hooks_at(codex_dir: &Path) -> DoctorCheck {
                 DoctorCategory::Configuration,
                 "codex_hooks",
                 "Codex hooks.json not found",
-                "run rein init",
+                "run rein init --only codex",
             );
         }
     };
@@ -1283,7 +1402,7 @@ fn check_codex_hooks_at(codex_dir: &Path) -> DoctorCheck {
             DoctorCategory::Configuration,
             "codex_hooks",
             "Codex hooks.json is not a JSON object",
-            "run rein init",
+            "run rein init --only codex",
         );
     };
     let hooks = root_obj
@@ -1313,7 +1432,7 @@ fn check_codex_hooks_at(codex_dir: &Path) -> DoctorCheck {
             DoctorCategory::Configuration,
             "codex_hooks",
             format!("missing Codex Rein hook events: {}", missing.join(", ")),
-            "run rein init",
+            "run rein init --only codex",
         )
     }
 }
@@ -4306,7 +4425,10 @@ provider = "inherit"
 
         assert_eq!(check.name, "codex_hooks");
         assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(check.repair_hint.as_deref(), Some("run rein init"));
+        assert_eq!(
+            check.repair_hint.as_deref(),
+            Some("run rein init --only codex")
+        );
         assert!(check.message.contains("hooks"));
     }
 
@@ -4334,7 +4456,10 @@ provider = "inherit"
 
         assert_eq!(check.name, "codex_hooks");
         assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(check.repair_hint.as_deref(), Some("run rein init"));
+        assert_eq!(
+            check.repair_hint.as_deref(),
+            Some("run rein init --only codex")
+        );
         assert!(check.message.contains("hooks.json"));
     }
 
@@ -4348,7 +4473,10 @@ provider = "inherit"
 
         assert_eq!(check.name, "codex_hooks");
         assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(check.repair_hint.as_deref(), Some("run rein init"));
+        assert_eq!(
+            check.repair_hint.as_deref(),
+            Some("run rein init --only codex")
+        );
         assert!(check.message.contains("Stop"));
     }
 
@@ -5963,6 +6091,108 @@ provider = "inherit"
             .as_deref()
             .unwrap_or_default()
             .contains("delete"));
+    }
+
+    #[test]
+    fn mcp_clients_reports_configured_missing_and_broken_entries() {
+        use crate::init::{ClientShape, McpClient};
+        let dir = tempfile::tempdir().unwrap();
+        let client = |name: &'static str, file: &str, shape, gui_app| {
+            McpClient::for_test(name, dir.path().join(file), shape, gui_app)
+        };
+        let exe = std::env::current_exe().unwrap();
+        let clients = vec![
+            client("Good", "good.json", ClientShape::McpServersJson, true),
+            client("NoRein", "none.json", ClientShape::McpServersJson, false),
+            client("Broken", "broken.json", ClientShape::McpServersJson, true),
+            client("Absent", "absent.json", ClientShape::McpServersJson, true),
+            client("Codex", "codex.toml", ClientShape::CodexToml, false),
+        ];
+        std::fs::write(
+            &clients[0].path,
+            serde_json::json!({"mcpServers": {"rein": {"command": exe.display().to_string(), "args": ["serve"]}}})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &clients[1].path,
+            r#"{"mcpServers": {"fs": {"command": "npx"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &clients[2].path,
+            r#"{"mcpServers": {"rein": {"command": "/nonexistent/bin/rein"}}}"#,
+        )
+        .unwrap();
+        // Codex is skipped even when its entry is broken.
+        std::fs::write(
+            &clients[4].path,
+            "[mcp_servers.rein]\ncommand = \"/nope\"\n",
+        )
+        .unwrap();
+
+        let check = check_mcp_clients_in(&clients, &crate::init::command_resolves);
+        let codex = check_codex_mcp_entry(
+            "[mcp_servers.rein]",
+            toml::from_str::<toml::Value>("command = \"/nope\"\nargs = [\"serve\"]\n")
+                .unwrap()
+                .as_table()
+                .unwrap(),
+            Path::new("/tmp/x.db"),
+        );
+        assert!(codex.unwrap_err().message.contains("`/nope` not found"));
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check
+            .message
+            .contains("Broken: rein command `/nonexistent/bin/rein` not found"));
+        assert!(check.message.contains("rein configured in: Good"));
+        assert!(check.message.contains("config without rein: NoRein"));
+        assert!(!check.message.contains("Codex"));
+        assert!(!check.message.contains("Absent"));
+
+        std::fs::remove_file(&clients[2].path).unwrap();
+        let healthy = check_mcp_clients_in(&clients, &crate::init::command_resolves);
+        assert_eq!(healthy.status, CheckStatus::Ok);
+    }
+
+    #[test]
+    fn mcp_clients_flags_bare_command_in_desktop_apps_without_warning() {
+        use crate::init::{ClientShape, McpClient};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desk.json");
+        std::fs::write(&path, r#"{"mcpServers": {"rein": {"command": "rein"}}}"#).unwrap();
+        let clients = vec![McpClient::for_test(
+            "Desk",
+            path,
+            ClientShape::McpServersJson,
+            true,
+        )];
+        let check = check_mcp_clients_in(&clients, &|c: &str| c == "rein");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(check.message.contains("desktop apps using bare `rein`"));
+    }
+
+    #[test]
+    fn mcp_clients_counts_grok_inheriting_cursor_and_unverified_commands() {
+        use crate::init::{ClientShape, McpClient};
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_path = dir.path().join("cursor.json");
+        std::fs::write(
+            &cursor_path,
+            r#"{"mcpServers": {"rein": {"command": "${userHome}/bin/rein"}}}"#,
+        )
+        .unwrap();
+        let grok_path = dir.path().join("grok.toml");
+        std::fs::write(&grok_path, "model = \"x\"\n").unwrap();
+        let mut cursor =
+            McpClient::for_test("Cursor", cursor_path, ClientShape::McpServersJson, true);
+        cursor.id = "cursor";
+        let grok = McpClient::for_test("Grok", grok_path, ClientShape::GrokToml, false);
+        let check = check_mcp_clients_in(&[cursor, grok], &|_: &str| false);
+        assert_eq!(check.status, CheckStatus::Ok, "{}", check.message);
+        assert!(check.message.contains("Grok (via Cursor's mcp.json)"));
+        assert!(check.message.contains("command not checked"));
+        assert!(check.message.contains("config without rein: none"));
     }
 
     #[test]
