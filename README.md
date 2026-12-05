@@ -99,7 +99,7 @@ Learn more: [Recall lifecycle](docs/manual/03-mechanism.md#recall-lifecycle), [A
 
 There is one store, and every client reads the same one. Something Claude Code learned is there when you open Codex, Cursor or Claude Desktop.
 
-- `rein init` detects and configures eight MCP clients: Claude Code, Claude Desktop, Cursor, Windsurf, VS Code (Copilot), Gemini CLI, Codex and OpenCode.
+- `rein init` detects which of ten MCP clients are installed and adds rein to the ones you pick: Claude Code, Claude Desktop, Cursor / Grok Build (desktop and terminal), Windsurf, VS Code (Copilot), Gemini CLI, Antigravity, Codex and OpenCode.
 - Local clients talk to `rein serve` over stdio. Cloud-routed clients (Claude Cowork, claude.ai, the mobile apps) reach the same store through the Streamable HTTP endpoint at `/mcp`. See [Install via Remote MCP](#remote-mcp-cowork-claudeai-mobile).
 - Agents that only allow a base-URL override can still feed rein through the record-only [proxy](#record-only-proxy).
 
@@ -164,7 +164,10 @@ Learn more: [Security](docs/manual/07-security.md), [Remote MCP deployment](docs
 | Claude Desktop **Chat** tab, macOS Apple Silicon | [One-click DXT](#claude-desktop-dxt-macos-apple-silicon) |
 | Claude Code (CLI) | [Plugin marketplace](#claude-code-plugin-marketplace) |
 | Claude **Cowork**, claude.ai, mobile | [Remote MCP connector](#remote-mcp-cowork-claudeai-mobile) |
+| Cursor / Grok Build, Windsurf, VS Code, Gemini CLI, Antigravity, Codex, OpenCode | [From source](#from-source), then `rein init` ([per-client paths](docs/manual/02-installation.md#mcp-init)) |
 | Anything else, or full control | [From source](#from-source) |
+
+**Installing with a coding agent?** Point it at [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md): step-by-step commands with a check after each one, written for agents. Something not working: [Troubleshooting and debugging](docs/manual/02-installation.md#troubleshooting-and-debugging).
 
 You need an API key for embeddings and LLM features. Google Gemini is the default (it has a free tier); any of 26 OpenAI-compatible vendors works too, see [Configuration](#configuration).
 
@@ -248,12 +251,16 @@ Or run `./scripts/install.sh`, which builds the GUI when `npm` is available (`RE
 # 1. Give rein an API key (or: export GEMINI_API_KEY=...)
 rein keys set GEMINI_API_KEY
 
-# 2. Configure every MCP client rein can find
+# 2. Pick which installed coding agents get rein (asks first; --list to just look)
 rein init
 
 # 3. Check that everything is wired up
 rein doctor
 ```
+
+Client selection is newer than v1.5.5. With v1.5.5 or older (`rein init --help` has no `--list`), plain `rein init` configures every client it finds without asking, Codex hooks included: run `rein init --dry-run` first, or add entries by hand ([agent install guide](docs/INSTALL_FOR_AGENTS.md#step-4-connect-mcp-clients)).
+
+Restart each configured app afterwards; most read MCP config only at startup. `rein doctor` lists which clients have rein configured and flags entries whose command no longer exists.
 
 Your MCP client starts `rein serve` itself. To try it by hand:
 
@@ -332,6 +339,7 @@ One embedding model is active per database. All config keys: [docs/reference/con
 - **Claude Code hooks.** `PostToolUse`, `PreCompact` and `Stop` feed the async memory pipeline. `UserPromptSubmit` can inject recalled context into each prompt (`[hooks.claude] prompt_context_source = "recall"`, off by default). [Full settings](docs/manual/integrations.md#claude-code-hooks)
 - **Codex CLI hooks.** Six events (session start, pre-tool, permission, post-tool, prompt, stop); the pre-tool and permission hooks only ever deny clearly destructive shell commands. [Full settings](docs/manual/integrations.md#codex-cli-hooks)
 - <a id="record-only-proxy"></a>**Record-only proxy.** `rein serve --proxy` listens on `127.0.0.1:8690` and records conversations from Claude Code, Codex (API key or ChatGPT login), Cursor, Windsurf or any OpenAI-compatible client, forwarding every request unmodified. [Setup and shell aliases](docs/manual/integrations.md#record-only-proxy)
+- **Other clients.** Cursor / Grok Build, Windsurf, VS Code, Gemini CLI, Antigravity and OpenCode use rein through its MCP tools only; rein ships no hooks for them yet. The proxy below can record any of them that lets you override the model base URL.
 - **HTTP / SSE and the GUI.** `rein serve --sse` or `--gui` on port 8680; non-loopback binds require a token. [Details](docs/manual/integrations.md#remote-access-over-httpsse)
 
 ## Performance and cost

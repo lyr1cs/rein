@@ -10,7 +10,7 @@ commands and inventory-backed operation commands.
 |---|---|---|
 | `rein serve` | `--compact`, `--sse`, `--proxy`, `--gui` | Start MCP stdio, HTTP/SSE, proxy, or GUI surfaces. |
 | `rein ingest` | `--content`, `--file`, `--json-file`, `--asynchronous`, `--agent-label`, `--subagent` | Ingest a session or transcript through extraction. |
-| `rein init` | `--dry-run`, `--proxy` | Generate MCP client config and optional proxy shell helpers. |
+| `rein init` | `--list`, `--json`, `--dry-run`, `--only`, `--skip`, `--yes`, `--no-hooks`, `--proxy` | Detect installed coding agents and add rein to the chosen ones (asks in a terminal; outside a terminal writes nothing without `--yes` / `--only`); optional proxy shell helpers. |
 | `rein export` | `--format`, `--topic`, `--output` | Export memories as JSON, Markdown, or CSV. |
 | `rein upgrade` | `--topic`, `--dry-run` | Extract knowledge-graph concepts and links from old memories. |
 | `rein warmup` | `--trust-existing-vectors`, `--reembed-all` | Make every live memory durable in the vector store: fill missing `vec_memories` rows from the embedding cache or the provider, then rebuild HNSW. Rows created before provenance stamping are untrusted: until they are attested with `--trust-existing-vectors` (or re-embedded) the vector store refuses new rows — `warmup` writes nothing, and memories stored meanwhile are kept without a vector and flagged for a later vector pass. `--reembed-all` re-embeds every live row under the configured model and replaces the table atomically (each row revalidated at publish; live memories written during the migration, or skipped at publish, are flagged `needs_vec_dedup = 1` and re-embedded by the next adaptive pass). |

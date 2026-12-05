@@ -41,7 +41,7 @@ A longer tour of rein's features, defaults and internals. These sections moved h
 | **~2-5 MB footprint** | Single SQLite file with FTS5 + sqlite-vec |
 | **gemini-embedding-001** | Default Google embedding model, 3072 dimensions; benchmark claims are documented as dated provider references |
 | **20+ CLI commands** | Everything the MCP tools do, plus init, config, migrate, hooks, recent, gc, organize, upgrade |
-| **Auto-configure** | `rein init` detects and configures 8 MCP clients automatically |
+| **Auto-configure** | `rein init` detects which of 10 MCP clients are installed and configures the ones you pick (Claude Code, Claude Desktop, Cursor / Grok Build desktop and terminal, Windsurf, VS Code, Gemini CLI, Antigravity, Codex, OpenCode); `rein doctor` checks their entries (`mcp_clients`) |
 | **Remote access** | HTTP / SSE transport with bearer token authentication |
 
 
@@ -61,7 +61,7 @@ A longer tour of rein's features, defaults and internals. These sections moved h
 | `dedup` | Scan / remove duplicates, optionally across topic variants | `rein dedup [--dry-run] [--merge-variants]` |
 | `cleanup` | One-click consolidation + dedup + adaptive refresh | `rein cleanup [topic] [--pattern 'rmcp*'] [--all] [--dry-run]` |
 | `migrate` | Import from QMD / reindex | `rein migrate [--from-qmd path] [--reindex]` |
-| `init` | Auto-configure MCP clients | `rein init [--dry-run]` |
+| `init` | Detect coding agents and configure the chosen ones | `rein init [--list] [--only IDS] [--skip IDS] [--yes] [--no-hooks] [--dry-run]` |
 | `config` | Show current configuration | `rein config` |
 | `recent` | Show most recent memories | `rein recent [-l 20]` |
 | `canonicals` | Show canonical memories | `rein canonicals [-l 20]` |
@@ -594,14 +594,16 @@ Set `[embedding] provider` to `"google"`, a vendor name, or `"none"` in config; 
 
 ## Supported Clients
 
-`rein init` auto-detects and configures:
+`rein init` detects which of these are installed and configures the ones you
+pick (`rein init --list` shows the result):
 
 - Claude Code
 - Claude Desktop
-- Cursor
+- Cursor / Grok Build (desktop app and terminal UI)
 - Windsurf
 - VS Code (Copilot)
 - Gemini CLI
+- Antigravity (IDE, `agy` CLI, App)
 - Codex
 - OpenCode
 

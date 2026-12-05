@@ -1,6 +1,6 @@
 # Agent Integrations
 
-Setup details for the hooks, the HTTP/SSE server, the record-only proxy, the async memory pipeline and the Neural Wiki GUI. `rein init` writes most of the hook configuration for you; this page shows what it writes and how to adjust it. These sections moved here from the root README.
+Setup details for the hooks, the HTTP/SSE server, the record-only proxy, the async memory pipeline and the Neural Wiki GUI. `rein init` installs the Codex hooks for you (unless `--no-hooks`); the Claude Code hooks below are added by hand. This page shows both and how to adjust them. These sections moved here from the root README.
 
 ## Claude Code hooks
 
@@ -71,7 +71,7 @@ max_additional_context_chars = 1200
 Codex CLI hooks require `hooks = true` (Codex 0.129+) and either `~/.codex/hooks.json`
 or inline `[hooks]` tables in `~/.codex/config.toml`.
 
-`rein init` now configures the Codex MCP entry and installs the Rein hooks:
+When Codex is selected, `rein init` configures the Codex MCP entry and installs the Rein hooks (`rein init --only codex --no-hooks` adds the MCP entry only):
 
 ```toml
 [features]

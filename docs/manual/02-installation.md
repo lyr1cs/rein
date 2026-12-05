@@ -138,26 +138,197 @@ docker compose logs -f rein
 
 ## MCP Init
 
-Run a dry run first to see which known clients are present:
+`rein init` finds the coding agents installed on this machine and adds rein
+to the ones you pick. Run in a terminal, it shows a numbered list and asks:
 
-```bash
-rein init --dry-run
+```text
+$ rein init
+Coding agents rein can configure:
+  1. [ ] Claude Code          ~/.claude.json  (configured)
+  2. [x] Cursor / Grok Build  ~/.cursor/mcp.json  (ready (config will be created))
+  3. [x] Antigravity          ~/.gemini/config/mcp_config.json  (ready (config will be created))
+  4. [x] Codex                ~/.codex/config.toml  (ready) + Codex hooks
+Configure which? Enter = the [x] ones, numbers like 1,3, `all` or `none`:
 ```
 
-Then write client config entries:
+Clients that already have a `rein` entry start unticked. Other ways to run it:
 
-```bash
-rein init
+| Command | What it does |
+| --- | --- |
+| `rein init --list` | Show every known client and its state; writes nothing. Add `--json` for scripts and agents. |
+| `rein init --dry-run` | Show the plan (`[x]` = would be configured); writes nothing. Combine with `--only` / `--skip`; `--json` works here too. |
+| `rein init --only codex,cursor` | Configure exactly these clients, no prompt. |
+| `rein init --skip claude-desktop` | Leave clients out of the default selection or the prompt. |
+| `rein init --yes` | Configure every detected client that is not configured yet, no prompt. |
+| `rein init --no-hooks` | For Codex, add the MCP server only, without hooks. |
+
+Client ids: `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `vscode`,
+`gemini`, `antigravity`, `grok`, `codex`, `opencode`.
+
+When it is not run in a terminal (from an agent or a script) and neither
+`--yes` nor `--only` is given, `rein init` prints the plan and writes nothing;
+that includes the `--proxy` step. `--json` cannot be combined with `--proxy`.
+If any selected client cannot be configured, the others are still written
+and `rein init` exits with an error naming the failed ones.
+
+**How clients are detected.** A client counts as installed when its config
+file exists, its config directory exists (for example `~/.cursor`,
+`~/.codex`, `~/.grok`, or `$CODEX_HOME` / `$GROK_HOME` when set), its command
+is on `PATH` (`claude`, `cursor`, `code`, `gemini`, `agy`, `grok`, `codex`,
+`opencode`, `windsurf`), or, on macOS, its app is in `/Applications` or
+`~/Applications`. `rein init --list --json` shows which signal matched
+(`detected_by`). The states are:
+
+| State | Meaning |
+| --- | --- |
+| `configured` | Already has a `rein` entry (a local command or a remote `url`). `--only` can re-run it (no change to the entry; for Codex it re-checks the hooks). |
+| `ready` | Config exists without rein; rein is added. |
+| `ready (config will be created)` | Installed, and its MCP-only config file (Claude Desktop, Cursor, Windsurf, VS Code, Antigravity) is missing or empty; rein creates it. |
+| `installed, start it once first` | Installed, but its config file also holds the app's own settings (Claude Code, Gemini CLI, Codex, Grok, OpenCode) and does not exist yet. Start the app once, then run `rein init` again. (An existing empty Codex or Grok `config.toml` is fine: it counts as `ready`.) |
+| `config unreadable` | The file exists but is not valid JSON/TOML, its server map is not an object, or its `rein` entry has neither a command nor a url; fix it first. The note gives the line and column, never the file's text. |
+| `uses Cursor's mcp.json` | Grok Build CLI, and Cursor's `mcp.json` already has rein, and Grok's Cursor import is on (see below). |
+
+Writing keeps every other server in the file, writes a `.bak` copy first,
+and never replaces a file the client creates at the same moment. An edit is
+redone from the newest content if the client saves while rein is merging,
+but the very last step is not locked against the app, so quit an app before
+configuring it if you want to be certain none of its own changes is lost
+(the previous version is in the `.bak` file either way). Run `rein init`
+again after installing a new client.
+
+When Cursor gets rein in the same run, the Grok Build CLI is left out (it
+loads rein from Cursor's `mcp.json`). For a Codex client that is already
+configured, the plan still says when hooks would be added.
+
+**Codex also gets hooks.** When Codex is selected, `rein init` does more than
+add the MCP server, and does it even when `[mcp_servers.rein]` is already
+present: it turns on `[features].hooks` in `~/.codex/config.toml` and adds
+rein's six hook handlers to `~/.codex/hooks.json`. Those hooks capture Codex
+sessions into rein automatically (see
+[Codex CLI hooks](integrations.md#codex-cli-hooks)). The prompt marks this
+with `+ Codex hooks`. For the MCP server only, use `--no-hooks`.
+
+| Client | Config file `rein init` edits | Entry it writes | Hooks |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude.json` | `mcpServers.rein` | Yes, see [integrations](integrations.md#claude-code-hooks) |
+| Claude Desktop | `<app config>/Claude/claude_desktop_config.json` | `mcpServers.rein` | No (or use the [DXT](#claude-desktop-one-click-via-dxt)) |
+| Cursor / Grok Build desktop | `~/.cursor/mcp.json` | `mcpServers.rein` | No |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` | `mcpServers.rein` | No |
+| VS Code (Copilot) | `<app config>/Code/User/mcp.json` | `servers.rein` with `"type": "stdio"` | No |
+| Gemini CLI | `~/.gemini/settings.json` | `mcpServers.rein` | No |
+| Antigravity (IDE, `agy` CLI, App) | `~/.gemini/config/mcp_config.json` | `mcpServers.rein` | No |
+| Grok Build terminal UI (`grok`) | `~/.grok/config.toml`, only when `~/.cursor/mcp.json` does not exist | `[mcp_servers.rein]` | No |
+| Codex CLI | `~/.codex/config.toml` | `[mcp_servers.rein]` | Yes, see [integrations](integrations.md#codex-cli-hooks) |
+| OpenCode | `~/.config/opencode/opencode.json` | `mcp.rein` with `"type": "local"` | No |
+
+`<app config>` is `~/Library/Application Support` on macOS, `%APPDATA%` on
+Windows, and `$XDG_CONFIG_HOME` (default `~/.config`) on Linux. Every
+`mcpServers` entry has the same shape:
+
+```json
+{
+  "mcpServers": {
+    "rein": { "command": "rein", "args": ["serve"] }
+  }
+}
 ```
 
-Rein scans existing config files for Claude Code, Claude Desktop, Cursor,
-Windsurf, VS Code, Gemini, Codex, and OpenCode. Claude Code, Claude Desktop,
-Cursor, Windsurf and Gemini receive an `mcpServers.rein` entry that runs
-`rein serve`. VS Code's user `mcp.json` receives `servers.rein` with
-`"type": "stdio"`, and OpenCode's `opencode.json` receives `mcp.rein` with
-`"type": "local"` and `"command": ["rein", "serve"]`, the shapes those two
-clients actually read. Codex uses TOML; the official Codex MCP server table
-shape is:
+For desktop apps (Claude Desktop, Cursor / Grok Build, Windsurf, VS Code,
+Antigravity) `rein init` writes the absolute path of the `rein` your shell
+finds instead of bare `rein`, because apps launched from the Dock often do
+not inherit the shell's `PATH` (see [below](#gui-apps-and-path)). Terminal
+clients get bare `rein`. `rein init --dry-run` prints the command each client
+would get.
+
+VS Code's user `mcp.json` receives `servers.rein` with `"type": "stdio"`, and
+OpenCode's `opencode.json` receives `mcp.rein` with `"type": "local"` and
+`"command": ["rein", "serve"]`, the shapes those two clients actually read.
+
+"Hooks: No" means rein runs there as an MCP server only: the agent can call
+`rein_store` and `rein_recall`, but nothing is captured or recalled
+automatically. To capture those sessions without hooks, use the
+[record-only proxy](integrations.md#record-only-proxy).
+
+### Antigravity
+
+The Antigravity IDE, the `agy` CLI and the Antigravity App share one global
+MCP file, `~/.gemini/config/mcp_config.json` (a workspace can add its own
+`.agents/mcp_config.json`). Antigravity only creates that file after a server
+is added, so `rein init` creates it when it finds any of
+`~/.gemini/antigravity`, `~/.gemini/antigravity-cli` or
+`~/.gemini/antigravity-ide`, the `agy` command, or the Antigravity app.
+Antigravity's settings migration can also leave the file empty (0 bytes);
+`rein init` fills that in, without overwriting a save Antigravity makes at
+the same moment.
+
+Older Antigravity IDE releases read `~/.gemini/antigravity/mcp_config.json`
+instead. `rein init` never edits that file. When it has content but no `rein`
+entry, `rein init` (and `--dry-run`) prints a note; update Antigravity, or
+copy the `rein` entry there by hand. An empty file there is a leftover
+placeholder and can be ignored.
+
+You can also let the CLI write the entry:
+
+```bash
+agy mcp add rein "$(command -v rein)" serve
+agy mcp list
+```
+
+Antigravity has its own hook system (`~/.gemini/config/hooks.json`, events
+such as `SessionStart`, `PreInvocation` and `PostToolUse`). rein does not ship
+an adapter for it yet.
+
+### Grok Build (formerly Cursor)
+
+The Grok Build desktop app still reads Cursor's `~/.cursor/` folder, so the
+Cursor row above applies to it unchanged. The Grok Build terminal UI (`grok`)
+keeps its own settings in `~/.grok/config.toml`. It also scans Cursor's
+`mcp.json` by default (`[compat.cursor] mcps = true`), so a
+`~/.cursor/mcp.json` that already has rein is enough: `rein init` then marks
+the Grok Build CLI as `uses Cursor's mcp.json` and leaves
+`~/.grok/config.toml` alone to avoid registering rein twice. When Cursor's
+file has no rein entry, or Grok sets `[compat.cursor] mcps = false`,
+`rein init` adds this table to an existing `~/.grok/config.toml` (or
+`$GROK_HOME/config.toml`), keeping your comments:
+
+```toml
+# ~/.grok/config.toml
+[mcp_servers.rein]
+command = "rein"
+args = ["serve"]
+```
+
+Hook processes started by Grok Build are labelled `grok-build` in rein's
+records. rein's hooks are otherwise not tested with Grok Build. The terminal UI also loads hooks
+from Claude Code's settings, so rein's Claude Code hooks may fire inside
+`grok` sessions too. To stop that without touching Claude Code, turn off
+Grok's Claude hook import in `~/.grok/config.toml` (or set
+`GROK_CLAUDE_HOOKS_ENABLED=0`):
+
+```toml
+[compat.claude]
+hooks = false
+```
+
+### GUI apps and `PATH`
+
+Desktop apps started from the Dock or Finder (Claude Desktop, Cursor / Grok
+Build, Windsurf, VS Code, the Antigravity IDE) often do not inherit your
+shell's `PATH`, so `"command": "rein"` can fail with "command not found" or
+"spawn rein ENOENT" even though `rein` works in a terminal. `rein init`
+writes an absolute path for these apps; entries written by hand or by older
+releases may still say `rein`. `rein doctor` lists them under `mcp_clients`.
+Replace `rein` with the absolute path printed by `command -v rein`, for
+example `/Users/<you>/.cargo/bin/rein`.
+
+The absolute path is the one your shell finds (for example
+`~/.cargo/bin/rein` or a Homebrew symlink), so reinstalling or upgrading
+`rein` in the same place keeps working. If you move `rein` elsewhere, run
+`rein doctor` and update the entries it reports.
+
+### Codex
+
+Codex uses TOML; the official Codex MCP server table shape is:
 
 ```toml
 [mcp_servers.rein]
@@ -294,6 +465,58 @@ and Windows users have two alternatives:
 
 For maintainers building the `.mcpb` artifact, see
 [docs/guides/dxt-build.md](../guides/dxt-build.md).
+
+## Troubleshooting And Debugging
+
+Work through these in order; each step rules out one layer.
+
+1. **The binary runs.** `rein --version` prints a version. `type -a rein`
+   lists every `rein` on your `PATH`, first one wins. If you have more than one (for example
+   `~/.cargo/bin/rein` and `~/.local/bin/rein`), the client may be starting a
+   different one; use an absolute path in its config.
+2. **Store and providers are healthy.** `rein doctor` checks the database,
+   indexes, queues and provider keys. `rein doctor --network` also sends one
+   real embedding request, which catches a wrong or expired API key.
+   `rein doctor --json` gives the same report for scripts and agents, and
+   `rein doctor --fix` applies the safe local repairs it lists (side-index
+   rebuilds, queue repair).
+3. **The MCP server answers.** This sends the MCP `initialize` request by
+   hand; a JSON line with `"serverInfo"` means stdio MCP works:
+
+   ```bash
+   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}' \
+     | REIN_LOG=warn rein serve 2>/dev/null | head -c 200
+   ```
+
+4. **The client points at it.** `rein doctor` reports, under `mcp_clients`,
+   which client configs have a `rein` entry, which do not, and any entry
+   whose command does not exist (Codex has its own `codex_mcp`
+   check). `rein init --list` shows which clients it detects and why. Then
+   fully quit and reopen the client: most clients only read MCP config at
+   startup.
+5. **The client uses the current binary.** After an upgrade, `rein serve`
+   processes started by long-running clients keep running the old build until
+   the client restarts. On macOS, `lsof -c rein | grep txt` shows the file
+   each running `rein` was started from.
+6. **Read the logs.** In stdio mode rein logs to stderr, which the client
+   captures: Claude Code shows it in `/mcp`, Claude Desktop writes
+   `~/Library/Logs/Claude/mcp-server-rein.log`, and Cursor / Grok Build, VS
+   Code and Windsurf show it in their MCP output panel. Set `REIN_LOG=debug` in
+   the server's `env` block for more detail. For HTTP mode run
+   `REIN_LOG=debug rein serve --sse` in a terminal.
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| `spawn rein ENOENT`, "command not found", server shows as failed | Client cannot find `rein` on its `PATH`, or the binary moved | `rein doctor` (`mcp_clients`) names the entry; use the absolute path from `command -v rein` |
+| Store works but recall misses obvious matches, or `rein doctor` warns about the provider | No API key for embeddings, or the key is rejected | `rein providers show embedding` names the key that surface uses; `rein keys set <that key>`, then `rein doctor --network` |
+| Changes to config have no effect | Client was not restarted | Quit the client completely and reopen it |
+| A client you use is `not installed` in `rein init --list` | None of its signals matched (custom install location) | Add the entry by hand from the table above |
+| A client shows `installed, start it once first` | Its settings file does not exist yet | Start the app once, then run `rein init` again |
+| `config unreadable`, or `Failed to configure` | Config file is not valid JSON/TOML | Fix the syntax (a `.bak` copy is kept next to it) and run again |
+| New features missing after upgrading | Client still runs the old `rein serve` | Restart the client (step 5) |
+
+The [Diagnostics](06-operations.md#diagnostics) chapter covers `rein doctor`
+output field by field.
 
 ## HTTP, SSE, And GUI
 

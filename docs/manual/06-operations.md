@@ -332,8 +332,9 @@ database state, and side-index status.
 
 ## Agent Hooks
 
-`rein init` configures supported MCP clients. For Codex CLI it also enables the
-Codex hook engine and installs `~/.codex/hooks.json` entries for:
+`rein init` configures the MCP clients you select. For Codex CLI it also
+enables the Codex hook engine (skip with `--no-hooks`) and installs
+`~/.codex/hooks.json` entries for:
 
 - `SessionStart` -> `REIN_AGENT_LABEL=codex rein hook session-start`
 - `PreToolUse` -> `REIN_AGENT_LABEL=codex rein hook pre`

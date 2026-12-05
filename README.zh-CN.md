@@ -85,7 +85,7 @@ flowchart TD
 
 只有一个库，所有客户端读的都是它。Claude Code 学到的东西，打开 Codex、Cursor 或 Claude Desktop 时同样在。
 
-- `rein init` 会自动识别并配置 8 个 MCP 客户端：Claude Code、Claude Desktop、Cursor、Windsurf、VS Code（Copilot）、Gemini CLI、Codex 和 OpenCode。
+- `rein init` 会识别本机装了哪些 MCP 客户端（共支持 10 个），再为你选中的那些配置 rein：Claude Code、Claude Desktop、Cursor / Grok Build（桌面版和终端版）、Windsurf、VS Code（Copilot）、Gemini CLI、Antigravity、Codex 和 OpenCode。
 - 本地客户端通过 stdio 连接 `rein serve`。走云端的客户端（Claude Cowork、claude.ai、手机 App）通过 `/mcp` 上的 Streamable HTTP 访问同一个库，见[远程 MCP](#远程-mcpcoworkclaudeai手机)。
 - 只支持改 base URL 的智能体，也可以通过只记录的[代理](#智能体集成)把对话喂给 rein。
 
@@ -138,7 +138,10 @@ critical 级别的记忆永不衰减；经常用到的记忆衰减更慢；短�
 | Claude Desktop **Chat** 标签页，macOS Apple Silicon | [一键安装 DXT](#claude-desktopdxtmacos-apple-silicon) |
 | Claude Code（命令行） | [插件市场](#claude-code插件市场) |
 | Claude **Cowork**、claude.ai、手机 | [远程 MCP 连接器](#远程-mcpcoworkclaudeai手机) |
+| Cursor / Grok Build、Windsurf、VS Code、Gemini CLI、Antigravity、Codex、OpenCode | [从源码安装](#从源码安装)，然后运行 `rein init`（[各客户端配置路径](docs/manual/02-installation.md#mcp-init)） |
 | 其他客户端，或想完全自己掌控 | [从源码安装](#从源码安装) |
+
+**让 coding agent 来装？** 把 [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md) 给它：这份是写给 agent 的分步说明，每一步后面都有检查命令。装好了但用不了，看[排错与调试](docs/manual/02-installation.md#troubleshooting-and-debugging)。
 
 embedding 和 LLM 功能需要一个 API key。默认用 Google Gemini（有免费额度），也可以换成 26 个 OpenAI 兼容厂商中的任意一个，见[配置](#配置)。
 
@@ -216,12 +219,16 @@ cargo install --path crates/rein --locked --features gui
 # 1. 给 rein 一个 API key（或者：export GEMINI_API_KEY=...）
 rein keys set GEMINI_API_KEY
 
-# 2. 配置 rein 能找到的所有 MCP 客户端
+# 2. 选择要接入 rein 的 coding 软件（会先询问；只想看看用 --list）
 rein init
 
 # 3. 检查是否都接好了
 rein doctor
 ```
+
+按客户端选择是 v1.5.5 之后才有的。v1.5.5 及更早版本（`rein init --help` 里没有 `--list`）运行 `rein init` 会不经询问配置所有找到的客户端，包括 Codex hook：先用 `rein init --dry-run` 看一遍，或者手动添加条目（[agent 安装指南](docs/INSTALL_FOR_AGENTS.md#step-4-connect-mcp-clients)）。
+
+配置完之后要重启每个被配置的应用，大多数客户端只在启动时读取 MCP 配置。`rein doctor` 会列出哪些客户端已经配置了 rein，并指出命令路径已经失效的条目。
 
 MCP 客户端会自己启动 `rein serve`。想手动试一下：
 
@@ -284,6 +291,7 @@ rein warmup --reembed-all                            # 换了 embedding 模型�
 
 - **Claude Code hook。** `PostToolUse`、`PreCompact` 和 `Stop` 把内容送进异步记忆管线。`UserPromptSubmit` 可以在每条提示里注入召回到的上下文（`[hooks.claude] prompt_context_source = "recall"`，默认关闭）。[完整配置](docs/manual/integrations.md#claude-code-hooks)
 - **Codex CLI hook。** 六个事件（会话开始、工具调用前、权限请求、工具调用后、提示、结束）；工具调用前和权限请求两个 hook 只会拒绝明显有破坏性的 shell 命令。[完整配置](docs/manual/integrations.md#codex-cli-hooks)
+- **其他客户端。** Cursor / Grok Build、Windsurf、VS Code、Gemini CLI、Antigravity 和 OpenCode 目前只通过 MCP 工具使用 rein，rein 还没有为它们提供 hook。其中允许改模型 base URL 的，可以用下面的代理记录会话。
 - **只记录的代理。** `rein serve --proxy` 监听 `127.0.0.1:8690`，记录 Claude Code、Codex（API key 或 ChatGPT 登录）、Cursor、Windsurf 以及任何 OpenAI 兼容客户端的对话，请求原样转发。[设置和 shell 别名](docs/manual/integrations.md#record-only-proxy)
 - **HTTP / SSE 与网页界面。** `rein serve --sse` 或 `--gui`，端口 8680；绑定非回环地址需要 token。[详情](docs/manual/integrations.md#remote-access-over-httpsse)
 
