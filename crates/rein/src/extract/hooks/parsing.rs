@@ -195,6 +195,10 @@ pub fn runtime_agent_label() -> String {
     if codex_runtime_markers_present() {
         return "codex".to_string();
     }
+    // Grok Build (formerly Cursor) terminal UI sets these for every hook.
+    if std::env::var("GROK_SESSION_ID").is_ok() || std::env::var("GROK_HOOK_EVENT").is_ok() {
+        return "grok-build".to_string();
+    }
     if std::env::var("CURSOR_TRACE_ID").is_ok() || std::env::var("CURSOR_AGENT").is_ok() {
         return "cursor".to_string();
     }
