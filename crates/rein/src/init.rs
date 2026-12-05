@@ -1,10 +1,13 @@
 /// Auto-configuration helpers for MCP clients.
 ///
 /// Scans well-known config paths (Claude Code, Claude Desktop, Cursor, Windsurf,
-/// VS Code, Gemini, Codex, OpenCode) and injects a `rein` MCP server entry when
-/// the config file already exists but rein is not yet configured.
+/// VS Code, Gemini, Antigravity, Codex, OpenCode) and injects a `rein` MCP
+/// server entry when the config file already exists but rein is not yet
+/// configured. Antigravity is the one exception to "file must exist": its
+/// shared `mcp_config.json` is only created once a server is added, so it is
+/// created when an Antigravity data directory is present.
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Atomically write `content` to `path`.
 ///
@@ -257,68 +260,1095 @@ pub fn atomic_write_string(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn auto_configure(dry_run: bool) -> anyhow::Result<()> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    if home.is_empty() {
-        anyhow::bail!("HOME environment variable is not set");
+/// The config layout a client reads, which decides how the `rein` entry is
+/// written and how `rein doctor` finds it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientShape {
+    /// `mcpServers.rein = { command, args }` (Claude, Cursor, Windsurf, Gemini, Antigravity)
+    McpServersJson,
+    /// VS Code user `mcp.json`: `servers.rein = { type: "stdio", command, args }`
+    VsCodeJson,
+    /// `opencode.json`: `mcp.rein = { type: "local", command: [..] }`
+    OpenCodeJson,
+    /// Codex `config.toml`: `[mcp_servers.rein]` plus hooks
+    CodexToml,
+    /// Grok Build terminal UI `config.toml`: `[mcp_servers.rein]` only
+    GrokToml,
+}
+
+/// One MCP client `rein init` knows how to configure.
+#[derive(Debug, Clone)]
+pub struct McpClient {
+    /// Stable id for `--only` / `--skip` and `--json` output.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub path: PathBuf,
+    pub shape: ClientShape,
+    /// Desktop app usually launched from the Dock / Start menu, which often
+    /// does not inherit the shell `PATH`; its entry gets an absolute command.
+    pub gui_app: bool,
+    /// The config file holds only MCP servers, so `rein init` may create it
+    /// when the app is installed but has never saved one. Files that also
+    /// hold the app's own state are never created by rein.
+    pub creatable: bool,
+    /// Directories whose presence means the app is installed.
+    pub install_dirs: Vec<PathBuf>,
+    /// Executables on `PATH` that mean the app is installed.
+    pub binaries: &'static [&'static str],
+    /// macOS app bundle names (in `/Applications` or `~/Applications`).
+    pub mac_apps: &'static [&'static str],
+}
+
+#[cfg(test)]
+impl McpClient {
+    /// A client with no install signals, for tests.
+    pub(crate) fn for_test(
+        name: &'static str,
+        path: PathBuf,
+        shape: ClientShape,
+        gui_app: bool,
+    ) -> Self {
+        McpClient {
+            id: name,
+            name,
+            path,
+            shape,
+            gui_app,
+            creatable: false,
+            install_dirs: Vec::new(),
+            binaries: &[],
+            mac_apps: &[],
+        }
+    }
+}
+
+/// The per-user application config directory: `~/Library/Application Support`
+/// on macOS, `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config`
+/// elsewhere.
+fn app_config_dir(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+    }
+}
+
+/// The user's home directory: `HOME`, or `USERPROFILE` on Windows.
+/// Shared by `rein init` and `rein doctor` so both inspect the same files.
+pub fn user_home() -> Option<PathBuf> {
+    let non_empty = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty());
+    non_empty("HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                non_empty("USERPROFILE")
+            } else {
+                None
+            }
+        })
+        .map(PathBuf::from)
+}
+
+fn env_dir(var: &str, default: PathBuf) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or(default)
+}
+
+/// Codex's config directory: `$CODEX_HOME` when set (absolute), else `~/.codex`.
+pub fn codex_home(home: &Path) -> PathBuf {
+    env_dir("CODEX_HOME", home.join(".codex"))
+}
+
+/// Every MCP client config location `rein init` and `rein doctor` look at.
+/// `CODEX_HOME` and `GROK_HOME` move those clients' config directories.
+pub fn known_mcp_clients(home: &Path) -> Vec<McpClient> {
+    let app = app_config_dir(home);
+    let codex_home = codex_home(home);
+    let grok_home = env_dir("GROK_HOME", home.join(".grok"));
+    let gemini = home.join(".gemini");
+    vec![
+        McpClient {
+            id: "claude-code",
+            name: "Claude Code",
+            path: home.join(".claude.json"),
+            shape: ClientShape::McpServersJson,
+            gui_app: false,
+            creatable: false,
+            install_dirs: vec![home.join(".claude")],
+            binaries: &["claude"],
+            mac_apps: &[],
+        },
+        McpClient {
+            id: "claude-desktop",
+            name: "Claude Desktop",
+            path: app.join("Claude").join("claude_desktop_config.json"),
+            shape: ClientShape::McpServersJson,
+            gui_app: true,
+            creatable: true,
+            install_dirs: vec![app.join("Claude")],
+            binaries: &[],
+            mac_apps: &["Claude.app"],
+        },
+        McpClient {
+            id: "cursor",
+            name: "Cursor / Grok Build",
+            path: home.join(".cursor").join("mcp.json"),
+            shape: ClientShape::McpServersJson,
+            gui_app: true,
+            creatable: true,
+            install_dirs: vec![home.join(".cursor")],
+            binaries: &["cursor"],
+            mac_apps: &["Cursor.app"],
+        },
+        McpClient {
+            id: "windsurf",
+            name: "Windsurf",
+            path: home
+                .join(".codeium")
+                .join("windsurf")
+                .join("mcp_config.json"),
+            shape: ClientShape::McpServersJson,
+            gui_app: true,
+            creatable: true,
+            install_dirs: vec![home.join(".codeium").join("windsurf")],
+            binaries: &["windsurf"],
+            mac_apps: &["Windsurf.app"],
+        },
+        McpClient {
+            id: "vscode",
+            name: "VS Code",
+            path: app.join("Code").join("User").join("mcp.json"),
+            shape: ClientShape::VsCodeJson,
+            gui_app: true,
+            creatable: true,
+            install_dirs: vec![app.join("Code").join("User")],
+            binaries: &["code"],
+            mac_apps: &["Visual Studio Code.app"],
+        },
+        McpClient {
+            id: "gemini",
+            name: "Gemini CLI",
+            path: gemini.join("settings.json"),
+            shape: ClientShape::McpServersJson,
+            gui_app: false,
+            creatable: false,
+            // `~/.gemini` is shared with Antigravity, so only the binary counts.
+            install_dirs: vec![],
+            binaries: &["gemini"],
+            mac_apps: &[],
+        },
+        McpClient {
+            id: "antigravity",
+            name: "Antigravity",
+            path: gemini.join("config").join("mcp_config.json"),
+            shape: ClientShape::McpServersJson,
+            gui_app: true,
+            creatable: true,
+            install_dirs: vec![
+                gemini.join("antigravity"),
+                gemini.join("antigravity-cli"),
+                gemini.join("antigravity-ide"),
+            ],
+            binaries: &["agy"],
+            mac_apps: &["Antigravity.app"],
+        },
+        McpClient {
+            id: "grok",
+            name: "Grok Build CLI",
+            path: grok_home.join("config.toml"),
+            shape: ClientShape::GrokToml,
+            gui_app: false,
+            creatable: false,
+            install_dirs: vec![grok_home],
+            binaries: &["grok"],
+            mac_apps: &[],
+        },
+        McpClient {
+            id: "codex",
+            name: "Codex",
+            path: codex_home.join("config.toml"),
+            shape: ClientShape::CodexToml,
+            gui_app: false,
+            creatable: false,
+            install_dirs: vec![codex_home],
+            binaries: &["codex"],
+            mac_apps: &[],
+        },
+        McpClient {
+            id: "opencode",
+            name: "OpenCode",
+            path: home.join(".config").join("opencode").join("opencode.json"),
+            shape: ClientShape::OpenCodeJson,
+            gui_app: false,
+            creatable: false,
+            install_dirs: vec![home.join(".config").join("opencode")],
+            binaries: &["opencode"],
+            mac_apps: &[],
+        },
+    ]
+}
+
+/// What `rein init` found for one client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientState {
+    /// No config file and no sign the app is installed.
+    NotInstalled,
+    /// The config already has a `rein` entry.
+    Configured,
+    /// The config exists without a `rein` entry.
+    Ready,
+    /// Installed, MCP-only config file missing or empty: rein creates it.
+    WillCreate,
+    /// Installed, but its config file also holds app state and does not
+    /// exist yet: start the app once, then run `rein init` again.
+    NeedsFirstRun,
+    /// The config exists but cannot be read or parsed.
+    Unreadable,
+    /// Grok Build CLI with a Cursor `mcp.json` present: Grok imports it.
+    CoveredByCursor,
+}
+
+impl ClientState {
+    fn label(self) -> &'static str {
+        match self {
+            ClientState::NotInstalled => "not installed",
+            ClientState::Configured => "configured",
+            ClientState::Ready => "ready",
+            ClientState::WillCreate => "ready (config will be created)",
+            ClientState::NeedsFirstRun => "installed, start it once first",
+            ClientState::Unreadable => "config unreadable",
+            ClientState::CoveredByCursor => "uses Cursor's mcp.json",
+        }
     }
 
-    let clients: Vec<(&str, String, &str)> = vec![
-        ("Claude Code", format!("{home}/.claude.json"), "json"),
-        (
-            "Claude Desktop",
-            format!("{home}/Library/Application Support/Claude/claude_desktop_config.json"),
-            "json",
-        ),
-        ("Cursor", format!("{home}/.cursor/mcp.json"), "json"),
-        (
-            "Windsurf",
-            format!("{home}/.codeium/windsurf/mcp_config.json"),
-            "json",
-        ),
-        (
-            "VS Code",
-            format!("{home}/Library/Application Support/Code/User/mcp.json"),
-            "json",
-        ),
-        ("Gemini", format!("{home}/.gemini/settings.json"), "json"),
-        ("Codex", format!("{home}/.codex/config.toml"), "toml"),
-        (
-            "OpenCode",
-            format!("{home}/.config/opencode/opencode.json"),
-            "json",
-        ),
-    ];
+    /// Selected when the user does not choose explicitly.
+    fn default_selected(self) -> bool {
+        matches!(self, ClientState::Ready | ClientState::WillCreate)
+    }
 
-    for (name, path, format) in &clients {
-        let path = Path::new(path);
-        if path.exists() {
-            if dry_run {
-                println!("[dry-run] Would configure {name} at {}", path.display());
+    /// `rein init` can write this client (re-running on `Configured` is a
+    /// no-op for the MCP entry and re-checks Codex hooks).
+    fn configurable(self) -> bool {
+        matches!(
+            self,
+            ClientState::Ready | ClientState::WillCreate | ClientState::Configured
+        )
+    }
+}
+
+/// Detection result for one client, also the `--list --json` row.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ClientStatus {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub state: ClientState,
+    pub config_path: PathBuf,
+    /// Command `rein init` would write.
+    pub command: String,
+    /// The command already in the config's `rein` entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_command: Option<String>,
+    /// Whether configuring also installs hooks (Codex).
+    pub hooks: bool,
+    /// Why the app counts as installed.
+    pub detected_by: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Filled for `--dry-run --json`: part of the plan.
+    pub selected: bool,
+    /// Grok Build: it will load rein through Cursor's `mcp.json` once
+    /// Cursor is configured in the same run.
+    #[serde(skip)]
+    pub covered_after_cursor: bool,
+}
+
+/// Inputs to detection that tests need to replace.
+pub struct DetectEnv<'a> {
+    pub on_path: &'a dyn Fn(&str) -> bool,
+    pub mac_app_dirs: Vec<PathBuf>,
+    pub gui_command: String,
+    pub no_hooks: bool,
+}
+
+impl DetectEnv<'_> {
+    fn real(home: &Path, no_hooks: bool) -> DetectEnv<'static> {
+        DetectEnv {
+            on_path: &|bin: &str| find_on_path(bin).is_some(),
+            mac_app_dirs: if cfg!(target_os = "macos") {
+                vec![PathBuf::from("/Applications"), home.join("Applications")]
             } else {
-                let result = match *name {
-                    "Codex" => configure_codex_client(path),
-                    "VS Code" => configure_vscode_client(path),
-                    "OpenCode" => configure_opencode_client(path),
-                    _ => configure_client(path, format),
-                };
-                match result {
-                    Ok(()) => println!("Configured {name}"),
-                    Err(e) => println!("Failed to configure {name}: {e}"),
+                vec![]
+            },
+            gui_command: resolve_rein_command(),
+            no_hooks,
+        }
+    }
+}
+
+pub fn detect_clients(clients: &[McpClient], env: &DetectEnv<'_>) -> Vec<ClientStatus> {
+    // Grok Build imports Cursor's mcp.json unless `[compat.cursor] mcps = false`.
+    let cursor_has_rein = clients
+        .iter()
+        .find(|c| c.id == "cursor")
+        .is_some_and(|c| c.path.exists() && matches!(rein_entry_command(c), Ok(Some(_))));
+    let mut statuses = clients
+        .iter()
+        .map(|client| {
+            let mut detected_by = Vec::new();
+            if client.path.exists() {
+                detected_by.push(format!("config {}", client.path.display()));
+            }
+            for dir in &client.install_dirs {
+                if dir.is_dir() {
+                    detected_by.push(format!("dir {}", dir.display()));
                 }
             }
-        } else {
-            println!("- {name}: not found");
+            for bin in client.binaries {
+                if (env.on_path)(bin) {
+                    detected_by.push(format!("`{bin}` on PATH"));
+                }
+            }
+            for app in client.mac_apps {
+                if let Some(dir) = env.mac_app_dirs.iter().find(|d| d.join(app).is_dir()) {
+                    detected_by.push(format!("{}", dir.join(app).display()));
+                }
+            }
+
+            let mut configured_command = None;
+            let mut note = None;
+            let mut state = if client.path.exists() {
+                match rein_entry_command(client) {
+                    Ok(Some(cmd)) => {
+                        configured_command = Some(cmd);
+                        ClientState::Configured
+                    }
+                    Ok(None) => {
+                        let empty = std::fs::read_to_string(&client.path)
+                            .is_ok_and(|c| c.trim().is_empty());
+                        let toml =
+                            matches!(client.shape, ClientShape::CodexToml | ClientShape::GrokToml);
+                        let symlink = std::fs::symlink_metadata(&client.path)
+                            .is_ok_and(|m| m.file_type().is_symlink());
+                        if empty && symlink && !toml {
+                            note = Some(
+                                "config is a symlink to an empty file; put `{}` in it first"
+                                    .to_string(),
+                            );
+                            ClientState::Unreadable
+                        } else if empty && client.creatable {
+                            ClientState::WillCreate
+                        } else if empty && !toml {
+                            note = Some("config file is empty".to_string());
+                            ClientState::Unreadable
+                        } else {
+                            ClientState::Ready
+                        }
+                    }
+                    Err(e) => {
+                        note = Some(e);
+                        ClientState::Unreadable
+                    }
+                }
+            } else if detected_by.is_empty() {
+                ClientState::NotInstalled
+            } else if client.creatable {
+                ClientState::WillCreate
+            } else {
+                ClientState::NeedsFirstRun
+            };
+            if client.shape == ClientShape::GrokToml
+                && matches!(state, ClientState::Ready | ClientState::NeedsFirstRun)
+                && cursor_has_rein
+                && grok_imports_cursor(&client.path)
+            {
+                state = ClientState::CoveredByCursor;
+            }
+            if client.id == "antigravity" && state != ClientState::NotInstalled {
+                if let Some(home) = client
+                    .path
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .and_then(Path::to_str)
+                {
+                    if let Some(legacy) = antigravity_legacy_note(home) {
+                        note = Some(legacy);
+                    }
+                }
+            }
+            let legacy = (client.shape == ClientShape::CodexToml && state == ClientState::Ready)
+                .then(|| codex_legacy_entry_summary(&client.path))
+                .flatten();
+            ClientStatus {
+                id: client.id,
+                name: client.name,
+                state,
+                config_path: client.path.clone(),
+                command: if let Some(legacy) = legacy {
+                    legacy
+                } else if client.gui_app {
+                    env.gui_command.clone()
+                } else {
+                    "rein".to_string()
+                },
+                configured_command,
+                hooks: client.shape == ClientShape::CodexToml && !env.no_hooks,
+                detected_by,
+                note,
+                selected: false,
+                covered_after_cursor: false,
+            }
+        })
+        .collect::<Vec<_>>();
+    let cursor_pending = statuses
+        .iter()
+        .any(|s| s.id == "cursor" && s.state.default_selected());
+    for (st, client) in statuses.iter_mut().zip(clients) {
+        if client.shape == ClientShape::GrokToml
+            && matches!(st.state, ClientState::Ready | ClientState::NeedsFirstRun)
+            && cursor_pending
+            && grok_imports_cursor(&client.path)
+        {
+            st.covered_after_cursor = true;
+            st.note =
+                Some("will load rein from Cursor's mcp.json once Cursor is configured".into());
+        }
+    }
+    statuses
+}
+
+/// What `configure_toml_client` will copy from an old `[mcp.rein]` entry,
+/// for the plan: its command, or `remote url` (the url itself is not shown).
+fn codex_legacy_entry_summary(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let root: toml::Value = toml::from_str(&raw).ok()?;
+    let entry = root.get("mcp")?.get("rein")?;
+    let what = match entry.get("command").and_then(|c| c.as_str()) {
+        Some(c) => c.to_string(),
+        None if entry.get("url").is_some() => "remote url".to_string(),
+        None => return None,
+    };
+    Some(format!("{what} (copied from [mcp.rein])"))
+}
+
+/// Whether Grok Build imports Cursor's `mcp.json`: on unless its config
+/// sets `[compat.cursor] mcps = false`. A missing or unparsable config keeps
+/// the default.
+pub fn grok_imports_cursor(grok_config: &Path) -> bool {
+    std::fs::read_to_string(grok_config)
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|root| root.get("compat")?.get("cursor")?.get("mcps")?.as_bool())
+        .unwrap_or(true)
+}
+
+/// The command written into desktop-app entries: the `rein` the shell would
+/// run (kept as found, so a Homebrew or cargo symlink keeps tracking
+/// upgrades), else this executable unless it is a cargo build artifact,
+/// else plain `rein`.
+fn resolve_rein_command() -> String {
+    if let Some(found) = find_on_path("rein") {
+        return found.display().to_string();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let in_target = exe.components().any(|c| c.as_os_str() == "target");
+        if exe.is_absolute() && !in_target {
+            return exe.display().to_string();
+        }
+    }
+    "rein".to_string()
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    // Windows: keep an explicit extension (`rein.exe`), else try the usual
+    // executable ones (`code.cmd` launchers included).
+    let files: Vec<String> = if cfg!(windows) && Path::new(name).extension().is_none() {
+        [".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .map(|ext| format!("{name}{ext}"))
+            .collect()
+    } else {
+        vec![name.to_string()]
+    };
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| files.iter().map(move |f| dir.join(f)))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// The `rein` entry's command in a client config, for `rein init` and
+/// `rein doctor`. `Ok(None)`: the file has no `rein` entry. `Ok(Some(""))`:
+/// a remote (url) entry, nothing local to start. `Err`: unreadable,
+/// unparsable, or a `rein` entry with neither a command nor a url. Error
+/// text never quotes the file's contents (it may hold credentials).
+pub fn rein_entry_command(client: &McpClient) -> Result<Option<String>, String> {
+    const NO_COMMAND: &str = "the `rein` entry has neither a command nor a url";
+    let raw = std::fs::read_to_string(&client.path).map_err(|e| e.to_string())?;
+    match client.shape {
+        ClientShape::CodexToml | ClientShape::GrokToml => {
+            let root: toml::Value =
+                toml::from_str(&raw).map_err(|e| toml_syntax_error(&raw, &e))?;
+            let servers = match root.get("mcp_servers") {
+                None => return Ok(None),
+                Some(t) if !t.is_table() => return Err("`mcp_servers` is not a table".to_string()),
+                Some(t) => t,
+            };
+            let Some(entry) = servers.get("rein") else {
+                return Ok(None);
+            };
+            match entry.get("command").and_then(|c| c.as_str()) {
+                Some(c) if !c.trim().is_empty() => Ok(Some(c.to_string())),
+                _ if entry.get("url").and_then(|u| u.as_str()).is_some() => Ok(Some(String::new())),
+                _ => Err(NO_COMMAND.to_string()),
+            }
+        }
+        shape => {
+            // Empty (e.g. Antigravity's post-migration placeholder): no servers.
+            if raw.trim().is_empty() {
+                return Ok(None);
+            }
+            let root: serde_json::Value =
+                serde_json::from_str(&strip_jsonc(&raw)).map_err(|e| json_syntax_error(&e))?;
+            let key = match shape {
+                ClientShape::VsCodeJson => "servers",
+                ClientShape::OpenCodeJson => "mcp",
+                _ => "mcpServers",
+            };
+            if !root.is_object() {
+                return Err("config is not a JSON object".to_string());
+            }
+            let servers = match root.get(key) {
+                None => return Ok(None),
+                Some(m) if !m.is_object() => return Err(format!("`{key}` is not a JSON object")),
+                Some(m) => m,
+            };
+            let Some(entry) = servers.get("rein") else {
+                return Ok(None);
+            };
+            // OpenCode wants the command as one array; the others a string.
+            let command = match (shape, entry.get("command")) {
+                (ClientShape::OpenCodeJson, Some(serde_json::Value::Array(parts))) => {
+                    parts.first().and_then(|c| c.as_str())
+                }
+                (ClientShape::OpenCodeJson, Some(serde_json::Value::String(_))) => {
+                    return Err(
+                        "OpenCode needs `command` as an array, e.g. [\"rein\", \"serve\"]"
+                            .to_string(),
+                    )
+                }
+                (_, Some(serde_json::Value::String(c))) => Some(c.as_str()),
+                (_, Some(serde_json::Value::Array(_))) => {
+                    return Err(
+                        "`command` must be a string here; put arguments in `args`".to_string()
+                    )
+                }
+                _ => None,
+            };
+            match command {
+                Some(c) if !c.trim().is_empty() => Ok(Some(c.to_string())),
+                _ if ["url", "serverUrl", "httpUrl"]
+                    .iter()
+                    .any(|k| entry.get(*k).and_then(|u| u.as_str()).is_some()) =>
+                {
+                    Ok(Some(String::new()))
+                }
+                _ => Err(NO_COMMAND.to_string()),
+            }
+        }
+    }
+}
+
+/// Whether the `rein` entry's command can only be resolved by the client:
+/// it uses a `${...}` substitution (VS Code) or the entry sets its own
+/// `PATH` in `env`. Doctor reports such commands as unverified.
+pub fn rein_entry_command_is_client_resolved(client: &McpClient, command: &str) -> bool {
+    if command.contains("${") {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(&client.path) else {
+        return false;
+    };
+    let env_has_path = |env: Option<&serde_json::Value>| {
+        env.and_then(|e| e.as_object())
+            .is_some_and(|e| e.contains_key("PATH"))
+    };
+    match client.shape {
+        ClientShape::CodexToml | ClientShape::GrokToml => toml::from_str::<toml::Value>(&raw)
+            .ok()
+            .and_then(|r| {
+                r.get("mcp_servers")?
+                    .get("rein")?
+                    .get("env")?
+                    .get("PATH")
+                    .map(|_| ())
+            })
+            .is_some(),
+        shape => {
+            let key = match shape {
+                ClientShape::VsCodeJson => "servers",
+                ClientShape::OpenCodeJson => "mcp",
+                _ => "mcpServers",
+            };
+            serde_json::from_str::<serde_json::Value>(&strip_jsonc(&raw))
+                .ok()
+                .is_some_and(|root| {
+                    let entry = &root[key]["rein"];
+                    env_has_path(entry.get("env")) || env_has_path(entry.get("environment"))
+                })
+        }
+    }
+}
+
+/// Position of a TOML syntax error without the source excerpt that
+/// `toml::de::Error`'s `Display` includes.
+fn toml_syntax_error(raw: &str, e: &toml::de::Error) -> String {
+    let Some(before) = e.span().and_then(|span| raw.get(..span.start)) else {
+        return "TOML syntax error".to_string();
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    format!("TOML syntax error at line {line}, column {column}")
+}
+
+/// Position of a JSON syntax error, never the offending text.
+fn json_syntax_error(e: &serde_json::Error) -> String {
+    format!(
+        "JSON syntax error at line {}, column {}",
+        e.line(),
+        e.column()
+    )
+}
+
+/// Whether a configured command can be started: an absolute or relative
+/// path must be an executable file; a bare name must be found on `PATH`.
+pub fn command_resolves(command: &str) -> bool {
+    if command.is_empty() {
+        return true; // remote entry, nothing local to resolve
+    }
+    let path = Path::new(command);
+    if path.components().count() > 1 || path.is_absolute() {
+        is_executable_file(path)
+    } else {
+        find_on_path(command).is_some()
+    }
+}
+
+/// Options for `rein init`.
+#[derive(Debug, Default, Clone)]
+pub struct InitOptions {
+    pub dry_run: bool,
+    pub list: bool,
+    pub json: bool,
+    /// Comma-separated client ids to configure (no prompt).
+    pub only: Option<String>,
+    /// Comma-separated client ids to leave out.
+    pub skip: Option<String>,
+    /// Configure every detected client without asking.
+    pub yes: bool,
+    /// Codex: add the MCP server only, no hooks.
+    pub no_hooks: bool,
+}
+
+fn parse_ids(raw: &str, statuses: &[ClientStatus]) -> anyhow::Result<Vec<&'static str>> {
+    let mut out = Vec::new();
+    for id in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(st) = statuses.iter().find(|s| s.id == id) else {
+            let valid: Vec<_> = statuses.iter().map(|s| s.id).collect();
+            anyhow::bail!("unknown client `{id}`; valid ids: {}", valid.join(", "));
+        };
+        if !out.contains(&st.id) {
+            out.push(st.id);
+        }
+    }
+    Ok(out)
+}
+
+/// Mark `selected` on each status: `--only` if given, else the defaults,
+/// minus `--skip`. Errors when `--only` names a client that cannot be
+/// configured right now.
+pub fn plan_selection(statuses: &mut [ClientStatus], opts: &InitOptions) -> anyhow::Result<()> {
+    let skip = match &opts.skip {
+        Some(raw) => parse_ids(raw, statuses)?,
+        None => Vec::new(),
+    };
+    match &opts.only {
+        Some(raw) => {
+            let only = parse_ids(raw, statuses)?;
+            for st in statuses.iter_mut() {
+                st.selected = only.contains(&st.id) && !skip.contains(&st.id);
+                if st.selected
+                    && !st.state.configurable()
+                    && st.state != ClientState::CoveredByCursor
+                {
+                    anyhow::bail!(
+                        "cannot configure {} ({}): {}",
+                        st.id,
+                        st.state.label(),
+                        st.note.as_deref().unwrap_or(match st.state {
+                            ClientState::NeedsFirstRun =>
+                                "start the app once so it creates its config, then run rein init again",
+                            ClientState::CoveredByCursor =>
+                                "Grok Build already loads rein from Cursor's mcp.json",
+                            _ => "no config file and the app does not look installed",
+                        })
+                    );
+                }
+            }
+        }
+        None => {
+            for st in statuses.iter_mut() {
+                st.selected = st.state.default_selected() && !skip.contains(&st.id);
+            }
+            let cursor_selected = statuses.iter().any(|s| s.id == "cursor" && s.selected);
+            for st in statuses.iter_mut() {
+                if st.covered_after_cursor && cursor_selected {
+                    st.selected = false;
+                }
+            }
         }
     }
     Ok(())
 }
 
-fn configure_client(path: &Path, format: &str) -> anyhow::Result<()> {
-    match format {
-        "json" => configure_json_client(path),
-        "toml" => configure_toml_client(path),
-        _ => anyhow::bail!("unsupported config format: {format}"),
+/// Parse the interactive answer: empty = keep the defaults, `all`, `none`,
+/// or numbers (1-based, comma or space separated) into `choices`.
+fn parse_selection_answer(
+    answer: &str,
+    choices: usize,
+    defaults: &[usize],
+) -> Result<Vec<usize>, String> {
+    let answer = answer.trim().to_ascii_lowercase();
+    match answer.as_str() {
+        "" => return Ok(defaults.to_vec()),
+        "all" | "a" => return Ok((0..choices).collect()),
+        "none" | "n" | "q" => return Ok(Vec::new()),
+        _ => {}
+    }
+    let mut picked = Vec::new();
+    for part in answer.split(|c: char| c == ',' || c.is_whitespace()) {
+        if part.is_empty() {
+            continue;
+        }
+        let n: usize = part
+            .parse()
+            .map_err(|_| format!("`{part}` is not a number"))?;
+        if n == 0 || n > choices {
+            return Err(format!("{n} is not between 1 and {choices}"));
+        }
+        if !picked.contains(&(n - 1)) {
+            picked.push(n - 1);
+        }
+    }
+    Ok(picked)
+}
+
+fn print_status_table(statuses: &[ClientStatus], show_selected: bool) {
+    for st in statuses {
+        let mark = if !show_selected {
+            ""
+        } else if st.selected {
+            "[x] "
+        } else {
+            "[ ] "
+        };
+        println!("{mark}{:<20} {:<12} {}", st.name, st.id, st.state.label());
+        if st.state != ClientState::NotInstalled {
+            println!("      file: {}", st.config_path.display());
+            if st.state.configurable() && st.state != ClientState::Configured {
+                let hooks = if st.hooks { " + Codex hooks" } else { "" };
+                println!("      writes: command `{}`{hooks}", st.command);
+            } else if st.state == ClientState::Configured && st.hooks {
+                println!("      writes: Codex hooks (any of the six handlers still missing)");
+            }
+            match st.configured_command.as_deref() {
+                Some("") => println!("      current entry: remote (url)"),
+                Some(cmd) => println!("      current command: `{cmd}`"),
+                None => {}
+            }
+        }
+        if let Some(note) = &st.note {
+            println!("      note: {note}");
+        }
+    }
+}
+
+/// Indexes of the clients offered in the interactive prompt: configurable
+/// ones, minus `--skip` (so `all` cannot bring a skipped client back).
+fn interactive_choices(
+    statuses: &[ClientStatus],
+    opts: &InitOptions,
+) -> anyhow::Result<Vec<usize>> {
+    let skip = match &opts.skip {
+        Some(raw) => parse_ids(raw, statuses)?,
+        None => Vec::new(),
+    };
+    Ok(statuses
+        .iter()
+        .enumerate()
+        .filter(|(_, st)| st.state.configurable() && !skip.contains(&st.id))
+        .map(|(i, _)| i)
+        .collect())
+}
+
+fn codex_selected(statuses: &[ClientStatus]) -> bool {
+    statuses.iter().any(|s| s.id == "codex" && s.selected)
+}
+
+/// What `run_init` was allowed to do, so `--proxy` follows the same gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitOutcome {
+    /// `--list` or `--dry-run`: nothing written by design.
+    ReadOnly,
+    /// No terminal and neither `--yes` nor `--only`: only the plan was printed.
+    PlanOnly,
+    /// The user's selection was applied (possibly an empty one).
+    Applied,
+}
+
+/// `rein init`: detect installed coding agents, let the user choose, and
+/// write rein into the chosen ones. Errors if any selected client failed.
+///
+/// The `bool` says whether Codex is in the final selection (for dry runs,
+/// in the plan), so `--proxy` only touches Codex's config when it is.
+pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
+    let home_path =
+        user_home().ok_or_else(|| anyhow::anyhow!("HOME environment variable is not set"))?;
+    let home = home_path.to_string_lossy().into_owned();
+    let clients = known_mcp_clients(&home_path);
+    let env = DetectEnv::real(&home_path, opts.no_hooks);
+    let mut statuses = detect_clients(&clients, &env);
+
+    if opts.list {
+        if opts.json {
+            println!("{}", serde_json::to_string_pretty(&statuses)?);
+        } else {
+            print_status_table(&statuses, false);
+        }
+        return Ok((InitOutcome::ReadOnly, codex_selected(&statuses)));
+    }
+
+    plan_selection(&mut statuses, opts)?;
+
+    if opts.dry_run {
+        if opts.json {
+            println!("{}", serde_json::to_string_pretty(&statuses)?);
+        } else {
+            println!("[dry-run] nothing is written. Plan ([x] = would be configured):");
+            print_status_table(&statuses, true);
+        }
+        return Ok((InitOutcome::ReadOnly, codex_selected(&statuses)));
+    }
+
+    let explicit = opts.only.is_some() || opts.yes;
+    if !explicit {
+        use std::io::IsTerminal;
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if !interactive {
+            println!("Detected clients ([x] = would be configured):");
+            print_status_table(&statuses, true);
+            println!(
+                "Nothing written: not running in a terminal. Re-run with --yes to \
+                 configure the [x] clients, or --only <ids> to choose."
+            );
+            return Ok((InitOutcome::PlanOnly, codex_selected(&statuses)));
+        }
+        let choices = interactive_choices(&statuses, opts)?;
+        if choices.is_empty() {
+            print_status_table(&statuses, false);
+            println!("No coding agent found that rein can configure.");
+            return Ok((InitOutcome::Applied, codex_selected(&statuses)));
+        }
+        println!("Coding agents rein can configure:");
+        let defaults: Vec<usize> = choices
+            .iter()
+            .enumerate()
+            .filter(|(_, &i)| statuses[i].selected)
+            .map(|(n, _)| n)
+            .collect();
+        for (n, &i) in choices.iter().enumerate() {
+            let st = &statuses[i];
+            let mark = if st.selected { "x" } else { " " };
+            let hooks = if st.hooks { " + Codex hooks" } else { "" };
+            println!(
+                "  {}. [{mark}] {:<20} {}  ({}){hooks}",
+                n + 1,
+                st.name,
+                st.config_path.display(),
+                st.state.label()
+            );
+            if let Some(note) = &st.note {
+                println!("         note: {note}");
+            }
+        }
+        let picked = loop {
+            print!("Configure which? Enter = the [x] ones, numbers like 1,3, `all` or `none`: ");
+            io::stdout().flush()?;
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line)? == 0 {
+                break Vec::new();
+            }
+            match parse_selection_answer(&line, choices.len(), &defaults) {
+                Ok(p) => break p,
+                Err(e) => println!("  {e}"),
+            }
+        };
+        for st in statuses.iter_mut() {
+            st.selected = false;
+        }
+        for n in picked {
+            statuses[choices[n]].selected = true;
+        }
+    }
+
+    let selected: Vec<&ClientStatus> = statuses.iter().filter(|s| s.selected).collect();
+    if selected.is_empty() {
+        println!("Nothing selected; no files changed.");
+        return Ok((InitOutcome::Applied, codex_selected(&statuses)));
+    }
+    let mut configured = Vec::new();
+    let mut configured_ids: Vec<&str> = Vec::new();
+    let mut failed = Vec::new();
+    for st in selected {
+        let client = clients
+            .iter()
+            .find(|c| c.id == st.id)
+            .expect("status comes from the client list");
+        if st.state == ClientState::CoveredByCursor {
+            println!(
+                "{} already loads rein from Cursor's mcp.json; nothing to do",
+                st.name
+            );
+            continue;
+        }
+        if st.covered_after_cursor && configured_ids.contains(&"cursor") {
+            println!(
+                "Skipped {}: it loads rein from Cursor's mcp.json, configured above",
+                st.name
+            );
+            continue;
+        }
+        match configure_one(client, st, &home, opts.no_hooks) {
+            Ok(()) => {
+                println!("Configured {} ({})", st.name, st.config_path.display());
+                configured.push(st.name);
+                configured_ids.push(st.id);
+            }
+            Err(e) => {
+                println!("Failed to configure {}: {e}", st.name);
+                failed.push(st.id);
+            }
+        }
+        if let Some(note) = &st.note {
+            println!("  note: {note}");
+        }
+    }
+    if !configured.is_empty() {
+        println!(
+            "Restart {} so it loads rein; then `rein doctor` checks the entries (mcp_clients).",
+            configured.join(", ")
+        );
+    }
+    if !failed.is_empty() {
+        anyhow::bail!("could not configure: {}", failed.join(", "));
+    }
+    Ok((InitOutcome::Applied, codex_selected(&statuses)))
+}
+
+fn configure_one(
+    client: &McpClient,
+    status: &ClientStatus,
+    home: &str,
+    no_hooks: bool,
+) -> anyhow::Result<()> {
+    let path = client.path.as_path();
+    let command = status.command.as_str();
+    match client.shape {
+        ClientShape::CodexToml if no_hooks => configure_toml_client(path),
+        ClientShape::CodexToml => configure_codex_client(path),
+        ClientShape::GrokToml => configure_grok_client(path),
+        ClientShape::OpenCodeJson => configure_opencode_client(path),
+        ClientShape::VsCodeJson if client.creatable => {
+            create_or_merge_json(path, "servers", vscode_entry(command))
+        }
+        ClientShape::VsCodeJson => configure_vscode_client_with(path, command),
+        ClientShape::McpServersJson if client.id == "antigravity" => {
+            configure_antigravity_client_with(path, home, command)
+        }
+        ClientShape::McpServersJson if client.creatable => {
+            create_or_merge_json(path, "mcpServers", mcp_servers_entry(command))
+        }
+        ClientShape::McpServersJson => configure_json_client_with(path, command),
+    }
+}
+
+/// For MCP-only JSON configs rein may create: when the file is missing or
+/// empty, publish the complete config (with the `rein` entry) in one
+/// no-replace step; otherwise merge into the existing file.
+fn create_or_merge_json(
+    path: &Path,
+    servers_key: &str,
+    entry: serde_json::Value,
+) -> anyhow::Result<()> {
+    let mut root = serde_json::Map::new();
+    root.insert(
+        servers_key.to_string(),
+        serde_json::json!({ "rein": entry.clone() }),
+    );
+    let full = serde_json::to_string_pretty(&root)?;
+    if ensure_json_file(path, &full)? {
+        return Ok(());
+    }
+    configure_json_server_entry(path, servers_key, entry)
+}
+
+/// Publish `content` at `path` if the file is missing or whitespace-only,
+/// without ever overwriting what the client writes at the same moment: a
+/// missing file is published with a no-replace link, an empty one is moved
+/// aside first. `Ok(true)`: `content` is now the file. `Ok(false)`: the
+/// file has (or gained) content of its own; merge into it.
+fn ensure_json_file(path: &Path, content: &str) -> anyhow::Result<bool> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(publish_new_file(path, content)?),
+        Err(e) => Err(e.into()),
+        Ok(meta) if meta.is_file() => {
+            if std::fs::read_to_string(path).is_ok_and(|c| c.trim().is_empty()) {
+                replace_empty_file(path, content)
+            } else {
+                Ok(false)
+            }
+        }
+        Ok(_) => Ok(false),
     }
 }
 
@@ -437,30 +1467,33 @@ fn strip_jsonc(s: &str) -> String {
 
 /// Claude Desktop / Claude Code / Cursor / Windsurf / Gemini: the
 /// `mcpServers.<name>` map with `command` + `args`.
+#[cfg(test)]
 fn configure_json_client(path: &Path) -> anyhow::Result<()> {
-    configure_json_server_entry(
-        path,
-        "mcpServers",
-        serde_json::json!({
-            "command": "rein",
-            "args": ["serve"]
-        }),
-    )
+    configure_json_client_with(path, "rein")
+}
+
+fn configure_json_client_with(path: &Path, command: &str) -> anyhow::Result<()> {
+    configure_json_server_entry(path, "mcpServers", mcp_servers_entry(command))
 }
 
 /// VS Code's user `mcp.json` (audit U19-02): servers live under `servers`,
 /// each with an explicit transport `type`. A `mcpServers` entry there is
 /// ignored by VS Code.
+#[cfg(test)]
 fn configure_vscode_client(path: &Path) -> anyhow::Result<()> {
-    configure_json_server_entry(
-        path,
-        "servers",
-        serde_json::json!({
-            "type": "stdio",
-            "command": "rein",
-            "args": ["serve"]
-        }),
-    )
+    configure_vscode_client_with(path, "rein")
+}
+
+fn configure_vscode_client_with(path: &Path, command: &str) -> anyhow::Result<()> {
+    configure_json_server_entry(path, "servers", vscode_entry(command))
+}
+
+fn vscode_entry(command: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "stdio",
+        "command": command,
+        "args": ["serve"]
+    })
 }
 
 /// OpenCode's `opencode.json` (audit U19-02): servers live under `mcp`, a
@@ -477,44 +1510,268 @@ fn configure_opencode_client(path: &Path) -> anyhow::Result<()> {
     )
 }
 
+/// Antigravity (IDE, CLI `agy` and App) shares one global MCP file,
+/// `~/.gemini/config/mcp_config.json`, with the usual `mcpServers` map.
+/// Antigravity creates it lazily, and its settings migration leaves it as a
+/// 0-byte file, so unlike every other client a missing or empty file is
+/// filled here. Neither path can overwrite a save the client makes at the
+/// same moment: a missing file is published with a no-replace link, and an
+/// empty one is first moved aside atomically (see `replace_empty_file`).
+///
+/// Releases before the shared file read `~/.gemini/antigravity/mcp_config.json`.
+/// That file is never written (copying entries between the two files could
+/// widen the permissions of credentials in `env`); when it looks active, the
+/// user is told to update Antigravity or add rein there by hand.
+#[cfg(test)]
+fn configure_antigravity_client(path: &Path, home: &str) -> anyhow::Result<()> {
+    configure_antigravity_client_with(path, home, "rein")
+}
+
+fn configure_antigravity_client_with(path: &Path, home: &str, command: &str) -> anyhow::Result<()> {
+    create_or_merge_json(path, "mcpServers", mcp_servers_entry(command))?;
+    if let Some(note) = antigravity_legacy_note(home) {
+        println!("  note: {note}");
+    }
+    Ok(())
+}
+
+fn mcp_servers_entry(command: &str) -> serde_json::Value {
+    serde_json::json!({
+        "command": command,
+        "args": ["serve"]
+    })
+}
+
+/// Grok Build terminal UI (`~/.grok/config.toml`): add `[mcp_servers.rein]`
+/// with `toml_edit`, so the user's comments and layout survive.
+fn configure_grok_client(path: &Path) -> anyhow::Result<()> {
+    let content = std::fs::read_to_string(path)?;
+    let mut doc: toml_edit::DocumentMut = content.parse()?;
+    if doc
+        .get("mcp_servers")
+        .and_then(|t| t.as_table_like())
+        .is_some_and(|t| t.contains_key("rein"))
+    {
+        println!("  (rein already configured, skipping)");
+        return Ok(());
+    }
+    let servers_item = doc.entry("mcp_servers").or_insert_with(|| {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        toml_edit::Item::Table(t)
+    });
+    // `mcp_servers = {}` (inline): promote to a regular table, keeping entries.
+    if let Some(inline) = servers_item.as_inline_table() {
+        *servers_item = toml_edit::Item::Table(inline.clone().into_table());
+    }
+    let servers = servers_item
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("mcp_servers is not a table"))?;
+    let mut rein = toml_edit::Table::new();
+    rein.insert("command", toml_edit::value("rein"));
+    let mut args = toml_edit::Array::new();
+    args.push("serve");
+    rein.insert("args", toml_edit::value(args));
+    servers.insert("rein", toml_edit::Item::Table(rein));
+
+    std::fs::copy(path, path.with_extension("toml.bak")).ok();
+    atomic_write_string(path, &doc.to_string())?;
+    Ok(())
+}
+
+/// A note when the legacy per-IDE config may still be read by an old
+/// Antigravity IDE but has no `rein` entry, or cannot be inspected.
+/// Missing or empty (current releases can leave an empty placeholder): `None`.
+fn antigravity_legacy_note(home: &str) -> Option<String> {
+    let legacy = Path::new(home).join(".gemini/antigravity/mcp_config.json");
+    let content = match std::fs::read_to_string(&legacy) {
+        Ok(c) if c.trim().is_empty() => return None,
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(format!(
+                "cannot read legacy Antigravity config {}: {e}",
+                legacy.display()
+            ))
+        }
+    };
+    let has_rein = serde_json::from_str::<serde_json::Value>(&strip_jsonc(&content))
+        .ok()
+        .and_then(|root| root.get("mcpServers").and_then(|m| m.get("rein")).cloned())
+        .is_some();
+    if has_rein {
+        None
+    } else {
+        Some(format!(
+            "{} is in use but has no rein entry; older Antigravity IDE releases read it. \
+             Update Antigravity, or add the same rein entry there by hand.",
+            legacy.display()
+        ))
+    }
+}
+
 /// Insert `rein` into the client's server map at `servers_key`, creating
 /// the map when absent and leaving every other entry untouched.
+///
+/// The file is read again right before the atomic rename; if the client
+/// saved it in between, the merge starts over from the new content instead
+/// of replacing the client's save with a stale copy.
 fn configure_json_server_entry(
     path: &Path,
     servers_key: &str,
     entry: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let content = std::fs::read_to_string(path)?;
-    // Create a backup before modifying
-    let backup = path.with_extension("json.bak");
-    std::fs::copy(path, &backup).ok();
-    // Support JSONC (comments + trailing commas) used by VS Code / Cursor
-    let cleaned = strip_jsonc(&content);
-    let mut root: serde_json::Value = serde_json::from_str(&cleaned)?;
+    const ATTEMPTS: usize = 3;
+    for _ in 0..ATTEMPTS {
+        let content = std::fs::read_to_string(path)?;
+        // Support JSONC (comments + trailing commas) used by VS Code / Cursor
+        let cleaned = strip_jsonc(&content);
+        let mut root: serde_json::Value =
+            serde_json::from_str(&cleaned).map_err(|e| anyhow::anyhow!(json_syntax_error(&e)))?;
 
-    let servers = root
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("config is not a JSON object"))?
-        .entry(servers_key)
-        .or_insert_with(|| serde_json::json!({}));
+        let servers = root
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("config is not a JSON object"))?
+            .entry(servers_key)
+            .or_insert_with(|| serde_json::json!({}));
 
-    let servers_obj = servers
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("{servers_key} is not a JSON object"))?;
+        let servers_obj = servers
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("{servers_key} is not a JSON object"))?;
 
-    if servers_obj.contains_key("rein") {
-        println!("  (rein already configured, skipping)");
+        if servers_obj.contains_key("rein") {
+            println!("  (rein already configured, skipping)");
+            return Ok(());
+        }
+
+        servers_obj.insert("rein".to_string(), entry.clone());
+
+        let formatted = serde_json::to_string_pretty(&root)?;
+        if std::fs::read_to_string(path)? != content {
+            continue; // the client saved meanwhile: merge into its version
+        }
+        // `copy` keeps the original's permissions (it may hold credentials).
+        std::fs::copy(path, path.with_extension("json.bak")).ok();
+        // Atomic write: ~/.claude.json corruption breaks Claude Code launch entirely
+        // (it refuses to parse partial JSON and drops every pre-existing MCP server,
+        // not just rein). See `atomic_write_string` docs for failure-mode rationale.
+        atomic_write_string(path, &formatted)?;
         return Ok(());
     }
+    anyhow::bail!(
+        "{} kept changing while rein init was updating it; close the app and run rein init again",
+        path.display()
+    )
+}
 
-    servers_obj.insert("rein".to_string(), entry);
+/// Replace a whitespace-only `path` with `content` without ever discarding
+/// data another process writes concurrently.
+///
+/// The file is renamed aside (atomic), then checked again: if it gained
+/// content in the meantime it is linked back (no-replace) and left for the
+/// normal merge; otherwise `content` is published with the same no-replace
+/// link, so a file the client created after the rename wins and is merged
+/// into instead.
+fn replace_empty_file(path: &Path, content: &str) -> anyhow::Result<bool> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("path has no file name"))?
+        .to_string_lossy()
+        .into_owned();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let aside = path.with_file_name(format!(
+        ".{file_name}.rein-empty-{}-{nanos}",
+        std::process::id()
+    ));
+    match std::fs::rename(path, &aside) {
+        Ok(()) => {}
+        // Someone replaced or removed it first; let the caller re-read.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    }
+    let still_empty = std::fs::read_to_string(&aside).is_ok_and(|c| c.trim().is_empty());
+    if still_empty {
+        let published = match publish_new_file(path, content) {
+            Ok(p) => p,
+            Err(e) => {
+                // Put the original back (no-replace: a file the client
+                // created meanwhile wins and the empty one stays aside).
+                return match std::fs::hard_link(&aside, path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&aside);
+                        Err(anyhow::anyhow!("could not write {}: {e}", path.display()))
+                    }
+                    Err(_) => Err(anyhow::anyhow!(
+                        "could not write {}: {e}; the original (empty) file is at {}",
+                        path.display(),
+                        aside.display()
+                    )),
+                };
+            }
+        };
+        // Kept, not deleted: a client that had the file open writes into
+        // this inode, so its save survives as the `.bak`.
+        let _ = std::fs::rename(&aside, path.with_extension("json.bak"));
+        return Ok(published);
+    }
+    match std::fs::hard_link(&aside, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&aside);
+            Ok(false)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => anyhow::bail!(
+            "{} changed while rein init was updating it; the other copy is kept at {}",
+            path.display(),
+            aside.display()
+        ),
+        Err(e) => Err(e.into()),
+    }
+}
 
-    let formatted = serde_json::to_string_pretty(&root)?;
-    // Atomic write: ~/.claude.json corruption breaks Claude Code launch entirely
-    // (it refuses to parse partial JSON and drops every pre-existing MCP server,
-    // not just rein). See `atomic_write_string` docs for failure-mode rationale.
-    atomic_write_string(path, &formatted)?;
-    Ok(())
+/// Create `path` with `content` only if it still does not exist.
+///
+/// The content is written and synced to a sibling temp file first, then
+/// hard-linked into place: `link` fails with `AlreadyExists` instead of
+/// replacing a file another process created meanwhile, and readers never
+/// see a partial file. Returns `Ok(false)` when the target appeared.
+fn publish_new_file(path: &Path, content: &str) -> io::Result<bool> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy()
+        .into_owned();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.rein-new-{}-{nanos}",
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    // `create_new`: never reuse or truncate a file someone else put there.
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    let result = (|| {
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    })();
+    drop(f);
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -643,13 +1900,18 @@ fn proxy_aliases(bind: &str, port: u16) -> Vec<(String, String)> {
 }
 
 /// Configure shell aliases for rein proxy and clean up Codex config.
-pub fn proxy_configure(dry_run: bool) -> anyhow::Result<()> {
+/// `touch_codex = false` leaves Codex's config alone (Codex was excluded
+/// with `--skip` / `--only`).
+pub fn proxy_configure(dry_run: bool, touch_codex: bool) -> anyhow::Result<()> {
     let proxy = crate::config::ReinConfig::load()
         .map(|config| config.proxy)
         .unwrap_or_default();
     let port = proxy.port;
     let bind = proxy.bind;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = user_home()
+        .ok_or_else(|| anyhow::anyhow!("HOME environment variable is not set"))?
+        .to_string_lossy()
+        .into_owned();
 
     println!("\n--- Proxy Configuration ---");
 
@@ -668,10 +1930,15 @@ pub fn proxy_configure(dry_run: bool) -> anyhow::Result<()> {
     }
 
     // Step 2: Clean up Codex config.toml — remove openai_base_url if pointing to rein proxy
-    let codex_config = format!("{home}/.codex/config.toml");
-    let codex_path = Path::new(&codex_config);
-    if codex_path.exists() {
+    let codex_config = codex_home(Path::new(&home)).join("config.toml");
+    let codex_path = codex_config.as_path();
+    if touch_codex && codex_path.exists() {
         clean_codex_proxy_config(codex_path, &bind, port, dry_run)?;
+    } else if codex_path.exists() {
+        println!(
+            "  Codex not selected: {} left unchanged (`rein init --only codex --proxy` updates it)",
+            codex_path.display()
+        );
     }
 
     println!("\nProxy setup complete. Usage:");
@@ -1569,6 +2836,737 @@ mod tests {
         let again: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
         assert_eq!(again, parsed, "second run is a no-op");
+    }
+
+    #[test]
+    fn antigravity_init_creates_missing_shared_mcp_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(".gemini/config/mcp_config.json");
+
+        configure_antigravity_client(&target, dir.path().to_str().unwrap()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["rein"],
+            serde_json::json!({"command": "rein", "args": ["serve"]})
+        );
+
+        configure_antigravity_client(&target, dir.path().to_str().unwrap()).unwrap();
+        let again: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(again, parsed, "second run is a no-op");
+    }
+
+    #[test]
+    fn publish_new_file_never_replaces_a_file_created_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mcp_config.json");
+        assert!(publish_new_file(&target, "{\"a\":1}").unwrap());
+        assert!(!publish_new_file(&target, "{\"b\":2}").unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"a\":1}");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("rein-new"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file cleaned up");
+    }
+
+    #[test]
+    fn json_entry_merges_into_file_created_after_absent_read() {
+        // Simulates the race: the first pass saw no file, then the client
+        // created one before our publish. The retry must merge, not clobber.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mcp_config.json");
+        std::fs::write(&target, r#"{"mcpServers": {"other": {"command": "x"}}}"#).unwrap();
+        let entry = serde_json::json!({"command": "rein", "args": ["serve"]});
+        assert!(!publish_new_file(&target, "{}").unwrap());
+        configure_json_server_entry(&target, "mcpServers", entry).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "x");
+        assert_eq!(parsed["mcpServers"]["rein"]["command"], "rein");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_new_shared_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join(".gemini/config/mcp_config.json");
+        configure_antigravity_client(&shared, dir.path().to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn other_json_clients_still_refuse_empty_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mcp.json");
+        std::fs::write(&target, "").unwrap();
+        assert!(configure_json_client(&target).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+    }
+
+    #[test]
+    fn antigravity_init_keeps_other_servers_and_fills_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let target = dir.path().join("mcp_config.json");
+        std::fs::write(
+            &target,
+            r#"{"mcpServers": {"fs": {"command": "npx", "disabled": false}}}"#,
+        )
+        .unwrap();
+        configure_antigravity_client(&target, home).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["fs"]["command"], "npx");
+        assert_eq!(
+            parsed["mcpServers"]["rein"]["args"],
+            serde_json::json!(["serve"])
+        );
+
+        // The 0-byte file Antigravity's settings migration leaves behind.
+        std::fs::write(&target, "  \n").unwrap();
+        configure_antigravity_client(&target, home).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["rein"]["command"], "rein");
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".rein-"))
+            .count();
+        assert_eq!(leftovers, 0, "no aside or temp files left");
+    }
+
+    #[test]
+    fn antigravity_legacy_config_is_reported_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let legacy_dir = dir.path().join(".gemini/antigravity");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy = legacy_dir.join("mcp_config.json");
+
+        std::fs::write(&legacy, "").unwrap();
+        assert!(antigravity_legacy_note(home).is_none(), "empty placeholder");
+
+        let body = r#"{"mcpServers": {"fs": {"command": "npx"}}}"#;
+        std::fs::write(&legacy, body).unwrap();
+        assert!(antigravity_legacy_note(home)
+            .unwrap()
+            .contains("no rein entry"));
+        let shared = dir.path().join(".gemini/config/mcp_config.json");
+        configure_antigravity_client(&shared, home).unwrap();
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), body);
+
+        std::fs::write(&legacy, r#"{"mcpServers": {"rein": {"command": "rein"}}}"#).unwrap();
+        assert!(antigravity_legacy_note(home).is_none());
+    }
+
+    fn fake_client(dir: &Path, id: &'static str, creatable: bool) -> McpClient {
+        McpClient {
+            id,
+            name: id,
+            path: dir.join(id).join("mcp.json"),
+            shape: ClientShape::McpServersJson,
+            gui_app: true,
+            creatable,
+            install_dirs: vec![dir.join(id)],
+            binaries: &[],
+            mac_apps: &[],
+        }
+    }
+
+    fn test_env(on_path: &dyn Fn(&str) -> bool) -> DetectEnv<'_> {
+        DetectEnv {
+            on_path,
+            mac_app_dirs: vec![],
+            gui_command: "/opt/bin/rein".to_string(),
+            no_hooks: false,
+        }
+    }
+
+    #[test]
+    fn detect_clients_classifies_every_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let absent = fake_client(d, "absent", true);
+        let fresh = fake_client(d, "fresh", true); // installed, MCP-only file missing
+        std::fs::create_dir_all(d.join("fresh")).unwrap();
+        let mut stateful = fake_client(d, "stateful", false); // installed, app-state file missing
+        stateful.binaries = &["stateful-bin"];
+        let ready = fake_client(d, "ready", false);
+        std::fs::create_dir_all(d.join("ready")).unwrap();
+        std::fs::write(&ready.path, r#"{"mcpServers":{"fs":{"command":"npx"}}}"#).unwrap();
+        let done = fake_client(d, "done", false);
+        std::fs::create_dir_all(d.join("done")).unwrap();
+        std::fs::write(&done.path, r#"{"mcpServers":{"rein":{"command":"rein"}}}"#).unwrap();
+        let bad = fake_client(d, "bad", false);
+        std::fs::create_dir_all(d.join("bad")).unwrap();
+        std::fs::write(&bad.path, "{oops").unwrap();
+
+        let on_path = |b: &str| b == "stateful-bin";
+        let st = detect_clients(
+            &[absent, fresh, stateful, ready, done, bad],
+            &test_env(&on_path),
+        );
+        let states: Vec<_> = st.iter().map(|s| (s.id, s.state)).collect();
+        assert_eq!(
+            states,
+            vec![
+                ("absent", ClientState::NotInstalled),
+                ("fresh", ClientState::WillCreate),
+                ("stateful", ClientState::NeedsFirstRun),
+                ("ready", ClientState::Ready),
+                ("done", ClientState::Configured),
+                ("bad", ClientState::Unreadable),
+            ]
+        );
+        assert!(st[2].detected_by.iter().any(|s| s.contains("stateful-bin")));
+        assert_eq!(
+            st[1].command, "/opt/bin/rein",
+            "desktop app gets absolute command"
+        );
+        assert_eq!(st[4].configured_command.as_deref(), Some("rein"));
+    }
+
+    fn grok_state(cursor_json: &str, grok_toml: &str) -> ClientState {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut cursor = fake_client(d, "cursor", true);
+        std::fs::create_dir_all(d.join("cursor")).unwrap();
+        std::fs::write(&cursor.path, cursor_json).unwrap();
+        cursor.id = "cursor";
+        let grok = McpClient {
+            id: "grok",
+            name: "Grok",
+            path: d.join("grok/config.toml"),
+            shape: ClientShape::GrokToml,
+            gui_app: false,
+            creatable: false,
+            install_dirs: vec![d.join("grok")],
+            binaries: &[],
+            mac_apps: &[],
+        };
+        std::fs::create_dir_all(d.join("grok")).unwrap();
+        std::fs::write(&grok.path, grok_toml).unwrap();
+        detect_clients(&[cursor, grok], &test_env(&|_| false))[1].state
+    }
+
+    #[test]
+    fn grok_is_covered_only_when_cursor_supplies_rein() {
+        let with_rein = r#"{"mcpServers":{"rein":{"command":"rein","args":["serve"]}}}"#;
+        assert_eq!(
+            grok_state(with_rein, "model = \"x\"\n"),
+            ClientState::CoveredByCursor
+        );
+        // Cursor config without rein: Grok still needs its own entry.
+        assert_eq!(
+            grok_state(r#"{"mcpServers":{}}"#, "model = \"x\"\n"),
+            ClientState::Ready
+        );
+        // Cursor import turned off in Grok.
+        assert_eq!(
+            grok_state(with_rein, "[compat.cursor]\nmcps = false\n"),
+            ClientState::Ready
+        );
+    }
+
+    #[test]
+    fn grok_is_deselected_when_cursor_will_supply_rein() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut cursor = fake_client(d, "cursor", true);
+        std::fs::create_dir_all(d.join("cursor")).unwrap();
+        cursor.id = "cursor";
+        let grok = McpClient {
+            id: "grok",
+            name: "Grok",
+            path: d.join("grok/config.toml"),
+            shape: ClientShape::GrokToml,
+            gui_app: false,
+            creatable: false,
+            install_dirs: vec![d.join("grok")],
+            binaries: &[],
+            mac_apps: &[],
+        };
+        std::fs::create_dir_all(d.join("grok")).unwrap();
+        std::fs::write(&grok.path, "").unwrap();
+        let mut st = detect_clients(&[cursor, grok], &test_env(&|_| false));
+        assert_eq!(st[0].state, ClientState::WillCreate);
+        assert!(st[1].covered_after_cursor);
+        plan_selection(&mut st, &InitOptions::default()).unwrap();
+        assert!(st[0].selected && !st[1].selected);
+        // Cursor skipped: Grok needs its own entry again.
+        plan_selection(
+            &mut st,
+            &InitOptions {
+                skip: Some("cursor".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!st[0].selected && st[1].selected);
+    }
+
+    #[test]
+    fn grok_inline_mcp_servers_table_is_extended() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "mcp_servers = { other = { command = \"x\" } }\n").unwrap();
+        configure_grok_client(&path).unwrap();
+        let root: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcp_servers"]["other"]["command"].as_str(), Some("x"));
+        assert_eq!(
+            root["mcp_servers"]["rein"]["command"].as_str(),
+            Some("rein")
+        );
+    }
+
+    #[test]
+    fn entry_command_shape_is_checked_per_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut oc = fake_client(dir.path(), "opencode", false);
+        oc.shape = ClientShape::OpenCodeJson;
+        std::fs::create_dir_all(oc.path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &oc.path,
+            r#"{"mcp":{"rein":{"type":"local","command":"rein"}}}"#,
+        )
+        .unwrap();
+        assert!(rein_entry_command(&oc).is_err());
+        std::fs::write(&oc.path, r#"{"mcp":{"rein":{"command":["rein","serve"]}}}"#).unwrap();
+        assert_eq!(rein_entry_command(&oc), Ok(Some("rein".into())));
+        let vs = fake_client(dir.path(), "vscode", true);
+        std::fs::create_dir_all(vs.path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &vs.path,
+            r#"{"mcpServers":{"rein":{"command":["rein","serve"]}}}"#,
+        )
+        .unwrap();
+        assert!(rein_entry_command(&vs).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_empty_config_is_not_planned_for_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = fake_client(dir.path(), "cursor", true);
+        std::fs::create_dir_all(c.path.parent().unwrap()).unwrap();
+        let target = dir.path().join("real.json");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &c.path).unwrap();
+        let st = detect_clients(&[c], &test_env(&|_| false));
+        assert_eq!(st[0].state, ClientState::Unreadable);
+    }
+
+    #[test]
+    fn legacy_codex_entry_is_shown_in_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut codex = fake_client(dir.path(), "codex", false);
+        codex.shape = ClientShape::CodexToml;
+        codex.gui_app = false;
+        codex.path = dir.path().join("config.toml");
+        std::fs::write(&codex.path, "[mcp.rein]\ncommand = \"/opt/rein\"\n").unwrap();
+        let st = detect_clients(&[codex], &test_env(&|_| false));
+        assert_eq!(st[0].state, ClientState::Ready);
+        assert_eq!(st[0].command, "/opt/rein (copied from [mcp.rein])");
+    }
+
+    #[test]
+    fn empty_file_replacement_keeps_the_old_inode_as_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+        std::fs::write(&path, "").unwrap();
+        assert!(replace_empty_file(&path, "{}").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert!(path.with_extension("json.bak").exists());
+    }
+
+    #[test]
+    fn only_accepts_grok_already_covered_by_cursor() {
+        let mut st = vec![
+            status("cursor", ClientState::Configured),
+            status("grok", ClientState::CoveredByCursor),
+        ];
+        plan_selection(
+            &mut st,
+            &InitOptions {
+                only: Some("cursor,grok".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(st[0].selected && st[1].selected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_empty_toml_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut codex = fake_client(dir.path(), "codex", false);
+        codex.shape = ClientShape::CodexToml;
+        codex.path = dir.path().join("config.toml");
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &codex.path).unwrap();
+        let st = detect_clients(&[codex], &test_env(&|_| false));
+        assert_eq!(st[0].state, ClientState::Ready);
+    }
+
+    #[test]
+    fn client_resolved_commands_are_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vs = fake_client(dir.path(), "vscode", true);
+        vs.shape = ClientShape::VsCodeJson;
+        std::fs::create_dir_all(vs.path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &vs.path,
+            r#"{"servers":{"rein":{"command":"rein","env":{"PATH":"/x"}}}}"#,
+        )
+        .unwrap();
+        assert!(rein_entry_command_is_client_resolved(&vs, "rein"));
+        assert!(rein_entry_command_is_client_resolved(
+            &vs,
+            "${userHome}/.cargo/bin/rein"
+        ));
+        std::fs::write(&vs.path, r#"{"servers":{"rein":{"command":"rein"}}}"#).unwrap();
+        assert!(!rein_entry_command_is_client_resolved(&vs, "rein"));
+    }
+
+    #[test]
+    fn skipped_clients_are_not_offered_interactively() {
+        let statuses = vec![
+            status("cursor", ClientState::Ready),
+            status("codex", ClientState::Ready),
+            status("gemini", ClientState::NotInstalled),
+        ];
+        let opts = InitOptions {
+            skip: Some("codex".into()),
+            ..Default::default()
+        };
+        assert_eq!(interactive_choices(&statuses, &opts).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn empty_toml_config_is_ready_not_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut codex = fake_client(dir.path(), "codex", false);
+        codex.shape = ClientShape::CodexToml;
+        codex.path = dir.path().join("codex/config.toml");
+        std::fs::create_dir_all(dir.path().join("codex")).unwrap();
+        std::fs::write(&codex.path, "").unwrap();
+        let st = detect_clients(&[codex], &test_env(&|_| false));
+        assert_eq!(st[0].state, ClientState::Ready);
+    }
+
+    #[test]
+    fn url_entries_are_configured_and_commandless_entries_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut codex = fake_client(dir.path(), "codex", false);
+        codex.shape = ClientShape::CodexToml;
+        codex.path = dir.path().join("config.toml");
+        std::fs::write(
+            &codex.path,
+            "[mcp_servers.rein]\nurl = \"http://127.0.0.1:8080/mcp\"\n",
+        )
+        .unwrap();
+        assert_eq!(rein_entry_command(&codex), Ok(Some(String::new())));
+        let st = detect_clients(std::slice::from_ref(&codex), &test_env(&|_| false));
+        assert_eq!(st[0].state, ClientState::Configured);
+        assert!(!st[0].state.default_selected());
+
+        let json = fake_client(dir.path(), "cursor", true);
+        std::fs::create_dir_all(json.path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &json.path,
+            r#"{"mcpServers":{"rein":{"type":"stdio","args":["serve"]}}}"#,
+        )
+        .unwrap();
+        assert!(rein_entry_command(&json).is_err());
+        std::fs::write(
+            &json.path,
+            r#"{"mcpServers":{"rein":{"serverUrl":"http://h/mcp"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(rein_entry_command(&json), Ok(Some(String::new())));
+        std::fs::write(&json.path, r#"{"mcpServers":[]}"#).unwrap();
+        assert!(rein_entry_command(&json).is_err());
+    }
+
+    #[test]
+    fn toml_syntax_errors_do_not_quote_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grok = fake_client(dir.path(), "grok", false);
+        grok.shape = ClientShape::GrokToml;
+        grok.path = dir.path().join("config.toml");
+        std::fs::write(&grok.path, "a = 1\napi_key = \"sk-fake-SECRET123\n").unwrap();
+        let err = rein_entry_command(&grok).unwrap_err();
+        assert!(!err.contains("SECRET123"), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn json_merge_restarts_when_the_file_changes_underneath() {
+        // Not a race test: checks the merge result is based on the latest
+        // content, and the backup holds what was replaced.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, r#"{"mcpServers":{"other":{"command":"x"}}}"#).unwrap();
+        configure_json_client_with(&path, "rein").unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcpServers"]["other"]["command"], "x");
+        assert_eq!(root["mcpServers"]["rein"]["command"], "rein");
+        let bak = std::fs::read_to_string(path.with_extension("json.bak")).unwrap();
+        assert!(!bak.contains("\"rein\""));
+    }
+
+    fn status(id: &'static str, state: ClientState) -> ClientStatus {
+        ClientStatus {
+            id,
+            name: id,
+            state,
+            config_path: PathBuf::from("/x"),
+            command: "rein".into(),
+            configured_command: None,
+            hooks: false,
+            detected_by: vec![],
+            note: None,
+            selected: false,
+            covered_after_cursor: false,
+        }
+    }
+
+    #[test]
+    fn plan_selection_defaults_only_and_skip() {
+        let base = vec![
+            status("a", ClientState::Ready),
+            status("b", ClientState::WillCreate),
+            status("c", ClientState::Configured),
+            status("d", ClientState::NeedsFirstRun),
+            status("e", ClientState::NotInstalled),
+        ];
+        let picked = |opts: InitOptions| {
+            let mut st = base.clone();
+            plan_selection(&mut st, &opts).map(|()| {
+                st.iter()
+                    .filter(|s| s.selected)
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(picked(InitOptions::default()).unwrap(), vec!["a", "b"]);
+        assert_eq!(
+            picked(InitOptions {
+                skip: Some("a".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+            vec!["b"]
+        );
+        assert_eq!(
+            picked(InitOptions {
+                only: Some("c, a".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+            vec!["a", "c"],
+            "--only may re-run a configured client"
+        );
+        let err = picked(InitOptions {
+            only: Some("d".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("start the app once"));
+        let err = picked(InitOptions {
+            only: Some("zzz".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("valid ids: a, b, c, d, e"));
+    }
+
+    #[test]
+    fn parse_selection_answer_accepts_defaults_numbers_all_none() {
+        assert_eq!(
+            parse_selection_answer("\n", 3, &[0, 2]).unwrap(),
+            vec![0, 2]
+        );
+        assert_eq!(
+            parse_selection_answer("all", 3, &[]).unwrap(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            parse_selection_answer("none", 3, &[0]).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            parse_selection_answer("3, 1 1", 3, &[]).unwrap(),
+            vec![2, 0]
+        );
+        assert!(parse_selection_answer("4", 3, &[]).is_err());
+        assert!(parse_selection_answer("x", 3, &[]).is_err());
+    }
+
+    #[test]
+    fn configure_one_creates_missing_mcp_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = fake_client(dir.path(), "cursor", true);
+        let st = ClientStatus {
+            command: "/opt/bin/rein".into(),
+            ..status("cursor", ClientState::WillCreate)
+        };
+        configure_one(&client, &st, dir.path().to_str().unwrap(), false).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&client.path).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["rein"]["command"], "/opt/bin/rein");
+    }
+
+    #[test]
+    fn configure_one_codex_no_hooks_writes_mcp_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let client = McpClient::for_test("codex", path.clone(), ClientShape::CodexToml, false);
+        configure_one(&client, &status("codex", ClientState::Ready), "/h", true).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("[mcp_servers.rein]"));
+        assert!(!written.contains("hooks"), "no hooks feature flag");
+        assert!(!dir.path().join("hooks.json").exists());
+    }
+
+    #[test]
+    fn grok_init_adds_mcp_server_and_keeps_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        std::fs::write(
+            &target,
+            "# my grok settings\nmodel = \"grok-4\"\n\n[mcp_servers.fs]\ncommand = \"npx\"\n",
+        )
+        .unwrap();
+        configure_grok_client(&target).unwrap();
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains("# my grok settings"));
+        let parsed: toml::Value = toml::from_str(&written).unwrap();
+        assert_eq!(
+            parsed["mcp_servers"]["rein"]["command"].as_str(),
+            Some("rein")
+        );
+        assert_eq!(parsed["mcp_servers"]["fs"]["command"].as_str(), Some("npx"));
+        assert!(parsed.get("mcp").is_none(), "no Codex legacy table");
+
+        configure_grok_client(&target).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            written,
+            "idempotent"
+        );
+    }
+
+    #[test]
+    fn gui_entries_use_the_given_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("mcp.json");
+        std::fs::write(&target, "{}").unwrap();
+        configure_json_client_with(&target, "/opt/bin/rein").unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["rein"]["command"], "/opt/bin/rein");
+
+        let vscode = dir.path().join("vscode.json");
+        std::fs::write(&vscode, "{}").unwrap();
+        configure_vscode_client_with(&vscode, "/opt/bin/rein").unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&vscode).unwrap()).unwrap();
+        assert_eq!(parsed["servers"]["rein"]["command"], "/opt/bin/rein");
+    }
+
+    #[test]
+    fn known_clients_cover_every_shape_and_mark_desktop_apps() {
+        let home = Path::new("/home/u");
+        let clients = known_mcp_clients(home);
+        let get = |n: &str| clients.iter().find(|c| c.name == n).unwrap();
+        assert!(get("Claude Desktop").gui_app);
+        assert!(get("Antigravity").gui_app);
+        assert!(!get("Claude Code").gui_app);
+        assert_eq!(get("Grok Build CLI").shape, ClientShape::GrokToml);
+        assert_eq!(
+            get("Antigravity").path,
+            home.join(".gemini/config/mcp_config.json")
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                get("VS Code").path,
+                home.join("Library/Application Support/Code/User/mcp.json")
+            );
+        }
+    }
+
+    #[test]
+    fn rein_entry_command_reads_every_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |file: &str, body: &str, shape| {
+            let path = dir.path().join(file);
+            std::fs::write(&path, body).unwrap();
+            McpClient::for_test("x", path, shape, false)
+        };
+        let cases = [
+            mk(
+                "a.json",
+                r#"{"mcpServers":{"rein":{"command":"/a/rein"}}}"#,
+                ClientShape::McpServersJson,
+            ),
+            mk(
+                "b.json",
+                r#"{"servers":{"rein":{"type":"stdio","command":"/b/rein"}}}"#,
+                ClientShape::VsCodeJson,
+            ),
+            mk(
+                "c.json",
+                r#"{"mcp":{"rein":{"type":"local","command":["/c/rein","serve"]}}}"#,
+                ClientShape::OpenCodeJson,
+            ),
+            mk(
+                "d.toml",
+                "[mcp_servers.rein]\ncommand = \"/d/rein\"\n",
+                ClientShape::GrokToml,
+            ),
+        ];
+        let got: Vec<_> = cases
+            .iter()
+            .map(|c| rein_entry_command(c).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Some("/a/rein".to_string()),
+                Some("/b/rein".to_string()),
+                Some("/c/rein".to_string()),
+                Some("/d/rein".to_string())
+            ]
+        );
+        let none = mk(
+            "e.json",
+            r#"{"mcpServers":{}}"#,
+            ClientShape::McpServersJson,
+        );
+        assert_eq!(rein_entry_command(&none).unwrap(), None);
+        let empty = mk("f.json", "", ClientShape::McpServersJson);
+        assert_eq!(rein_entry_command(&empty).unwrap(), None);
+        let bad = mk("g.json", "{not json", ClientShape::McpServersJson);
+        assert!(rein_entry_command(&bad).is_err());
+    }
+
+    #[test]
+    fn command_resolves_checks_paths_and_remote_entries() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(command_resolves(exe.to_str().unwrap()));
+        assert!(!command_resolves("/nonexistent/bin/rein"));
+        assert!(command_resolves(""), "remote entry has nothing to resolve");
     }
 
     /// Audit U19-02: OpenCode reads `mcp.<name>` with `type = "local"` and

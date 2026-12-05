@@ -70,13 +70,38 @@ enum Commands {
     // MCP: rein_cleanup (derived→inventory, net zero). REST: POST /api/cleanup. auth = "mutation_marker".
     // NOTE: the legacy --asynchronous flag (queue_cleanup_job) is not carried forward;
     // use `rein worker cleanup <args>` for background worker invocation.
-    /// Auto-configure MCP clients
+    /// Detect installed coding agents and add rein to the ones you choose
+    ///
+    /// In a terminal it lists what it found and asks which to configure.
+    /// Elsewhere (agents, scripts) it only prints the plan unless --yes or
+    /// --only is given.
     Init {
+        /// Show the plan without writing anything
         #[arg(long)]
         dry_run: bool,
         /// Configure shell aliases for proxy (rein-proxy, claudep, codexp)
         #[arg(long)]
         proxy: bool,
+        /// Only list detected clients and their state
+        #[arg(long)]
+        list: bool,
+        /// JSON output for --list / --dry-run
+        #[arg(long)]
+        json: bool,
+        /// Configure exactly these client ids, comma separated (no prompt),
+        /// e.g. codex,cursor. Ids: claude-code, claude-desktop, cursor,
+        /// windsurf, vscode, gemini, antigravity, grok, codex, opencode
+        #[arg(long, value_name = "IDS")]
+        only: Option<String>,
+        /// Leave these client ids out, comma separated
+        #[arg(long, value_name = "IDS")]
+        skip: Option<String>,
+        /// Configure every detected, not-yet-configured client without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Codex: add the MCP server only, do not install hooks
+        #[arg(long)]
+        no_hooks: bool,
     },
     // Canonicals migrated to #[op] inventory (see ops/handlers/maintenance.rs).
     // main() intercepts "canonicals" via OpsCliEntry before the derived-enum path.
@@ -510,7 +535,27 @@ async fn main() -> anyhow::Result<()> {
             };
             commands::handle_hook(&config, action_str).await?
         }
-        Some(Commands::Init { dry_run, proxy }) => commands::handle_init(dry_run, proxy)?,
+        Some(Commands::Init {
+            dry_run,
+            proxy,
+            list,
+            json,
+            only,
+            skip,
+            yes,
+            no_hooks,
+        }) => commands::handle_init(
+            rein::init::InitOptions {
+                dry_run,
+                list,
+                json,
+                only,
+                skip,
+                yes,
+                no_hooks,
+            },
+            proxy,
+        )?,
         // Commands::Consolidate removed — intercepted above via OpsCliEntry.
         // Commands::Cleanup removed — intercepted above via OpsCliEntry.
         // DedupLog migrated to #[op] inventory (dedup_log op); intercepted above via OpsCliEntry.

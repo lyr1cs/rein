@@ -311,10 +311,17 @@ pub async fn handle_warmup(
 // handle_cleanup removed — rein cleanup migrated to #[op] inventory.
 // The handler now lives in OpsRuntime::cleanup() (ops/handlers/maintenance.rs).
 
-pub fn handle_init(dry_run: bool, proxy: bool) -> anyhow::Result<()> {
-    rein::init::auto_configure(dry_run)?;
-    if proxy {
-        rein::init::proxy_configure(dry_run)?;
+pub fn handle_init(opts: rein::init::InitOptions, proxy: bool) -> anyhow::Result<()> {
+    if proxy && opts.json {
+        anyhow::bail!("--json cannot be combined with --proxy (the proxy step prints text)");
+    }
+    let (outcome, codex_selected) = rein::init::run_init(&opts)?;
+    if proxy && !opts.list {
+        if outcome == rein::init::InitOutcome::PlanOnly {
+            println!("Proxy setup skipped as well; re-run with --yes or --only to apply it.");
+        } else {
+            rein::init::proxy_configure(opts.dry_run, codex_selected)?;
+        }
     }
     Ok(())
 }
