@@ -169,11 +169,7 @@ fn is_episodic(lower: &str) -> bool {
     }
 
     // Compound pattern: "what happened in ... meeting/session"
-    if lower.contains("what happened") && (lower.contains("meeting") || lower.contains("session")) {
-        return true;
-    }
-
-    false
+    lower.contains("what happened") && (lower.contains("meeting") || lower.contains("session"))
 }
 
 fn is_preference(lower: &str) -> bool {
@@ -397,11 +393,7 @@ fn is_exact_keyword(query: &str, lower: &str, word_count: usize) -> bool {
     }
 
     // Quoted terms
-    if query.contains('"') || query.contains('`') {
-        return true;
-    }
-
-    false
+    query.contains('"') || query.contains('`')
 }
 
 fn is_exploratory(lower: &str) -> bool {
