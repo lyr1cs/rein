@@ -14,7 +14,7 @@ Each new agent session starts without the context of earlier ones, and what one 
 
 rein is a single Rust binary. It runs as an MCP server (40 tools), a CLI, a REST API, a web GUI, a set of agent hooks and a record-only proxy, all reading and writing one SQLite file on your machine. It is self-adaptive: ranking weights, decay curves, dedup thresholds and tier boundaries are learned from how memories are actually used, instead of being fixed by hand.
 
-**Current release: [`v1.5.5`](https://github.com/lyr1cs/rein/releases/tag/v1.5.5)** (2026-11-12), a dependency security refresh. Building from source needs Rust 1.89 or newer. See [CHANGELOG.md](CHANGELOG.md) for what changed in each release and [docs/release-history.md](docs/release-history.md) for the long-form release notes that used to live here.
+**Current release: [`v1.5.6`](https://github.com/lyr1cs/rein/releases/tag/v1.5.6)** (2026-12-06): `rein init` detects the installed coding agents and lets you choose which to configure, and `rein doctor` checks every client's `rein` entry. Building from source needs Rust 1.89 or newer. See [CHANGELOG.md](CHANGELOG.md) for what changed in each release and [docs/release-history.md](docs/release-history.md) for the long-form release notes that used to live here.
 
 ## Contents
 
@@ -177,11 +177,11 @@ You need an API key for embeddings and LLM features. Google Gemini is the defaul
 
 One-click install, no Rust toolchain.
 
-1. Download [`rein-v1.5.5.mcpb`](https://github.com/lyr1cs/rein/releases/download/v1.5.5/rein-v1.5.5.mcpb).
+1. Download [`rein-v1.5.6.mcpb`](https://github.com/lyr1cs/rein/releases/download/v1.5.6/rein-v1.5.6.mcpb).
 2. Clear the macOS quarantine flag once (the build is unsigned):
 
    ```bash
-   xattr -d com.apple.quarantine ~/Downloads/rein-v1.5.5.mcpb
+   xattr -d com.apple.quarantine ~/Downloads/rein-v1.5.6.mcpb
    ```
 
 3. Double-click the file. Claude Desktop opens its install dialog.
@@ -203,7 +203,7 @@ The plugin registers the MCP server entry. You still need the `rein` binary on y
 
 ```bash
 # Pinned release (recommended)
-cargo install --git https://github.com/lyr1cs/rein --tag v1.5.5 --locked rein
+cargo install --git https://github.com/lyr1cs/rein --tag v1.5.6 --locked rein
 
 # Latest master
 cargo install --git https://github.com/lyr1cs/rein --locked rein
@@ -258,7 +258,7 @@ rein init
 rein doctor
 ```
 
-Client selection is newer than v1.5.5. With v1.5.5 or older (`rein init --help` has no `--list`), plain `rein init` configures every client it finds without asking, Codex hooks included: run `rein init --dry-run` first, or add entries by hand ([agent install guide](docs/INSTALL_FOR_AGENTS.md#step-4-connect-mcp-clients)).
+Client selection was added in v1.5.6. With v1.5.5 or older (`rein init --help` has no `--list`), plain `rein init` configures every client it finds without asking, Codex hooks included: run `rein init --dry-run` first, or add entries by hand ([agent install guide](docs/INSTALL_FOR_AGENTS.md#step-4-connect-mcp-clients)).
 
 Restart each configured app afterwards; most read MCP config only at startup. `rein doctor` lists which clients have rein configured and flags entries whose command no longer exists.
 

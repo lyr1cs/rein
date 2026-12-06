@@ -10,7 +10,7 @@
 
 rein 是一个 Rust 单文件程序，同时提供 MCP 服务（40 个工具）、命令行、REST API、网页界面、智能体 hook 和只记录不改写的代理，所有入口读写的都是你本机上的同一个 SQLite 文件。它会自我调节：排序权重、衰减曲线、去重阈值和冷热分层边界，都根据记忆实际被使用的情况学出来，而不是手工写死。
 
-**当前版本：[`v1.5.5`](https://github.com/lyr1cs/rein/releases/tag/v1.5.5)**（2026-11-12），依赖安全更新。从源码构建需要 Rust 1.89 或更新。每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)，以前放在 README 里的长版发布说明移到了 [docs/release-history.md](docs/release-history.md)（英文）。
+**当前版本：[`v1.5.6`](https://github.com/lyr1cs/rein/releases/tag/v1.5.6)**（2026-12-06）：`rein init` 会检测本机装了哪些 coding agent，由你选择给哪些配置；`rein doctor` 会检查每个客户端里的 `rein` 条目。从源码构建需要 Rust 1.89 或更新。每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)，以前放在 README 里的长版发布说明移到了 [docs/release-history.md](docs/release-history.md)（英文）。
 
 > 配图和界面截图只放在[英文 README](README.md) 里。详细文档目前以英文为主，见 [docs/manual/](docs/manual/README.md)。
 
@@ -149,11 +149,11 @@ embedding 和 LLM 功能需要一个 API key。默认用 Google Gemini（有免�
 
 一键安装，不需要 Rust 工具链。
 
-1. 下载 [`rein-v1.5.5.mcpb`](https://github.com/lyr1cs/rein/releases/download/v1.5.5/rein-v1.5.5.mcpb)。
+1. 下载 [`rein-v1.5.6.mcpb`](https://github.com/lyr1cs/rein/releases/download/v1.5.6/rein-v1.5.6.mcpb)。
 2. 清除一次 macOS 隔离标记（安装包没有签名）：
 
    ```bash
-   xattr -d com.apple.quarantine ~/Downloads/rein-v1.5.5.mcpb
+   xattr -d com.apple.quarantine ~/Downloads/rein-v1.5.6.mcpb
    ```
 
 3. 双击文件，Claude Desktop 会弹出安装对话框。
@@ -173,7 +173,7 @@ embedding 和 LLM 功能需要一个 API key。默认用 Google Gemini（有免�
 
 ```bash
 # 固定版本（推荐）
-cargo install --git https://github.com/lyr1cs/rein --tag v1.5.5 --locked rein
+cargo install --git https://github.com/lyr1cs/rein --tag v1.5.6 --locked rein
 
 # 最新 master
 cargo install --git https://github.com/lyr1cs/rein --locked rein
@@ -226,7 +226,7 @@ rein init
 rein doctor
 ```
 
-按客户端选择是 v1.5.5 之后才有的。v1.5.5 及更早版本（`rein init --help` 里没有 `--list`）运行 `rein init` 会不经询问配置所有找到的客户端，包括 Codex hook：先用 `rein init --dry-run` 看一遍，或者手动添加条目（[agent 安装指南](docs/INSTALL_FOR_AGENTS.md#step-4-connect-mcp-clients)）。
+按客户端选择是 v1.5.6 加入的。v1.5.5 及更早版本（`rein init --help` 里没有 `--list`）运行 `rein init` 会不经询问配置所有找到的客户端，包括 Codex hook：先用 `rein init --dry-run` 看一遍，或者手动添加条目（[agent 安装指南](docs/INSTALL_FOR_AGENTS.md#step-4-connect-mcp-clients)）。
 
 配置完之后要重启每个被配置的应用，大多数客户端只在启动时读取 MCP 配置。`rein doctor` 会列出哪些客户端已经配置了 rein，并指出命令路径已经失效的条目。
 

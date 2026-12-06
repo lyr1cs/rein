@@ -9,6 +9,45 @@ The full release notes (with audit-round breakdowns and operator-visible
 schema changes) live on the [GitHub Releases page](https://github.com/lyr1cs/rein/releases).
 This file is a condensed index intended for quick scanning.
 
+## [1.5.6] — 2026-12-06
+
+`rein init` asks before it writes. No schema or config change.
+
+### Added
+
+- **Selectable `rein init`** — it detects the installed coding agents
+  (config file, config directory, command on `PATH`, macOS app) and, in a
+  terminal, asks which to configure. `--list` shows every client and its
+  state, `--dry-run` the plan, `--only` / `--skip` choose by id, `--yes`
+  takes the defaults, `--json` gives `--list` / `--dry-run` output for
+  scripts, `--no-hooks` adds Codex as MCP-only.
+- **Antigravity and the Grok Build CLI** as clients. Grok is left alone
+  when it already loads rein from Cursor's `mcp.json`.
+- **`rein doctor` `mcp_clients` check** — which client configs have a
+  `rein` entry, and any entry whose command does not exist.
+- **Install guide for coding agents** (`docs/INSTALL_FOR_AGENTS.md`) and a
+  troubleshooting section in the installation manual.
+
+### Changed
+
+- **Outside a terminal, plain `rein init` writes nothing**; it prints the
+  plan. Pass `--yes` or `--only` in scripts. Clients that already have a
+  `rein` entry are not selected by default.
+- Desktop apps get the absolute path of `rein` in their entry, because
+  apps started from the Dock often lack the shell's `PATH`.
+- Codex checks and writes follow `CODEX_HOME`.
+- `rein init --proxy` leaves Codex's config alone when Codex is excluded
+  with `--skip` or `--only`.
+
+### Fixed
+
+- Adding the `rein` entry no longer drops comments or reorders keys in a
+  client's JSON config or in Codex's `config.toml`.
+- The `.bak` written by `rein init` is the file as it was before the run;
+  Codex's second edit used to replace it.
+- An empty or missing MCP-only config file is created without overwriting
+  what the client writes at the same moment.
+
 ## [1.5.5] — 2026-11-12
 
 Dependency security refresh. No schema or config change. **The minimum
