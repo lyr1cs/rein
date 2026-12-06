@@ -117,7 +117,7 @@ rein init --help | grep -q -- '--list' && echo selectable || echo legacy
 ```
 
 **`legacy`:** do not run `rein init` (it configures every client it finds
-without asking). Skip to "Clients `rein init` does not cover" below and add
+without asking). Skip to the "Manual entries" table below and add
 the entries the user picked by hand.
 
 **`selectable`:** list what is installed, ask the user which clients to
@@ -132,7 +132,9 @@ rein init --only <ids>           # write it (add --no-hooks for MCP-only Codex)
 Offer the clients whose `state` is `ready` or `will_create`; `configured`
 ones already have rein. `needs_first_run` means the app must be started once
 before rein can be added; `unreadable` means its config file must be fixed
-first. Ids: `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `vscode`,
+first (the `note` field says what is wrong); `covered_by_cursor` (Grok Build)
+means it already loads rein from Cursor's `mcp.json`; `not_installed` ones
+are not on this machine. Ids: `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `vscode`,
 `gemini`, `antigravity`, `grok`, `codex`, `opencode`. Plain `rein init`
 without `--only` or `--yes` writes nothing when it is not attached to a
 terminal, so it is safe to call by mistake. File paths and entry formats:
@@ -179,7 +181,10 @@ itself.
 rein doctor --json
 ```
 
-Look at the top-level status and any check that is not `ok`. Then test the
+Look at the top-level status and any check that is not `ok`. Also read the
+`mcp_clients` message even when it is `ok`: "desktop apps using bare `rein`"
+lists entries that fail when the app starts without the shell's `PATH`
+(switch those to the absolute path). Then test the
 MCP server and a store/recall round trip:
 
 ```bash
@@ -220,7 +225,7 @@ The short version:
 
 | Symptom | First command |
 | --- | --- |
-| Client shows rein as failed / `spawn rein ENOENT` | `rein doctor --json` (`mcp_clients` names the broken entry), then `type -a rein` and use the absolute path in the config |
+| Client shows rein as failed / `spawn rein ENOENT` | `rein doctor --json`: the `mcp_clients` message names entries whose command is missing and, even with status `ok`, desktop apps using bare `rein`; then `type -a rein` and use the absolute path in the config |
 | Tools work but recall is poor | `rein doctor --network` |
 | Something is unhealthy | `rein doctor --json`; `rein doctor --fix` applies the safe repairs it lists |
 | New version installed but behaviour unchanged | Client still runs the old process: restart the client; `lsof -c rein \| grep txt` shows which file each running `rein` came from |

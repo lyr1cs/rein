@@ -881,7 +881,7 @@ fn check_mcp_clients_in(
     );
     if !unverified.is_empty() {
         message.push_str(&format!(
-            "; command not checked (resolved by the client via `${{...}}` or its own PATH): {}",
+            "; command not checked (resolved by the client via `${{...}}`, its own PATH or its working directory): {}",
             unverified.join(", ")
         ));
     }
@@ -1044,7 +1044,7 @@ fn check_codex_mcp_server_at(codex_dir: &Path, local_db_path: &Path) -> DoctorCh
                 DoctorCategory::Configuration,
                 "codex_mcp",
                 "Codex config.toml is not valid TOML",
-                "fix ~/.codex/config.toml or rerun `rein init --only codex`",
+                "fix the TOML syntax in Codex's config.toml (`rein init --list` gives the line), then run `rein init --only codex`",
             );
         }
     };
@@ -1103,7 +1103,7 @@ fn check_codex_mcp_entry(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} entry has neither url nor command"),
-            "run `rein init --only codex` or edit ~/.codex/config.toml",
+            "set command = \"rein\" and args = [\"serve\"] in [mcp_servers.rein] in Codex's config.toml",
         ));
     };
     let command = command.trim();
@@ -1112,7 +1112,7 @@ fn check_codex_mcp_entry(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} command is empty"),
-            "run `rein init --only codex` or set command = \"rein\"",
+            "set command = \"rein\" in [mcp_servers.rein] in Codex's config.toml",
         ));
     }
 
@@ -1123,7 +1123,7 @@ fn check_codex_mcp_entry(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} command `{command}` not found or not executable"),
-            "point command at an existing rein binary (`type -a rein`) or rerun `rein init --only codex`",
+            "point command in [mcp_servers.rein] in Codex's config.toml at an existing rein binary (`type -a rein`)",
         ));
     }
 
@@ -1149,7 +1149,7 @@ fn validate_codex_mcp_stdio_args(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} does not set args = [\"serve\"]"),
-            "run `rein init --only codex` or set args = [\"serve\"] for stdio MCP",
+            "set args = [\"serve\"] in [mcp_servers.rein] in Codex's config.toml",
         ));
     };
     let mut arg_strings = Vec::with_capacity(args.len());
@@ -1159,7 +1159,7 @@ fn validate_codex_mcp_stdio_args(
                 DoctorCategory::Configuration,
                 "codex_mcp",
                 format!("Codex {label} args must be strings"),
-                "run `rein init --only codex` or set args = [\"serve\"]",
+                "set args = [\"serve\"] in [mcp_servers.rein] in Codex's config.toml",
             ));
         };
         arg_strings.push(arg);
@@ -1170,7 +1170,7 @@ fn validate_codex_mcp_stdio_args(
             DoctorCategory::Configuration,
             "codex_mcp",
             format!("Codex {label} does not start rein with `serve`"),
-            "run `rein init --only codex` or set args = [\"serve\"]",
+            "set args = [\"serve\"] in [mcp_servers.rein] in Codex's config.toml",
         ));
     }
 
@@ -1280,7 +1280,7 @@ fn check_codex_mcp_rein_db_override(
                 override_path.display(),
                 local_db_path.display()
             ),
-            "update ~/.codex/config.toml so [mcp_servers.rein.env].REIN_DB matches `rein config`, or remove the override",
+            "update Codex's config.toml so [mcp_servers.rein.env].REIN_DB matches `rein config`, or remove the override",
         ));
     }
 
@@ -1302,7 +1302,7 @@ fn check_codex_mcp_url(label: &str, url: &str) -> Result<String, DoctorCheck> {
                 DoctorCategory::Configuration,
                 "codex_mcp",
                 format!("Codex {label} url is not a valid URI: {url}"),
-                "fix ~/.codex/config.toml or rerun `rein init --only codex`",
+                "fix the url in [mcp_servers.rein] in Codex's config.toml",
             ));
         }
     };
@@ -1370,7 +1370,7 @@ fn check_codex_hooks_at(codex_dir: &Path) -> DoctorCheck {
             DoctorCategory::Configuration,
             "codex_hooks",
             "Codex [features].hooks = true is not configured",
-            "run rein init --only codex",
+            "run `rein init --only codex` to install the hooks (ignore this if you want Codex as MCP-only)",
         );
     }
 
@@ -1383,7 +1383,7 @@ fn check_codex_hooks_at(codex_dir: &Path) -> DoctorCheck {
                     DoctorCategory::Configuration,
                     "codex_hooks",
                     "Codex hooks.json is not valid JSON",
-                    "run rein init --only codex",
+                    "fix or delete Codex's hooks.json, then run `rein init --only codex`",
                 );
             }
         },
@@ -1402,7 +1402,7 @@ fn check_codex_hooks_at(codex_dir: &Path) -> DoctorCheck {
             DoctorCategory::Configuration,
             "codex_hooks",
             "Codex hooks.json is not a JSON object",
-            "run rein init --only codex",
+            "fix or delete Codex's hooks.json, then run `rein init --only codex`",
         );
     };
     let hooks = root_obj
@@ -4427,7 +4427,7 @@ provider = "inherit"
         assert_eq!(check.status, CheckStatus::Warn);
         assert_eq!(
             check.repair_hint.as_deref(),
-            Some("run rein init --only codex")
+            Some("run `rein init --only codex` to install the hooks (ignore this if you want Codex as MCP-only)")
         );
         assert!(check.message.contains("hooks"));
     }
@@ -6193,6 +6193,32 @@ provider = "inherit"
         assert!(check.message.contains("Grok (via Cursor's mcp.json)"));
         assert!(check.message.contains("command not checked"));
         assert!(check.message.contains("config without rein: none"));
+    }
+
+    #[test]
+    fn mcp_clients_own_path_does_not_excuse_a_missing_absolute_command() {
+        use crate::init::{ClientShape, McpClient};
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, command: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"mcpServers": {{"rein": {{"command": "{command}", "env": {{"PATH": "/usr/bin"}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+            McpClient::for_test("App", path, ClientShape::McpServersJson, true)
+        };
+        // Absolute path that does not exist: the entry's PATH cannot help.
+        let check = check_mcp_clients_in(&[write("abs.json", "/gone/rein")], &|_: &str| false);
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.message);
+        // Bare name with its own PATH, and a relative path: left to the client.
+        for command in ["rein", "./bin/rein"] {
+            let check = check_mcp_clients_in(&[write("rel.json", command)], &|_: &str| false);
+            assert_eq!(check.status, CheckStatus::Ok, "{}", check.message);
+            assert!(check.message.contains("command not checked"));
+        }
     }
 
     #[test]

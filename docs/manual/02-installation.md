@@ -167,9 +167,14 @@ Client ids: `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `vscode`,
 
 When it is not run in a terminal (from an agent or a script) and neither
 `--yes` nor `--only` is given, `rein init` prints the plan and writes nothing;
-that includes the `--proxy` step. `--json` cannot be combined with `--proxy`.
-If any selected client cannot be configured, the others are still written
-and `rein init` exits with an error naming the failed ones.
+that includes the `--proxy` step. `--json` needs `--list` or `--dry-run` and
+cannot be combined with `--proxy`. `--only` stops before writing anything
+when it names a client that is not installed, has to be started once first,
+or has an unreadable config. If writing one client fails, the others are
+still written, `rein init` exits with an error naming the failed ones, and
+the `--proxy` step is skipped. `--proxy` also removes an old proxy
+`openai_base_url` from Codex's `config.toml`, unless Codex is left out with
+`--skip codex` or an `--only` list without it.
 
 **How clients are detected.** A client counts as installed when its config
 file exists, its config directory exists (for example `~/.cursor`,
@@ -179,17 +184,21 @@ is on `PATH` (`claude`, `cursor`, `code`, `gemini`, `agy`, `grok`, `codex`,
 `~/Applications`. `rein init --list --json` shows which signal matched
 (`detected_by`). The states are:
 
-| State | Meaning |
+| State (`--json` value) | Meaning |
 | --- | --- |
 | `configured` | Already has a `rein` entry (a local command or a remote `url`). `--only` can re-run it (no change to the entry; for Codex it re-checks the hooks). |
 | `ready` | Config exists without rein; rein is added. |
-| `ready (config will be created)` | Installed, and its MCP-only config file (Claude Desktop, Cursor, Windsurf, VS Code, Antigravity) is missing or empty; rein creates it. |
-| `installed, start it once first` | Installed, but its config file also holds the app's own settings (Claude Code, Gemini CLI, Codex, Grok, OpenCode) and does not exist yet. Start the app once, then run `rein init` again. (An existing empty Codex or Grok `config.toml` is fine: it counts as `ready`.) |
-| `config unreadable` | The file exists but is not valid JSON/TOML, its server map is not an object, or its `rein` entry has neither a command nor a url; fix it first. The note gives the line and column, never the file's text. |
-| `uses Cursor's mcp.json` | Grok Build CLI, and Cursor's `mcp.json` already has rein, and Grok's Cursor import is on (see below). |
+| `ready (config will be created)` (`will_create`) | Installed, and its MCP-only config file (Claude Desktop, Cursor, Windsurf, VS Code, Antigravity) is missing or empty; rein creates it. |
+| `installed, start it once first` (`needs_first_run`) | Installed, but its config file also holds the app's own settings (Claude Code, Gemini CLI, Codex, Grok, OpenCode) and does not exist yet. Start the app once, then run `rein init` again. (An existing empty Codex or Grok `config.toml` is fine: it counts as `ready`.) |
+| `config unreadable` (`unreadable`) | The file exists but is not valid JSON/TOML, is a symlink to a missing file, its server map is not an object, or its `rein` entry has neither a command nor a url; fix it first. The note gives the line and column, never the file's text. |
+| `uses Cursor's mcp.json` (`covered_by_cursor`) | Grok Build CLI, and Cursor's `mcp.json` already has rein, and Grok's Cursor import is on (see below). |
 
-Writing keeps every other server in the file, writes a `.bak` copy first,
-and never replaces a file the client creates at the same moment. An edit is
+Writing inserts the `rein` entry into the existing text, so every other
+server, your comments and the key order normally stay as they were (if the
+text edit cannot be verified, the file is rewritten in a standard layout and
+only the `.bak` keeps the comments). It writes a
+`.bak` copy of the file as it was before the run, and never replaces a file
+the client creates at the same moment. An edit is
 redone from the newest content if the client saves while rein is merging,
 but the very last step is not locked against the app, so quit an app before
 configuring it if you want to be certain none of its own changes is lost
@@ -217,7 +226,7 @@ with `+ Codex hooks`. For the MCP server only, use `--no-hooks`.
 | VS Code (Copilot) | `<app config>/Code/User/mcp.json` | `servers.rein` with `"type": "stdio"` | No |
 | Gemini CLI | `~/.gemini/settings.json` | `mcpServers.rein` | No |
 | Antigravity (IDE, `agy` CLI, App) | `~/.gemini/config/mcp_config.json` | `mcpServers.rein` | No |
-| Grok Build terminal UI (`grok`) | `~/.grok/config.toml`, only when `~/.cursor/mcp.json` does not exist | `[mcp_servers.rein]` | No |
+| Grok Build terminal UI (`grok`) | `~/.grok/config.toml`, only when it does not get rein from `~/.cursor/mcp.json` (see below) | `[mcp_servers.rein]` | No |
 | Codex CLI | `~/.codex/config.toml` | `[mcp_servers.rein]` | Yes, see [integrations](integrations.md#codex-cli-hooks) |
 | OpenCode | `~/.config/opencode/opencode.json` | `mcp.rein` with `"type": "local"` | No |
 
@@ -491,7 +500,8 @@ Work through these in order; each step rules out one layer.
 4. **The client points at it.** `rein doctor` reports, under `mcp_clients`,
    which client configs have a `rein` entry, which do not, and any entry
    whose command does not exist (Codex has its own `codex_mcp`
-   check). `rein init --list` shows which clients it detects and why. Then
+   check). `rein init --list` shows which clients it detects (`--json` adds
+   why, in `detected_by`). Then
    fully quit and reopen the client: most clients only read MCP config at
    startup.
 5. **The client uses the current binary.** After an upgrade, `rein serve`
@@ -515,8 +525,8 @@ Work through these in order; each step rules out one layer.
 | `config unreadable`, or `Failed to configure` | Config file is not valid JSON/TOML | Fix the syntax (a `.bak` copy is kept next to it) and run again |
 | New features missing after upgrading | Client still runs the old `rein serve` | Restart the client (step 5) |
 
-The [Diagnostics](06-operations.md#diagnostics) chapter covers `rein doctor`
-output field by field.
+The [Diagnostics](06-operations.md#diagnostics) chapter describes `rein doctor`
+and its output format.
 
 ## HTTP, SSE, And GUI
 

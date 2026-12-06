@@ -315,12 +315,27 @@ pub fn handle_init(opts: rein::init::InitOptions, proxy: bool) -> anyhow::Result
     if proxy && opts.json {
         anyhow::bail!("--json cannot be combined with --proxy (the proxy step prints text)");
     }
-    let (outcome, codex_selected) = rein::init::run_init(&opts)?;
+    if opts.json && !opts.list && !opts.dry_run {
+        anyhow::bail!("--json needs --list or --dry-run (a run that writes prints text)");
+    }
+    let outcome = match rein::init::run_init(&opts) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            if proxy && !opts.list {
+                println!("Proxy setup skipped because init failed; fix the error and re-run with --proxy.");
+            }
+            return Err(e);
+        }
+    };
     if proxy && !opts.list {
-        if outcome == rein::init::InitOutcome::PlanOnly {
-            println!("Proxy setup skipped as well; re-run with --yes or --only to apply it.");
-        } else {
-            rein::init::proxy_configure(opts.dry_run, codex_selected)?;
+        match outcome {
+            rein::init::InitOutcome::PlanOnly => {
+                println!("Proxy setup skipped as well; re-run with --yes or --only to apply it.");
+            }
+            rein::init::InitOutcome::Aborted => println!("Proxy setup skipped as well."),
+            _ => {
+                rein::init::proxy_configure(opts.dry_run, rein::init::proxy_may_touch_codex(&opts))?
+            }
         }
     }
     Ok(())

@@ -658,6 +658,12 @@ pub fn detect_clients(clients: &[McpClient], env: &DetectEnv<'_>) -> Vec<ClientS
                         ClientState::Unreadable
                     }
                 }
+            } else if std::fs::symlink_metadata(&client.path)
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                // `exists()` follows links: this one points nowhere.
+                note = Some("config is a symlink to a missing file".to_string());
+                ClientState::Unreadable
             } else if detected_by.is_empty() {
                 ClientState::NotInstalled
             } else if client.creatable {
@@ -680,10 +686,22 @@ pub fn detect_clients(clients: &[McpClient], env: &DetectEnv<'_>) -> Vec<ClientS
                     .and_then(Path::parent)
                     .and_then(Path::to_str)
                 {
-                    if let Some(legacy) = antigravity_legacy_note(home) {
-                        note = Some(legacy);
+                    if state != ClientState::Unreadable {
+                        if let Some(legacy) = antigravity_legacy_note(home) {
+                            note = Some(legacy);
+                        }
                     }
                 }
+            }
+            if client.shape == ClientShape::CodexToml
+                && state == ClientState::Configured
+                && !env.no_hooks
+                && codex_hooks_incomplete(&client.path)
+            {
+                note = Some(
+                    "Codex hooks are not fully installed; `rein init --only codex` adds them"
+                        .to_string(),
+                );
             }
             let legacy = (client.shape == ClientShape::CodexToml && state == ClientState::Ready)
                 .then(|| codex_legacy_entry_summary(&client.path))
@@ -887,10 +905,19 @@ pub fn rein_entry_command(client: &McpClient) -> Result<Option<String>, String> 
 }
 
 /// Whether the `rein` entry's command can only be resolved by the client:
-/// it uses a `${...}` substitution (VS Code) or the entry sets its own
-/// `PATH` in `env`. Doctor reports such commands as unverified.
+/// it uses a `${...}` substitution (VS Code), is a relative path (looked up
+/// from the client's working directory), or is a bare name and the entry
+/// sets its own `PATH` in `env`. Doctor reports such commands as
+/// unverified. An absolute path is never client-resolved.
 pub fn rein_entry_command_is_client_resolved(client: &McpClient, command: &str) -> bool {
     if command.contains("${") {
+        return true;
+    }
+    let as_path = Path::new(command);
+    if as_path.is_absolute() {
+        return false;
+    }
+    if as_path.components().count() > 1 {
         return true;
     }
     let Ok(raw) = std::fs::read_to_string(&client.path) else {
@@ -1085,8 +1112,11 @@ fn print_status_table(statuses: &[ClientStatus], show_selected: bool) {
             if st.state.configurable() && st.state != ClientState::Configured {
                 let hooks = if st.hooks { " + Codex hooks" } else { "" };
                 println!("      writes: command `{}`{hooks}", st.command);
-            } else if st.state == ClientState::Configured && st.hooks {
-                println!("      writes: Codex hooks (any of the six handlers still missing)");
+            } else if st.state == ClientState::Configured
+                && st.hooks
+                && codex_hooks_incomplete(&st.config_path)
+            {
+                println!("      writes: Codex hooks (the handlers still missing)");
             }
             match st.configured_command.as_deref() {
                 Some("") => println!("      current entry: remote (url)"),
@@ -1118,8 +1148,14 @@ fn interactive_choices(
         .collect())
 }
 
-fn codex_selected(statuses: &[ClientStatus]) -> bool {
-    statuses.iter().any(|s| s.id == "codex" && s.selected)
+/// Whether `--proxy` may clean up Codex's config: yes unless the user left
+/// Codex out with `--skip codex` or an `--only` list without it.
+pub fn proxy_may_touch_codex(opts: &InitOptions) -> bool {
+    let names_codex = |raw: &Option<String>| {
+        raw.as_deref()
+            .is_some_and(|r| r.split(',').any(|id| id.trim() == "codex"))
+    };
+    !names_codex(&opts.skip) && (opts.only.is_none() || names_codex(&opts.only))
 }
 
 /// What `run_init` was allowed to do, so `--proxy` follows the same gate.
@@ -1129,16 +1165,15 @@ pub enum InitOutcome {
     ReadOnly,
     /// No terminal and neither `--yes` nor `--only`: only the plan was printed.
     PlanOnly,
+    /// The prompt was closed without an answer (end of input).
+    Aborted,
     /// The user's selection was applied (possibly an empty one).
     Applied,
 }
 
 /// `rein init`: detect installed coding agents, let the user choose, and
 /// write rein into the chosen ones. Errors if any selected client failed.
-///
-/// The `bool` says whether Codex is in the final selection (for dry runs,
-/// in the plan), so `--proxy` only touches Codex's config when it is.
-pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
+pub fn run_init(opts: &InitOptions) -> anyhow::Result<InitOutcome> {
     let home_path =
         user_home().ok_or_else(|| anyhow::anyhow!("HOME environment variable is not set"))?;
     let home = home_path.to_string_lossy().into_owned();
@@ -1152,7 +1187,7 @@ pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
         } else {
             print_status_table(&statuses, false);
         }
-        return Ok((InitOutcome::ReadOnly, codex_selected(&statuses)));
+        return Ok(InitOutcome::ReadOnly);
     }
 
     plan_selection(&mut statuses, opts)?;
@@ -1164,7 +1199,7 @@ pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
             println!("[dry-run] nothing is written. Plan ([x] = would be configured):");
             print_status_table(&statuses, true);
         }
-        return Ok((InitOutcome::ReadOnly, codex_selected(&statuses)));
+        return Ok(InitOutcome::ReadOnly);
     }
 
     let explicit = opts.only.is_some() || opts.yes;
@@ -1178,13 +1213,13 @@ pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
                 "Nothing written: not running in a terminal. Re-run with --yes to \
                  configure the [x] clients, or --only <ids> to choose."
             );
-            return Ok((InitOutcome::PlanOnly, codex_selected(&statuses)));
+            return Ok(InitOutcome::PlanOnly);
         }
         let choices = interactive_choices(&statuses, opts)?;
         if choices.is_empty() {
             print_status_table(&statuses, false);
             println!("No coding agent found that rein can configure.");
-            return Ok((InitOutcome::Applied, codex_selected(&statuses)));
+            return Ok(InitOutcome::Applied);
         }
         println!("Coding agents rein can configure:");
         let defaults: Vec<usize> = choices
@@ -1213,7 +1248,8 @@ pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
             io::stdout().flush()?;
             let mut line = String::new();
             if io::stdin().read_line(&mut line)? == 0 {
-                break Vec::new();
+                println!("\nNo answer; nothing written.");
+                return Ok(InitOutcome::Aborted);
             }
             match parse_selection_answer(&line, choices.len(), &defaults) {
                 Ok(p) => break p,
@@ -1228,10 +1264,22 @@ pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
         }
     }
 
+    // Without `--only`, say which detected clients were left out and why.
+    for st in statuses
+        .iter()
+        .filter(|s| opts.only.is_none() && s.state == ClientState::Unreadable)
+    {
+        println!(
+            "Skipped {} ({}): {}",
+            st.name,
+            st.config_path.display(),
+            st.note.as_deref().unwrap_or("config unreadable")
+        );
+    }
     let selected: Vec<&ClientStatus> = statuses.iter().filter(|s| s.selected).collect();
     if selected.is_empty() {
         println!("Nothing selected; no files changed.");
-        return Ok((InitOutcome::Applied, codex_selected(&statuses)));
+        return Ok(InitOutcome::Applied);
     }
     let mut configured = Vec::new();
     let mut configured_ids: Vec<&str> = Vec::new();
@@ -1256,9 +1304,13 @@ pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
             continue;
         }
         match configure_one(client, st, &home, opts.no_hooks) {
-            Ok(()) => {
-                println!("Configured {} ({})", st.name, st.config_path.display());
-                configured.push(st.name);
+            Ok(changed) => {
+                if changed {
+                    println!("Configured {} ({})", st.name, st.config_path.display());
+                    configured.push(st.name);
+                } else {
+                    println!("{} already has rein; nothing changed", st.name);
+                }
                 configured_ids.push(st.id);
             }
             Err(e) => {
@@ -1279,7 +1331,7 @@ pub fn run_init(opts: &InitOptions) -> anyhow::Result<(InitOutcome, bool)> {
     if !failed.is_empty() {
         anyhow::bail!("could not configure: {}", failed.join(", "));
     }
-    Ok((InitOutcome::Applied, codex_selected(&statuses)))
+    Ok(InitOutcome::Applied)
 }
 
 fn configure_one(
@@ -1287,11 +1339,11 @@ fn configure_one(
     status: &ClientStatus,
     home: &str,
     no_hooks: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let path = client.path.as_path();
     let command = status.command.as_str();
     match client.shape {
-        ClientShape::CodexToml if no_hooks => configure_toml_client(path),
+        ClientShape::CodexToml if no_hooks => configure_toml_client(path, true),
         ClientShape::CodexToml => configure_codex_client(path),
         ClientShape::GrokToml => configure_grok_client(path),
         ClientShape::OpenCodeJson => configure_opencode_client(path),
@@ -1316,7 +1368,7 @@ fn create_or_merge_json(
     path: &Path,
     servers_key: &str,
     entry: serde_json::Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let mut root = serde_json::Map::new();
     root.insert(
         servers_key.to_string(),
@@ -1324,7 +1376,7 @@ fn create_or_merge_json(
     );
     let full = serde_json::to_string_pretty(&root)?;
     if ensure_json_file(path, &full)? {
-        return Ok(());
+        return Ok(true);
     }
     configure_json_server_entry(path, servers_key, entry)
 }
@@ -1348,6 +1400,10 @@ fn ensure_json_file(path: &Path, content: &str) -> anyhow::Result<bool> {
                 Ok(false)
             }
         }
+        Ok(meta) if meta.file_type().is_symlink() && !path.exists() => anyhow::bail!(
+            "{} is a symlink to a missing file; create its target first",
+            path.display()
+        ),
         Ok(_) => Ok(false),
     }
 }
@@ -1468,11 +1524,11 @@ fn strip_jsonc(s: &str) -> String {
 /// Claude Desktop / Claude Code / Cursor / Windsurf / Gemini: the
 /// `mcpServers.<name>` map with `command` + `args`.
 #[cfg(test)]
-fn configure_json_client(path: &Path) -> anyhow::Result<()> {
+fn configure_json_client(path: &Path) -> anyhow::Result<bool> {
     configure_json_client_with(path, "rein")
 }
 
-fn configure_json_client_with(path: &Path, command: &str) -> anyhow::Result<()> {
+fn configure_json_client_with(path: &Path, command: &str) -> anyhow::Result<bool> {
     configure_json_server_entry(path, "mcpServers", mcp_servers_entry(command))
 }
 
@@ -1480,11 +1536,11 @@ fn configure_json_client_with(path: &Path, command: &str) -> anyhow::Result<()> 
 /// each with an explicit transport `type`. A `mcpServers` entry there is
 /// ignored by VS Code.
 #[cfg(test)]
-fn configure_vscode_client(path: &Path) -> anyhow::Result<()> {
+fn configure_vscode_client(path: &Path) -> anyhow::Result<bool> {
     configure_vscode_client_with(path, "rein")
 }
 
-fn configure_vscode_client_with(path: &Path, command: &str) -> anyhow::Result<()> {
+fn configure_vscode_client_with(path: &Path, command: &str) -> anyhow::Result<bool> {
     configure_json_server_entry(path, "servers", vscode_entry(command))
 }
 
@@ -1498,7 +1554,7 @@ fn vscode_entry(command: &str) -> serde_json::Value {
 
 /// OpenCode's `opencode.json` (audit U19-02): servers live under `mcp`, a
 /// local server has `type = "local"` and its command as one array.
-fn configure_opencode_client(path: &Path) -> anyhow::Result<()> {
+fn configure_opencode_client(path: &Path) -> anyhow::Result<bool> {
     configure_json_server_entry(
         path,
         "mcp",
@@ -1523,16 +1579,20 @@ fn configure_opencode_client(path: &Path) -> anyhow::Result<()> {
 /// widen the permissions of credentials in `env`); when it looks active, the
 /// user is told to update Antigravity or add rein there by hand.
 #[cfg(test)]
-fn configure_antigravity_client(path: &Path, home: &str) -> anyhow::Result<()> {
+fn configure_antigravity_client(path: &Path, home: &str) -> anyhow::Result<bool> {
     configure_antigravity_client_with(path, home, "rein")
 }
 
-fn configure_antigravity_client_with(path: &Path, home: &str, command: &str) -> anyhow::Result<()> {
-    create_or_merge_json(path, "mcpServers", mcp_servers_entry(command))?;
+fn configure_antigravity_client_with(
+    path: &Path,
+    home: &str,
+    command: &str,
+) -> anyhow::Result<bool> {
+    let changed = create_or_merge_json(path, "mcpServers", mcp_servers_entry(command))?;
     if let Some(note) = antigravity_legacy_note(home) {
         println!("  note: {note}");
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn mcp_servers_entry(command: &str) -> serde_json::Value {
@@ -1544,38 +1604,93 @@ fn mcp_servers_entry(command: &str) -> serde_json::Value {
 
 /// Grok Build terminal UI (`~/.grok/config.toml`): add `[mcp_servers.rein]`
 /// with `toml_edit`, so the user's comments and layout survive.
-fn configure_grok_client(path: &Path) -> anyhow::Result<()> {
+fn configure_grok_client(path: &Path) -> anyhow::Result<bool> {
     let content = std::fs::read_to_string(path)?;
-    let mut doc: toml_edit::DocumentMut = content.parse()?;
+    let mut doc = parse_toml_doc(&content)?;
     if doc
         .get("mcp_servers")
         .and_then(|t| t.as_table_like())
         .is_some_and(|t| t.contains_key("rein"))
     {
-        println!("  (rein already configured, skipping)");
-        return Ok(());
+        return Ok(false);
     }
-    let servers_item = doc.entry("mcp_servers").or_insert_with(|| {
+    toml_doc_table(&mut doc, "mcp_servers")
+        .ok_or_else(|| anyhow::anyhow!("mcp_servers is not a table"))?
+        .insert("rein", rein_toml_table());
+
+    backup_file(path, "toml.bak")?;
+    atomic_write_string(path, &doc.to_string())?;
+    Ok(true)
+}
+
+/// Parse TOML for editing. The error carries the position only, never the
+/// source excerpt `toml_edit`'s own message includes.
+fn parse_toml_doc(content: &str) -> anyhow::Result<toml_edit::DocumentMut> {
+    content.parse().map_err(|e: toml_edit::TomlError| {
+        let at = e
+            .span()
+            .and_then(|span| content.get(..span.start))
+            .map(|before| {
+                let line = before.matches('\n').count() + 1;
+                let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default();
+        anyhow::anyhow!("TOML syntax error{at}")
+    })
+}
+
+/// The top-level table `key`, created when absent. `key = {}` (inline) is
+/// promoted to a regular table, keeping its entries. `None`: not a table.
+fn toml_doc_table<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    key: &str,
+) -> Option<&'a mut toml_edit::Table> {
+    let item = doc.entry(key).or_insert_with(|| {
         let mut t = toml_edit::Table::new();
         t.set_implicit(true);
         toml_edit::Item::Table(t)
     });
-    // `mcp_servers = {}` (inline): promote to a regular table, keeping entries.
-    if let Some(inline) = servers_item.as_inline_table() {
-        *servers_item = toml_edit::Item::Table(inline.clone().into_table());
+    if let Some(inline) = item.as_inline_table() {
+        *item = toml_edit::Item::Table(inline.clone().into_table());
     }
-    let servers = servers_item
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("mcp_servers is not a table"))?;
+    item.as_table_mut()
+}
+
+/// `command = "rein"`, `args = ["serve"]` as a `[... .rein]` table.
+fn rein_toml_table() -> toml_edit::Item {
     let mut rein = toml_edit::Table::new();
     rein.insert("command", toml_edit::value("rein"));
     let mut args = toml_edit::Array::new();
     args.push("serve");
     rein.insert("args", toml_edit::value(args));
-    servers.insert("rein", toml_edit::Item::Table(rein));
+    toml_edit::Item::Table(rein)
+}
 
-    std::fs::copy(path, path.with_extension("toml.bak")).ok();
-    atomic_write_string(path, &doc.to_string())?;
+/// Copy `path` to its `.bak` sibling (`ext` replaces the extension) before
+/// a rewrite. `copy` keeps the permissions; the file may hold credentials.
+/// A failed backup stops the rewrite.
+fn backup_file(path: &Path, ext: &str) -> anyhow::Result<()> {
+    let backup = path.with_extension(ext);
+    std::fs::copy(path, &backup)
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("could not back up to {}: {e}", backup.display()))
+}
+
+/// Write an edited TOML document when it parses to exactly `expected`;
+/// otherwise fall back to re-serialising `expected` (comments are lost,
+/// the data is right).
+fn write_toml_preserving(
+    path: &Path,
+    edited: Option<String>,
+    expected: &toml::Value,
+) -> anyhow::Result<()> {
+    let text =
+        match edited.filter(|t| toml::from_str::<toml::Value>(t).ok().as_ref() == Some(expected)) {
+            Some(t) => t,
+            None => toml::to_string_pretty(expected)?,
+        };
+    atomic_write_string(path, &text)?;
     Ok(())
 }
 
@@ -1610,6 +1725,195 @@ fn antigravity_legacy_note(home: &str) -> Option<String> {
     }
 }
 
+/// Skip whitespace and JSONC comments starting at `i`.
+fn jsonc_skip_trivia(b: &[u8], mut i: usize) -> usize {
+    loop {
+        match b.get(i) {
+            Some(c) if c.is_ascii_whitespace() => i += 1,
+            Some(b'/') if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            Some(b'/') if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            _ => return i,
+        }
+    }
+}
+
+/// `i` is at an opening quote; returns the index after the closing quote.
+fn jsonc_skip_string(b: &[u8], mut i: usize) -> Option<usize> {
+    i += 1;
+    loop {
+        match b.get(i)? {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+}
+
+/// `i` is at the first byte of a JSON value; returns the index after it.
+fn jsonc_skip_value(b: &[u8], mut i: usize) -> Option<usize> {
+    match b.get(i)? {
+        b'"' => jsonc_skip_string(b, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            loop {
+                i = jsonc_skip_trivia(b, i);
+                match b.get(i)? {
+                    b'"' => i = jsonc_skip_string(b, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+        _ => {
+            while let Some(c) = b.get(i) {
+                if matches!(c, b',' | b'}' | b']' | b'/') || c.is_ascii_whitespace() {
+                    break;
+                }
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+/// Leading whitespace of the line holding byte `pos`, when `pos` is the
+/// first non-blank byte on that line.
+fn line_indent(content: &str, pos: usize) -> Option<&str> {
+    let start = content[..pos].rfind('\n').map_or(0, |n| n + 1);
+    let lead = &content[start..pos];
+    lead.chars().all(|c| c == ' ' || c == '\t').then_some(lead)
+}
+
+/// Add `"rein": entry` to the object at root key `servers_key` by editing
+/// the text, so the user's comments, key order and layout survive (a full
+/// re-serialisation drops all three). `None` when the text has a shape
+/// this does not handle; the caller then re-serialises.
+fn splice_json_entry(
+    content: &str,
+    servers_key: &str,
+    entry: &serde_json::Value,
+) -> Option<String> {
+    let b = content.as_bytes();
+    let root_open = jsonc_skip_trivia(b, 0);
+    if b.get(root_open) != Some(&b'{') {
+        return None;
+    }
+    // Walk the root object's keys looking for `servers_key`.
+    let mut i = jsonc_skip_trivia(b, root_open + 1);
+    let first_key = (b.get(i) == Some(&b'"')).then_some(i);
+    let mut map: Option<(usize, usize)> = None; // (key start, index after the map's `{`)
+    loop {
+        i = jsonc_skip_trivia(b, i);
+        match b.get(i)? {
+            b'}' => break,
+            b',' => i += 1,
+            b'"' => {
+                let key_start = i;
+                let key_end = jsonc_skip_string(b, i)?;
+                i = jsonc_skip_trivia(b, key_end);
+                if b.get(i) != Some(&b':') {
+                    return None;
+                }
+                i = jsonc_skip_trivia(b, i + 1);
+                if content.get(key_start + 1..key_end - 1) == Some(servers_key) {
+                    if b.get(i) != Some(&b'{') {
+                        return None;
+                    }
+                    map = Some((key_start, i + 1));
+                    break;
+                }
+                i = jsonc_skip_value(b, i)?;
+            }
+            _ => return None,
+        }
+    }
+
+    let nl = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let unit = first_key
+        .and_then(|k| line_indent(content, k))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("  ");
+    let render = |indent: &str| -> Option<String> {
+        let mut buf = Vec::new();
+        let fmt = serde_json::ser::PrettyFormatter::with_indent(unit.as_bytes());
+        let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+        serde::Serialize::serialize(entry, &mut ser).ok()?;
+        Some(
+            String::from_utf8(buf)
+                .ok()?
+                .replace('\n', &format!("{nl}{indent}")),
+        )
+    };
+
+    let mut out = String::with_capacity(content.len() + 128);
+    match map {
+        Some((key_start, at)) => {
+            let outer = line_indent(content, key_start).unwrap_or(unit);
+            let inner = format!("{outer}{unit}");
+            let next = jsonc_skip_trivia(b, at);
+            let empty = b.get(next) == Some(&b'}');
+            out.push_str(&content[..at]);
+            out.push_str(&format!("{nl}{inner}\"rein\": {}", render(&inner)?));
+            let same_line = !content[at..next].contains('\n');
+            if !empty && same_line {
+                // `{"a": …}` on one line: move the first entry to its own.
+                // Only blanks are dropped; a comment before it is kept.
+                out.push_str(&format!(",{nl}{inner}"));
+                out.push_str(content[at..].trim_start_matches([' ', '\t']));
+                return Some(out);
+            }
+            if !empty {
+                out.push(',');
+            } else if same_line {
+                out.push_str(&format!("{nl}{outer}"));
+            }
+            out.push_str(&content[at..]);
+        }
+        None => {
+            let at = root_open + 1;
+            let inner = format!("{unit}{unit}");
+            let next = jsonc_skip_trivia(b, at);
+            let empty = b.get(next) == Some(&b'}');
+            out.push_str(&content[..at]);
+            out.push_str(&format!(
+                "{nl}{unit}\"{servers_key}\": {{{nl}{inner}\"rein\": {}{nl}{unit}}}",
+                render(&inner)?
+            ));
+            if !empty {
+                out.push(',');
+            } else if !content[at..next].contains('\n') {
+                out.push_str(nl);
+            }
+            out.push_str(&content[at..]);
+        }
+    }
+    Some(out)
+}
+
 /// Insert `rein` into the client's server map at `servers_key`, creating
 /// the map when absent and leaving every other entry untouched.
 ///
@@ -1620,7 +1924,7 @@ fn configure_json_server_entry(
     path: &Path,
     servers_key: &str,
     entry: serde_json::Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     const ATTEMPTS: usize = 3;
     for _ in 0..ATTEMPTS {
         let content = std::fs::read_to_string(path)?;
@@ -1640,23 +1944,31 @@ fn configure_json_server_entry(
             .ok_or_else(|| anyhow::anyhow!("{servers_key} is not a JSON object"))?;
 
         if servers_obj.contains_key("rein") {
-            println!("  (rein already configured, skipping)");
-            return Ok(());
+            return Ok(false);
         }
 
         servers_obj.insert("rein".to_string(), entry.clone());
 
-        let formatted = serde_json::to_string_pretty(&root)?;
+        // Edit the text in place so comments, key order and layout survive;
+        // re-serialise only when the edited text does not parse to `root`.
+        let formatted = match splice_json_entry(&content, servers_key, &entry).filter(|t| {
+            serde_json::from_str::<serde_json::Value>(&strip_jsonc(t))
+                .ok()
+                .as_ref()
+                == Some(&root)
+        }) {
+            Some(t) => t,
+            None => serde_json::to_string_pretty(&root)?,
+        };
         if std::fs::read_to_string(path)? != content {
             continue; // the client saved meanwhile: merge into its version
         }
-        // `copy` keeps the original's permissions (it may hold credentials).
-        std::fs::copy(path, path.with_extension("json.bak")).ok();
+        backup_file(path, "json.bak")?;
         // Atomic write: ~/.claude.json corruption breaks Claude Code launch entirely
         // (it refuses to parse partial JSON and drops every pre-existing MCP server,
         // not just rein). See `atomic_write_string` docs for failure-mode rationale.
         atomic_write_string(path, &formatted)?;
-        return Ok(());
+        return Ok(true);
     }
     anyhow::bail!(
         "{} kept changing while rein init was updating it; close the app and run rein init again",
@@ -1714,7 +2026,15 @@ fn replace_empty_file(path: &Path, content: &str) -> anyhow::Result<bool> {
         };
         // Kept, not deleted: a client that had the file open writes into
         // this inode, so its save survives as the `.bak`.
-        let _ = std::fs::rename(&aside, path.with_extension("json.bak"));
+        // An earlier `.bak` holding real content is not replaced by it.
+        let backup = path.with_extension("json.bak");
+        let backup_has_content =
+            std::fs::read_to_string(&backup).is_ok_and(|c| !c.trim().is_empty());
+        if !backup_has_content {
+            let _ = std::fs::rename(&aside, &backup);
+        } else if std::fs::read_to_string(&aside).is_ok_and(|c| c.trim().is_empty()) {
+            let _ = std::fs::remove_file(&aside);
+        }
         return Ok(published);
     }
     match std::fs::hard_link(&aside, path) {
@@ -1936,7 +2256,7 @@ pub fn proxy_configure(dry_run: bool, touch_codex: bool) -> anyhow::Result<()> {
         clean_codex_proxy_config(codex_path, &bind, port, dry_run)?;
     } else if codex_path.exists() {
         println!(
-            "  Codex not selected: {} left unchanged (`rein init --only codex --proxy` updates it)",
+            "  Codex left out with --skip/--only: {} left unchanged",
             codex_path.display()
         );
     }
@@ -2082,15 +2402,15 @@ fn clean_codex_proxy_config(
     Ok(())
 }
 
-fn configure_toml_client(path: &Path) -> anyhow::Result<()> {
+/// Add rein's MCP entry to Codex's `config.toml`. `Ok(true)`: the file was
+/// rewritten. `backup`: copy the file to `config.toml.bak` first (off when
+/// an earlier step of the same run already saved the original there).
+fn configure_toml_client(path: &Path, backup: bool) -> anyhow::Result<bool> {
     let content = std::fs::read_to_string(path)?;
-    // Create a backup before modifying
-    let backup = path.with_extension("toml.bak");
-    std::fs::copy(path, &backup).ok();
     let mut root: toml::Value = if content.is_empty() {
         toml::Value::Table(toml::map::Map::new())
     } else {
-        toml::from_str(&content)?
+        toml::from_str(&content).map_err(|e| anyhow::anyhow!(toml_syntax_error(&content, &e)))?
     };
 
     let root_tbl = root
@@ -2118,8 +2438,7 @@ fn configure_toml_client(path: &Path) -> anyhow::Result<()> {
         .map(|t| t.contains_key("rein"))
         .unwrap_or(false);
     if has_new {
-        println!("  (rein already configured in [mcp_servers], skipping)");
-        return Ok(());
+        return Ok(false);
     }
 
     // Snapshot any pre-existing `[mcp.rein]` entry so we can clone the
@@ -2168,31 +2487,47 @@ fn configure_toml_client(path: &Path) -> anyhow::Result<()> {
         mcp_tbl.insert("rein".to_string(), rein_entry());
     }
 
-    let formatted = toml::to_string_pretty(&root)?;
-    // Atomic write: ~/.codex/config.toml is mutated again by
-    // `enable_codex_hooks_feature` and `configure_codex_hooks_file`. A partial
-    // write here leaves Codex with a parse-failing config.toml until manual
-    // recovery from the `.toml.bak` sibling.
-    atomic_write_string(path, &formatted)?;
-    Ok(())
+    // The same change made on the text with `toml_edit`, so the user's
+    // comments and key order survive; `root` is the reference result.
+    let edited = (|| {
+        let mut doc = parse_toml_doc(&content).ok()?;
+        let legacy = doc
+            .get("mcp")
+            .and_then(|m| m.as_table_like())
+            .and_then(|t| t.get("rein"))
+            .cloned();
+        let fresh = legacy.is_none();
+        toml_doc_table(&mut doc, "mcp_servers")?
+            .insert("rein", legacy.unwrap_or_else(rein_toml_table));
+        if fresh {
+            toml_doc_table(&mut doc, "mcp")?.insert("rein", rein_toml_table());
+        }
+        Some(doc.to_string())
+    })();
+    if backup {
+        backup_file(path, "toml.bak")?;
+    }
+    // Atomic write: a partial write here leaves Codex with a parse-failing
+    // config.toml until manual recovery from the `.toml.bak` sibling.
+    write_toml_preserving(path, edited, &root)?;
+    Ok(true)
 }
 
-fn configure_codex_client(path: &Path) -> anyhow::Result<()> {
-    configure_toml_client(path)?;
-    enable_codex_hooks_feature(path)?;
-    configure_codex_hooks_file(path)?;
-    Ok(())
+fn configure_codex_client(path: &Path) -> anyhow::Result<bool> {
+    // One backup per run: the second step must not replace the original
+    // saved by the first with the already-edited file.
+    let entry = configure_toml_client(path, true)?;
+    let feature = enable_codex_hooks_feature(path, !entry)?;
+    let hooks = configure_codex_hooks_file(path)?;
+    Ok(entry || feature || hooks)
 }
 
-fn enable_codex_hooks_feature(path: &Path) -> anyhow::Result<()> {
+fn enable_codex_hooks_feature(path: &Path, backup: bool) -> anyhow::Result<bool> {
     let content = std::fs::read_to_string(path)?;
-    // Create a backup before modifying
-    let backup = path.with_extension("toml.bak");
-    std::fs::copy(path, &backup).ok();
     let mut root: toml::Value = if content.is_empty() {
         toml::Value::Table(toml::map::Map::new())
     } else {
-        toml::from_str(&content)?
+        toml::from_str(&content).map_err(|e| anyhow::anyhow!(toml_syntax_error(&content, &e)))?
     };
 
     let root_tbl = root
@@ -2217,43 +2552,36 @@ fn enable_codex_hooks_feature(path: &Path) -> anyhow::Result<()> {
     //   - Don't touch an existing `codex_hooks` entry: if the user explicitly
     //     set it (true or false), respect their choice.
     if features_tbl.get("hooks").and_then(|v| v.as_bool()) == Some(true) {
-        return Ok(());
+        return Ok(false);
     }
 
     features_tbl.insert("hooks".to_string(), toml::Value::Boolean(true));
-    if !features_tbl.contains_key("codex_hooks") {
+    let add_legacy = !features_tbl.contains_key("codex_hooks");
+    if add_legacy {
         features_tbl.insert("codex_hooks".to_string(), toml::Value::Boolean(true));
     }
-    let formatted = toml::to_string_pretty(&root)?;
+    let edited = (|| {
+        let mut doc = parse_toml_doc(&content).ok()?;
+        let features = toml_doc_table(&mut doc, "features")?;
+        features.insert("hooks", toml_edit::value(true));
+        if add_legacy {
+            features.insert("codex_hooks", toml_edit::value(true));
+        }
+        Some(doc.to_string())
+    })();
+    if backup {
+        backup_file(path, "toml.bak")?;
+    }
     // Atomic write: this is the second mutation of ~/.codex/config.toml during
     // `configure_codex_client`. A partial write here brick's Codex's parser
     // even though `configure_toml_client` succeeded moments earlier.
-    atomic_write_string(path, &formatted)?;
-    Ok(())
+    write_toml_preserving(path, edited, &root)?;
+    Ok(true)
 }
 
-fn configure_codex_hooks_file(config_path: &Path) -> anyhow::Result<()> {
-    let Some(config_dir) = config_path.parent() else {
-        anyhow::bail!("Codex config path has no parent directory");
-    };
-    let hooks_path = config_dir.join("hooks.json");
-    let mut root = if hooks_path.exists() {
-        let content = std::fs::read_to_string(&hooks_path)?;
-        serde_json::from_str::<serde_json::Value>(&content)?
-    } else {
-        serde_json::json!({})
-    };
-
-    let root_obj = root
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Codex hooks file is not a JSON object"))?;
-    let hooks = root_obj
-        .entry("hooks")
-        .or_insert_with(|| serde_json::json!({}));
-    let hooks_obj = hooks
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Codex hooks section is not a JSON object"))?;
-
+/// Add each of rein's six Codex hook handlers that is missing.
+/// Returns whether anything was added.
+fn merge_codex_hooks(hooks_obj: &mut serde_json::Map<String, serde_json::Value>) -> bool {
     let mut modified = false;
     modified |= ensure_codex_hook(
         hooks_obj,
@@ -2303,11 +2631,67 @@ fn configure_codex_hooks_file(config_path: &Path) -> anyhow::Result<()> {
         30,
         Some("Summarizing Codex session in Rein"),
     );
+    modified
+}
+
+/// Whether Codex still lacks part of rein's hook setup: the feature flag
+/// in `config.toml` or any of the six handlers in `hooks.json`.
+fn codex_hooks_incomplete(config_path: &Path) -> bool {
+    let feature_on = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|root| root.get("features")?.get("hooks")?.as_bool())
+        .unwrap_or(false);
+    if !feature_on {
+        return true;
+    }
+    let Some(dir) = config_path.parent() else {
+        return true;
+    };
+    let Some(mut root) = std::fs::read_to_string(dir.join("hooks.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    else {
+        return true;
+    };
+    match root.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+        Some(hooks) => merge_codex_hooks(hooks),
+        None => true,
+    }
+}
+
+fn configure_codex_hooks_file(config_path: &Path) -> anyhow::Result<bool> {
+    let Some(config_dir) = config_path.parent() else {
+        anyhow::bail!("Codex config path has no parent directory");
+    };
+    let hooks_path = config_dir.join("hooks.json");
+    let existing = match std::fs::read_to_string(&hooks_path) {
+        Ok(c) => Some(c),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    // A missing or empty hooks file starts from `{}`.
+    let mut root = match existing.as_deref().filter(|c| !c.trim().is_empty()) {
+        Some(content) => serde_json::from_str::<serde_json::Value>(content)
+            .map_err(|e| anyhow::anyhow!("{}: {}", hooks_path.display(), json_syntax_error(&e)))?,
+        None => serde_json::json!({}),
+    };
+
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Codex hooks file is not a JSON object"))?;
+    let hooks = root_obj
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}));
+    let hooks_obj = hooks
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("Codex hooks section is not a JSON object"))?;
+
+    let modified = merge_codex_hooks(hooks_obj);
 
     if modified {
-        if hooks_path.exists() {
-            let backup = hooks_path.with_extension("json.bak");
-            std::fs::copy(&hooks_path, &backup).ok();
+        if existing.is_some() {
+            backup_file(&hooks_path, "json.bak")?;
         }
         let formatted = serde_json::to_string_pretty(&root)?;
         // Atomic write: a partial hooks.json silently disables every Codex
@@ -2315,7 +2699,7 @@ fn configure_codex_hooks_file(config_path: &Path) -> anyhow::Result<()> {
         // a subset), not just the one being added.
         atomic_write_string(&hooks_path, &format!("{formatted}\n"))?;
     }
-    Ok(())
+    Ok(modified)
 }
 
 fn ensure_codex_hook(
@@ -2472,7 +2856,7 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, "").unwrap();
 
-        configure_toml_client(&config_path).unwrap();
+        configure_toml_client(&config_path, true).unwrap();
 
         let config = std::fs::read_to_string(&config_path).unwrap();
         // Fresh init writes BOTH `[mcp_servers.rein]` (Codex 0.129+) and
@@ -3893,5 +4277,200 @@ mod tests {
             .map(|v| v.as_i64().unwrap())
             .collect();
         assert_eq!(xs, vec![1]);
+    }
+
+    // -------------------------------------------------------------------
+    // Text-preserving writes
+    // -------------------------------------------------------------------
+
+    fn spliced(input: &str, key: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, input).unwrap();
+        assert!(configure_json_server_entry(&path, key, mcp_servers_entry("rein")).unwrap());
+        std::fs::read_to_string(&path).unwrap()
+    }
+
+    #[test]
+    fn json_merge_keeps_comments_and_key_order() {
+        let input = "{\n  // my servers\n  \"zeta\": 1,\n  \"mcpServers\": {\n    \"zz\": { \"command\": \"x\" }, // keep\n    \"aa\": { \"command\": \"y\" }\n  },\n  \"alpha\": [1, 2,],\n}\n";
+        let out = spliced(input, "mcpServers");
+        assert!(
+            out.contains("// my servers") && out.contains("// keep"),
+            "{out}"
+        );
+        let pos = |needle: &str| {
+            out.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {out}"))
+        };
+        assert!(pos("\"zeta\"") < pos("\"mcpServers\""));
+        assert!(pos("\"rein\"") < pos("\"zz\"") && pos("\"zz\"") < pos("\"aa\""));
+        assert!(pos("\"aa\"") < pos("\"alpha\""));
+        assert!(
+            out.contains("\n    \"rein\": {\n      \"args\": ["),
+            "{out}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&strip_jsonc(&out)).unwrap();
+        assert_eq!(parsed["mcpServers"]["rein"]["args"][0], "serve");
+        assert_eq!(parsed["mcpServers"]["zz"]["command"], "x");
+    }
+
+    #[test]
+    fn json_merge_handles_empty_map_missing_key_and_empty_root() {
+        for input in [
+            "{\n\t\"a\": 1,\n\t\"mcpServers\": {}\n}\n",
+            "{ \"mcpServers\": { /* none yet */ } }",
+            "{\n    \"b\": \"}{\",\n    \"a\": {\"mcpServers\": {}}\n}",
+            "{}",
+            "// header\n{\r\n  \"x\": true\r\n}\r\n",
+        ] {
+            let out = spliced(input, "mcpServers");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&strip_jsonc(&out)).unwrap_or_else(|e| panic!("{e}: {out}"));
+            assert_eq!(parsed["mcpServers"]["rein"]["command"], "rein", "{out}");
+            let mut before: serde_json::Value = if input.trim() == "{}" {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&strip_jsonc(input)).unwrap()
+            };
+            let mut after = parsed.clone();
+            after["mcpServers"].as_object_mut().unwrap().remove("rein");
+            before
+                .as_object_mut()
+                .unwrap()
+                .entry("mcpServers")
+                .or_insert_with(|| serde_json::json!({}));
+            assert_eq!(before, after, "other content changed: {out}");
+        }
+        // The nested `mcpServers` in the third input is not the root one.
+        let out = spliced("{\n  \"a\": {\"mcpServers\": {}}\n}", "mcpServers");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(parsed["a"]["mcpServers"].as_object().unwrap().is_empty());
+        // Comments and tabs survive.
+        assert!(spliced(
+            "{\"mcpServers\": { /* keep */ \"zz\": {\"command\":\"x\"} }}",
+            "mcpServers"
+        )
+        .contains("/* keep */"));
+        assert!(
+            spliced("{ \"mcpServers\": { /* none yet */ } }", "mcpServers")
+                .contains("/* none yet */")
+        );
+        assert!(
+            spliced("{\n\t\"a\": 1,\n\t\"mcpServers\": {}\n}\n", "mcpServers")
+                .contains("\n\t\t\"rein\": {\n\t\t\t\"args\"")
+        );
+    }
+
+    #[test]
+    fn json_merge_falls_back_when_the_text_edit_would_be_wrong() {
+        // Duplicate root key: JSON readers use the last one, the text edit
+        // would hit the first. The result must still parse to the merge.
+        let out = spliced(
+            "{\"mcpServers\": {\"a\": {}}, \"mcpServers\": {\"b\": {}}}",
+            "mcpServers",
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(parsed["mcpServers"]["rein"].is_object());
+        assert!(parsed["mcpServers"]["b"].is_object());
+    }
+
+    #[test]
+    fn codex_config_keeps_comments_and_one_original_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# my codex config\nmodel = \"gpt-x\" # favourite\n\n[zeta]\nb = 1\na = 2\n";
+        std::fs::write(&path, original).unwrap();
+        assert!(configure_codex_client(&path).unwrap());
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            out.contains("# my codex config") && out.contains("# favourite"),
+            "{out}"
+        );
+        assert!(
+            out.find("b = 1").unwrap() < out.find("a = 2").unwrap(),
+            "{out}"
+        );
+        let parsed: toml::Value = toml::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["mcp_servers"]["rein"]["command"].as_str(),
+            Some("rein")
+        );
+        assert_eq!(parsed["mcp"]["rein"]["command"].as_str(), Some("rein"));
+        assert_eq!(parsed["features"]["hooks"].as_bool(), Some(true));
+        assert_eq!(parsed["zeta"]["b"].as_integer(), Some(1));
+        // The backup is the file as it was before this run, not the
+        // half-edited one from between the two config.toml steps.
+        let bak = dir.path().join("config.toml.bak");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+        // A second run changes nothing and leaves the backup alone.
+        assert!(!configure_codex_client(&path).unwrap());
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), out);
+    }
+
+    #[test]
+    fn codex_legacy_entry_is_copied_with_comments_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# top\n[mcp.rein]\ncommand = \"/opt/rein\" # custom\nargs = [\"serve\"]\n\n[mcp.rein.env]\nREIN_LOG = \"debug\"\n",
+        )
+        .unwrap();
+        assert!(configure_toml_client(&path, true).unwrap());
+        let out = std::fs::read_to_string(&path).unwrap();
+        assert!(out.contains("# top"), "{out}");
+        let parsed: toml::Value = toml::from_str(&out).unwrap();
+        assert_eq!(parsed["mcp_servers"]["rein"], parsed["mcp"]["rein"]);
+        assert_eq!(
+            parsed["mcp_servers"]["rein"]["env"]["REIN_LOG"].as_str(),
+            Some("debug")
+        );
+    }
+
+    #[test]
+    fn codex_empty_hooks_file_is_filled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(dir.path().join("hooks.json"), "").unwrap();
+        assert!(codex_hooks_incomplete(&path));
+        assert!(configure_codex_client(&path).unwrap());
+        assert!(!codex_hooks_incomplete(&path));
+    }
+
+    #[test]
+    fn empty_file_replacement_keeps_an_earlier_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+        let bak = dir.path().join("mcp_config.json.bak");
+        std::fs::write(&bak, "{\"mcpServers\":{\"other\":{}}}").unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(create_or_merge_json(&path, "mcpServers", mcp_servers_entry("rein")).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            "{\"mcpServers\":{\"other\":{}}}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("rein-empty") || n.contains("rein-new"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn proxy_touches_codex_unless_the_user_left_it_out() {
+        let opts = |only: Option<&str>, skip: Option<&str>| InitOptions {
+            only: only.map(str::to_string),
+            skip: skip.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(proxy_may_touch_codex(&opts(None, None)));
+        assert!(proxy_may_touch_codex(&opts(Some("cursor, codex"), None)));
+        assert!(!proxy_may_touch_codex(&opts(Some("cursor"), None)));
+        assert!(!proxy_may_touch_codex(&opts(None, Some("codex"))));
+        assert!(!proxy_may_touch_codex(&opts(Some("codex"), Some("codex"))));
     }
 }
