@@ -167,7 +167,19 @@ Learn more: [Security](docs/manual/07-security.md), [Remote MCP deployment](docs
 | Cursor / Grok Build, Windsurf, VS Code, Gemini CLI, Antigravity, Codex, OpenCode | [From source](#from-source), then `rein init` ([per-client paths](docs/manual/02-installation.md#mcp-init)) |
 | Anything else, or full control | [From source](#from-source) |
 
-**Installing with a coding agent?** Point it at [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md): step-by-step commands with a check after each one, written for agents. Something not working: [Troubleshooting and debugging](docs/manual/02-installation.md#troubleshooting-and-debugging).
+### Install with a coding agent
+
+Paste this into Claude Code, Codex, Cursor, Gemini CLI or any other coding agent:
+
+```text
+Install rein (https://github.com/lyr1cs/rein) on this machine. Follow
+https://raw.githubusercontent.com/lyr1cs/rein/master/docs/INSTALL_FOR_AGENTS.md
+step by step and run the check after each step. Ask me which clients to
+configure before you change any config, and never ask me to paste an API key
+into the chat.
+```
+
+[docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md) is written for agents: install the binary, set up the model provider, list the installed clients and configure the ones you pick, then verify. The same file covers debugging an existing install. For doing it by hand, see [Troubleshooting and debugging](docs/manual/02-installation.md#troubleshooting-and-debugging) when something is not working.
 
 You need an API key for embeddings and LLM features. Google Gemini is the default (it has a free tier); any of 26 OpenAI-compatible vendors works too, see [Configuration](#configuration).
 

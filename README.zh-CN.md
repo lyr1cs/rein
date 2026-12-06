@@ -141,7 +141,18 @@ critical 级别的记忆永不衰减；经常用到的记忆衰减更慢；短�
 | Cursor / Grok Build、Windsurf、VS Code、Gemini CLI、Antigravity、Codex、OpenCode | [从源码安装](#从源码安装)，然后运行 `rein init`（[各客户端配置路径](docs/manual/02-installation.md#mcp-init)） |
 | 其他客户端，或想完全自己掌控 | [从源码安装](#从源码安装) |
 
-**让 coding agent 来装？** 把 [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md) 给它：这份是写给 agent 的分步说明，每一步后面都有检查命令。装好了但用不了，看[排错与调试](docs/manual/02-installation.md#troubleshooting-and-debugging)。
+### 让 coding agent 来装
+
+把下面这段话贴给 Claude Code、Codex、Cursor、Gemini CLI 或其他 coding agent：
+
+```text
+在这台机器上安装 rein（https://github.com/lyr1cs/rein）。按
+https://raw.githubusercontent.com/lyr1cs/rein/master/docs/INSTALL_FOR_AGENTS.md
+一步步执行，每一步做完都运行对应的检查。修改任何配置文件之前，先问我要给
+哪些客户端配置；不要让我把 API key 贴到对话里。
+```
+
+[docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md)（英文）是写给 agent 的：安装二进制、设置模型供应商、列出本机已装的客户端并配置你选中的那些，最后验证。排查已有安装的问题也用这份。自己手动装时遇到问题，看[排错与调试](docs/manual/02-installation.md#troubleshooting-and-debugging)。
 
 embedding 和 LLM 功能需要一个 API key。默认用 Google Gemini（有免费额度），也可以换成 26 个 OpenAI 兼容厂商中的任意一个，见[配置](#配置)。
 
