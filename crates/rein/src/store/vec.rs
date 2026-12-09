@@ -170,8 +170,19 @@ fn insert_embedding_inner(
         if let Some(writer) = writer_provenance {
             check_vector_provenance(conn, writer)?;
         }
+        // sqlite-vec ignores the conflict clause on a vec0 table: a plain
+        // `INSERT OR REPLACE` for an id that already has a row fails with
+        // "UNIQUE constraint failed on vec_memories primary key". Remove
+        // the old row first. Both statements sit inside the savepoint, so a
+        // failed insert (for example a wrong dimension) restores the
+        // previous vector. The write counter was bumped above, which covers
+        // this count-invisible in-place replacement.
         conn.execute(
-            "INSERT OR REPLACE INTO vec_memories(id, embedding) VALUES (?1, ?2)",
+            "DELETE FROM vec_memories WHERE id = ?1",
+            rusqlite::params![id],
+        )?;
+        conn.execute(
+            "INSERT INTO vec_memories(id, embedding) VALUES (?1, ?2)",
             rusqlite::params![id, bytes],
         )?;
         Ok(())
@@ -625,6 +636,59 @@ mod checked_write_tests {
         assert_eq!(vec_rows(writer), 0);
         insert_embedding_checked(writer, "m1", &[0.1; 4], "model-b:4").unwrap();
         assert_eq!(vec_rows(writer), 1);
+    }
+
+    /// sqlite-vec does not honour `INSERT OR REPLACE` on a vec0 table: a
+    /// second write for an id that already has a row fails with a UNIQUE
+    /// error. A checked write for such an id must replace the vector.
+    #[test]
+    fn checked_write_replaces_an_existing_vector() {
+        let store = crate::store::SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        let dims = store.dims;
+        insert_embedding_checked(conn, "m1", &vec![0.25; dims], "mine:3072").unwrap();
+        let seq_before = embedding_write_seq(conn);
+
+        insert_embedding_checked(conn, "m1", &vec![0.75; dims], "mine:3072")
+            .expect("a second write for the same id must replace the vector");
+
+        assert_eq!(vec_rows(conn), 1);
+        let stored = get_embedding(conn, "m1").unwrap().expect("vector row");
+        assert!((stored[0] - 0.75).abs() < 1e-6, "got {}", stored[0]);
+        assert!(
+            embedding_write_seq(conn) > seq_before,
+            "an in-place replacement must move the write counter"
+        );
+    }
+
+    /// The unchecked writer shares the same statement and must replace too.
+    #[test]
+    fn unchecked_write_replaces_an_existing_vector() {
+        let store = crate::store::SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        let dims = store.dims;
+        insert_embedding(conn, "m1", &vec![0.25; dims]).unwrap();
+        insert_embedding(conn, "m1", &vec![0.75; dims]).unwrap();
+        assert_eq!(vec_rows(conn), 1);
+        let stored = get_embedding(conn, "m1").unwrap().expect("vector row");
+        assert!((stored[0] - 0.75).abs() < 1e-6, "got {}", stored[0]);
+    }
+
+    /// A replacement whose insert fails (wrong dimension) must leave the
+    /// previous vector in place rather than lowering coverage.
+    #[test]
+    fn failed_replacement_keeps_the_previous_vector() {
+        let store = crate::store::SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        let dims = store.dims;
+        insert_embedding_checked(conn, "m1", &vec![0.25; dims], "mine:3072").unwrap();
+
+        insert_embedding_checked(conn, "m1", &vec![0.75; dims + 1], "mine:3072")
+            .expect_err("a vector of the wrong dimension must be refused");
+
+        assert_eq!(vec_rows(conn), 1);
+        let stored = get_embedding(conn, "m1").unwrap().expect("vector row");
+        assert!((stored[0] - 0.25).abs() < 1e-6, "got {}", stored[0]);
     }
 
     fn stamp_value(conn: &Connection) -> Option<String> {

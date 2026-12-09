@@ -1040,6 +1040,76 @@ async fn vec_dedup_isolates_and_records_a_refused_memory() {
     assert_eq!(recorded, 1);
 }
 
+/// A flagged memory that already has a vector row must leave the pending
+/// set. sqlite-vec refuses a second insert for the same id, and the sweep
+/// takes the shortest rows first, so rows that kept their flag after a
+/// failed re-write filled the whole window on every pass and nothing behind
+/// them was ever processed.
+#[tokio::test(flavor = "multi_thread")]
+async fn vec_dedup_clears_the_flag_of_a_memory_that_already_has_a_vector() {
+    use rein::embed::{EmbedderKind, MockEmbedder};
+    use rein::ops::dedup::run_vec_dedup_with_embedder;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("vec_dedup_rewrite.db");
+    let dims = 8usize;
+    let store = SqliteStore::new(&db_path, "mock-embedder", dims).unwrap();
+    let mut config = rein::config::ReinConfig::default();
+    config.embedding.dimensions = dims;
+
+    let id = store
+        .store(make_memory("rewrite-topic", "postgres vacuum notes"))
+        .unwrap();
+    let flag_of = |store: &SqliteStore| -> i64 {
+        store
+            .conn()
+            .query_row(
+                "SELECT needs_vec_dedup FROM memories WHERE id = ?1",
+                rusqlite::params![&id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let fixed: Vec<f32> = (0..dims).map(|i| i as f32 / dims as f32).collect();
+
+    // First pass: the memory gets its vector.
+    store
+        .conn()
+        .execute("UPDATE memories SET needs_vec_dedup = 1", [])
+        .unwrap();
+    run_vec_dedup_with_embedder(
+        &store,
+        &config,
+        EmbedderKind::Mock(MockEmbedder::always(dims, fixed.clone())),
+    );
+    assert!(rein::store::vec::get_embedding(store.conn(), &id)
+        .unwrap()
+        .is_some());
+    assert_eq!(flag_of(&store), 0);
+
+    // Second pass: the same memory is flagged again while its vector row
+    // still exists.
+    store
+        .conn()
+        .execute("UPDATE memories SET needs_vec_dedup = 1", [])
+        .unwrap();
+    run_vec_dedup_with_embedder(
+        &store,
+        &config,
+        EmbedderKind::Mock(MockEmbedder::always(dims, fixed)),
+    );
+    assert_eq!(
+        flag_of(&store),
+        0,
+        "a memory that already has a vector must not stay pending"
+    );
+    let rows: i64 = store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM vec_memories", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
 /// A provider that answers every request with a client error (a revoked key)
 /// refuses nothing in particular: no memory is recorded as unembeddable and
 /// every row stays pending for the next pass.
