@@ -62,6 +62,9 @@ pub struct PushResult {
     pub status: PushStatus,
     #[serde(default)]
     pub reason: Option<RejectReason>,
+    /// The `rev` of the item this answers, when the hub echoes it.
+    #[serde(default)]
+    pub rev: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]

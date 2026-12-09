@@ -16,6 +16,10 @@ use std::time::Duration;
 /// Path of the push endpoint below the hub URL.
 pub const PUSH_PATH: &str = "/api/sync/push";
 
+/// The largest response body the client reads. A larger one is not an
+/// answer of this protocol.
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Why a push request did not produce an answer to act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushError {
@@ -25,7 +29,8 @@ pub enum PushError {
     Unauthorized,
     /// No usable answer: transport failure, timeout, HTTP 408, 429 or 5xx.
     Unreachable,
-    /// A 2xx answer whose body is not a push response of this protocol.
+    /// A 2xx answer whose body is not a push response of this protocol, or
+    /// is larger than [`MAX_RESPONSE_BYTES`].
     Protocol,
     /// Any other non-2xx status.
     Status(u16),
@@ -164,7 +169,22 @@ impl HubClient {
             408 | 429 | 500..=599 => return Err(PushError::Unreachable),
             other => return Err(PushError::Status(other)),
         }
-        let bytes = response.bytes().await.map_err(|_| PushError::Unreachable)?;
+        // The declared length is only a shortcut; the running total below
+        // is what holds for a body sent without one.
+        if response
+            .content_length()
+            .is_some_and(|declared| declared > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(PushError::Protocol);
+        }
+        let mut response = response;
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| PushError::Unreachable)? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(PushError::Protocol);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let answer: PushResponse =
             serde_json::from_slice(&bytes).map_err(|_| PushError::Protocol)?;
         if answer.protocol != HUB_PROTOCOL_VERSION {
@@ -375,6 +395,29 @@ mod tests {
                 "{body:?}"
             );
         }
+    }
+
+    /// A valid answer padded with whitespace to exactly `len` bytes.
+    fn padded_answer(len: usize) -> String {
+        let mut body = OK_BODY.to_string();
+        assert!(body.len() < len);
+        body.push_str(&" ".repeat(len - body.len()));
+        body
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_exactly_the_size_limit_is_read() {
+        let stub = StubServer::start_with(|_| (200, padded_answer(MAX_RESPONSE_BYTES)));
+        let answer = push_to(&stub).await.expect("a body at the limit is read");
+        assert_eq!(answer.results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_the_size_limit_is_a_protocol_error() {
+        // The body is a valid answer: only its size decides.
+        let stub = StubServer::start_with(|_| (200, padded_answer(MAX_RESPONSE_BYTES + 1)));
+        assert_eq!(push_to(&stub).await.err(), Some(PushError::Protocol));
+        assert_eq!(stub.requests().len(), 1, "no retry");
     }
 
     #[tokio::test]

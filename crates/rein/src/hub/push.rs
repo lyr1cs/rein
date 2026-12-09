@@ -312,6 +312,34 @@ struct Queued {
     item: Vec<u8>,
 }
 
+impl Queued {
+    /// The `rev` the item went out with.
+    fn rev(&self) -> Option<u64> {
+        match &self.resolution {
+            Resolution::Upsert { item, .. } => match &**item {
+                PushItem::Upsert { rev, .. }
+                | PushItem::Withdraw { rev, .. }
+                | PushItem::Forget { rev, .. } => Some(*rev),
+            },
+            Resolution::Withdraw { rev } | Resolution::Forget { rev } => Some(*rev),
+            Resolution::Nothing | Resolution::Defer => None,
+        }
+    }
+}
+
+/// Whether `status` is one the hub can give for what was sent: an upsert is
+/// `stored` or `unchanged`, a withdraw or a forget is `removed`, and any of
+/// them can be `stale` or `rejected`.
+fn can_answer(resolution: &Resolution, status: PushStatus) -> bool {
+    match (resolution, status) {
+        (Resolution::Nothing | Resolution::Defer, _) => false,
+        (_, PushStatus::Stale | PushStatus::Rejected) => true,
+        (Resolution::Upsert { .. }, PushStatus::Stored | PushStatus::Unchanged) => true,
+        (Resolution::Withdraw { .. } | Resolution::Forget { .. }, PushStatus::Removed) => true,
+        _ => false,
+    }
+}
+
 fn envelope_start() -> String {
     format!("{{\"protocol\":{HUB_PROTOCOL_VERSION},\"items\":[")
 }
@@ -503,11 +531,25 @@ impl Pusher<'_> {
 
     /// Records the hub's answer for each item of one request. An item the
     /// answer does not name is left; so is one it names twice with different
-    /// statuses. Ids that were not in the request are ignored.
+    /// statuses, and one answered with a status its op cannot have. Ids
+    /// that were not in the request are ignored, and so is an answer that
+    /// echoes a `rev` other than the one sent for its id in this request:
+    /// it answers some other item and takes no part in the "named twice"
+    /// rule.
     fn apply(&mut self, sent: &[&Queued], answer: &PushResponse) -> ReinResult<()> {
+        let sent_revs: std::collections::HashMap<&str, Option<u64>> = sent
+            .iter()
+            .map(|queued| (queued.pending.memory_id.as_str(), queued.rev()))
+            .collect();
         let mut statuses: std::collections::HashMap<&str, Option<PushStatus>> =
             std::collections::HashMap::new();
         for result in &answer.results {
+            let Some(sent_rev) = sent_revs.get(result.origin_id.as_str()) else {
+                continue;
+            };
+            if result.rev.is_some() && result.rev != *sent_rev {
+                continue;
+            }
             statuses
                 .entry(result.origin_id.as_str())
                 .and_modify(|seen| {
@@ -522,6 +564,9 @@ impl Pusher<'_> {
             else {
                 continue;
             };
+            if !can_answer(&queued.resolution, status) {
+                continue;
+            }
             if status == PushStatus::Rejected {
                 self.reject(queued)?;
                 continue;
@@ -1121,6 +1166,168 @@ mod tests {
         );
         assert_eq!(seq_of(&store, &id), Some(seq_before));
         assert_eq!(sent_rows(&store), 0);
+    }
+
+    // ── an answer must be for the item and the op that were sent ────────
+
+    /// Answers every item with `status`, echoing the item's `rev` plus
+    /// `rev_offset`.
+    fn echoing_stub(status: &'static str, rev_offset: u64) -> StubServer {
+        StubServer::start_with(move |req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    json!({
+                        "origin_id": item["origin_id"],
+                        "status": status,
+                        "rev": item["rev"].as_u64().unwrap() + rev_offset,
+                    })
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        })
+    }
+
+    fn assert_left_as_it_was(store: &SqliteStore, id: &str, seq_before: i64, report: &PushReport) {
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (
+                report.upserted,
+                report.withdrawn,
+                report.forgotten,
+                report.unchanged,
+                report.rejected
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            seq_of(store, id),
+            Some(seq_before),
+            "not settled, not moved"
+        );
+    }
+
+    #[test]
+    fn an_answer_echoing_the_rev_that_was_sent_settles() {
+        let stub = echoing_stub("stored", 0);
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "answered for this rev");
+        let report = push(&store);
+        assert_eq!((report.upserted, report.remaining), (1, 0));
+        assert!(held(&store, &id));
+    }
+
+    #[test]
+    fn an_answer_for_another_rev_is_ignored() {
+        for status in ["stored", "unchanged", "stale", "rejected"] {
+            let stub = echoing_stub(status, 1);
+            let store = hub_store(&stub.url);
+            let id = ltm(&store, "answered for another rev");
+            let seq_before = seq_of(&store, &id).unwrap();
+            let report = push(&store);
+            assert_left_as_it_was(&store, &id, seq_before, &report);
+            assert_eq!(report.remaining, 1, "{status}");
+            assert_eq!(sent(&store, &id), None, "{status}");
+            assert_eq!(stub.requests().len(), 1, "{status}: not sent again");
+        }
+    }
+
+    #[test]
+    fn an_answer_for_another_rev_does_not_spoil_the_one_for_this_rev() {
+        let stub = StubServer::start_with(|req| {
+            let item = &items(req)[0];
+            let rev = item["rev"].as_u64().unwrap();
+            let body = json!({"protocol": 1, "results": [
+                {"origin_id": item["origin_id"], "status": "rejected", "rev": rev + 7},
+                {"origin_id": item["origin_id"], "status": "stored", "rev": rev},
+            ]});
+            (200, body.to_string())
+        });
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "answered twice, once for this rev");
+        let report = push(&store);
+        assert_eq!((report.upserted, report.rejected), (1, 0));
+        assert!(held(&store, &id));
+    }
+
+    #[test]
+    fn a_status_that_cannot_answer_an_upsert_is_ignored() {
+        let stub = StubServer::start_with(|req| answer(req, |_| Some("removed")));
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "an upsert answered with removed");
+        let seq_before = seq_of(&store, &id).unwrap();
+        let report = push(&store);
+        assert_left_as_it_was(&store, &id, seq_before, &report);
+        assert_eq!(sent(&store, &id), None);
+    }
+
+    #[test]
+    fn a_status_that_cannot_answer_a_withdraw_or_a_forget_is_ignored() {
+        for status in ["stored", "unchanged"] {
+            let wrong = Arc::new(Mutex::new(false));
+            let wrong_in_stub = Arc::clone(&wrong);
+            let stub = StubServer::start_with(move |req| {
+                if *wrong_in_stub.lock().unwrap() {
+                    answer(req, |_| Some(status))
+                } else {
+                    accept(req)
+                }
+            });
+            let store = hub_store(&stub.url);
+            let deleted = ltm(&store, "to delete");
+            let forgotten = ltm(&store, "to forget");
+            assert_eq!(push(&store).upserted, 2);
+            store.delete(&deleted).unwrap();
+            outbox::note_forgotten(store.conn(), &forgotten);
+            store.delete(&forgotten).unwrap();
+            let seqs = [
+                seq_of(&store, &deleted).unwrap(),
+                seq_of(&store, &forgotten).unwrap(),
+            ];
+            let hashes = [sent(&store, &deleted), sent(&store, &forgotten)];
+
+            *wrong.lock().unwrap() = true;
+            let report = push(&store);
+            assert_left_as_it_was(&store, &deleted, seqs[0], &report);
+            assert_left_as_it_was(&store, &forgotten, seqs[1], &report);
+            assert_eq!(report.remaining, 2, "{status}");
+            assert_eq!(
+                [sent(&store, &deleted), sent(&store, &forgotten)],
+                hashes,
+                "{status}: what the hub holds is still recorded"
+            );
+
+            // The right answers still settle them.
+            *wrong.lock().unwrap() = false;
+            let report = push(&store);
+            assert_eq!((report.withdrawn, report.forgotten), (1, 1), "{status}");
+            assert!(outbox_ids(&store).is_empty());
+        }
+    }
+
+    #[test]
+    fn stale_and_rejected_answer_any_op() {
+        let status = Arc::new(Mutex::new("stored"));
+        let status_in_stub = Arc::clone(&status);
+        let stub = StubServer::start_with(move |req| {
+            let status = *status_in_stub.lock().unwrap();
+            answer(req, |_| Some(status))
+        });
+        let store = hub_store(&stub.url);
+        let deleted = ltm(&store, "to delete");
+        let forgotten = ltm(&store, "to forget");
+        assert_eq!(push(&store).upserted, 2);
+        store.delete(&deleted).unwrap();
+        outbox::note_forgotten(store.conn(), &forgotten);
+        store.delete(&forgotten).unwrap();
+
+        *status.lock().unwrap() = "rejected";
+        let report = push(&store);
+        assert_eq!((report.rejected, report.remaining), (2, 2));
+        *status.lock().unwrap() = "stale";
+        let report = push(&store);
+        assert_eq!((report.withdrawn, report.forgotten), (1, 1));
+        assert!(outbox_ids(&store).is_empty());
     }
 
     // ── batching, paging and the item limit ─────────────────────────────
