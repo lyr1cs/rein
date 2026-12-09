@@ -68,6 +68,27 @@ fn job_contributors(job: &MemoryJob) -> Vec<crate::store::provenance::Provenance
     }
 }
 
+/// Whether two queued events would be recorded for the same contributor:
+/// the same agent once the per-run suffix is dropped
+/// (`collapse_agent_label`, so two runs of one subagent type match), the
+/// same project (unknown matches unknown only) and the same explicit
+/// contributor list. One event may stand in for another — be suppressed as
+/// its duplicate, be covered by its pending job, replace it — only when
+/// this holds; otherwise the second contributor would never be recorded.
+fn same_attribution(
+    a_label: &str,
+    a_project: Option<&str>,
+    a_provenance: Option<&[crate::store::provenance::Provenance]>,
+    b_label: &str,
+    b_project: Option<&str>,
+    b_provenance: Option<&[crate::store::provenance::Provenance]>,
+) -> bool {
+    use crate::store::provenance::collapse_agent_label;
+    collapse_agent_label(a_label) == collapse_agent_label(b_label)
+        && a_project == b_project
+        && a_provenance == b_provenance
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanupJob {
     pub id: String,
@@ -148,14 +169,14 @@ pub struct QueueGroupDiagnostics {
 struct RecentEventEntry {
     fingerprint: String,
     /// v0.37 hook-dup fix: sha256 of the FULL normalized event text (not the
-    /// 2000-char preview `fingerprint`). Used for the cross-agent-label exact
+    /// 2000-char preview `fingerprint`). Used for the cross-run (same contributor) exact
     /// duplicate check so a shared preamble with a differing tail cannot
     /// false-suppress a distinct event. `#[serde(default)]` → legacy cache
     /// rows deserialize to "" and never cross-match.
     #[serde(default)]
     full_fingerprint: String,
     /// v0.37 hook-dup fix: whether the event was queued as a Full extraction.
-    /// The cross-agent exact-duplicate path must NOT let an incoming Full job
+    /// The exact-duplicate path must NOT let an incoming Full job
     /// be suppressed by a stored Quick one (Full is higher fidelity), mirroring
     /// the pending-queue Full-over-Quick exception. `#[serde(default)]` → legacy
     /// rows default to `false` (Quick), which only ever loosens suppression.
@@ -179,6 +200,14 @@ struct RecentEventEntry {
     normalized_len: usize,
     preview: String,
     agent_label: String,
+    /// Project the event fired in. `#[serde(default)]` → cache rows written
+    /// before the project was recorded read as unknown.
+    #[serde(default)]
+    project: Option<String>,
+    /// The job's explicit contributor list ([`MemoryJob::provenance`]);
+    /// absent for hook events and for older cache rows.
+    #[serde(default)]
+    provenance: Option<Vec<crate::store::provenance::Provenance>>,
     created_at: DateTime<Utc>,
 }
 
@@ -380,6 +409,8 @@ fn _queue_memory_job(
             config,
             source,
             &agent_label,
+            project.as_deref(),
+            provenance.as_deref(),
             is_subagent,
             matches!(mode, MemoryJobMode::Full),
             source_query.as_deref(),
@@ -411,6 +442,7 @@ fn _queue_memory_job(
                 &artifact_id,
                 &session_json,
                 project.as_deref(),
+                provenance.as_deref(),
             )? {
                 return Ok(replaced);
             }
@@ -430,9 +462,15 @@ fn _queue_memory_job(
                         continue;
                     }
                     // A pending job stands in for this event only when it
-                    // would be attributed the same way: same agent, same
-                    // project (unknown matches unknown only).
-                    if existing.agent_label != agent_label || existing.project != project {
+                    // would be attributed the same way.
+                    if !same_attribution(
+                        &existing.agent_label,
+                        existing.project.as_deref(),
+                        existing.provenance.as_deref(),
+                        &agent_label,
+                        project.as_deref(),
+                        provenance.as_deref(),
+                    ) {
                         continue;
                     }
                     if crate::extract::similarity(
@@ -475,7 +513,7 @@ fn _queue_memory_job(
 }
 
 /// v1.2 audit F2: replace a still-pending job that the incoming text strictly
-/// extends (same agent + source + project, pending text is a byte prefix of
+/// extends (same source and same attribution, pending text is a byte prefix of
 /// the incoming text — the growing-transcript shape). Keeps the pending job's
 /// queue position, id and project but swaps in the longer text, the latest
 /// artifact id and session payload, and resets the retry counters (the
@@ -493,6 +531,7 @@ fn try_replace_pending_extension(
     artifact_id: &Option<String>,
     session_json: &Option<String>,
     project: Option<&str>,
+    provenance: Option<&[crate::store::provenance::Provenance]>,
 ) -> anyhow::Result<Option<EnqueueOutcome>> {
     let queue_content = std::fs::read_to_string(path).unwrap_or_default();
     if queue_content.is_empty() {
@@ -506,9 +545,15 @@ fn try_replace_pending_extension(
         let Ok(existing) = serde_json::from_str::<MemoryJob>(&lines[idx]) else {
             continue;
         };
-        if existing.agent_label != agent_label
-            || existing.source != source
-            || existing.project.as_deref() != project
+        if existing.source != source
+            || !same_attribution(
+                &existing.agent_label,
+                existing.project.as_deref(),
+                existing.provenance.as_deref(),
+                agent_label,
+                project,
+                provenance,
+            )
         {
             continue;
         }
@@ -2379,10 +2424,13 @@ fn append_raw_archive(
     append_jsonl(&path, &serde_json::to_string(&payload)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn suppress_duplicate_event(
     config: &ReinConfig,
     source: &str,
     agent_label: &str,
+    project: Option<&str>,
+    provenance: Option<&[crate::store::provenance::Provenance]>,
     is_subagent: bool,
     is_full: bool,
     source_query: Option<&str>,
@@ -2421,8 +2469,8 @@ fn suppress_duplicate_event(
     //   - source-agnostic → the same buffered content re-queued by different
     //     hooks (mid-session `hook_post` flush vs `hook_stop` /
     //     `hook_stop_incremental`) hashes identically and IS caught.
-    // Byte-identical text across agent labels within the window can only be a
-    // double-capture, never two independent observations.
+    // Byte-identical text from one contributor within the window can only be
+    // a double-capture, never two independent observations.
     let full_fingerprint = sha256_hex(text);
 
     let mut saw_duplicate = false;
@@ -2436,19 +2484,33 @@ fn suppress_duplicate_event(
         if is_full && !item.is_full {
             continue;
         }
-        // FULL-content, cross-agent exact match: catches the post-flush + stop
-        // re-queue of identical buffered content even when the two firings
-        // carry different hook sources / agent labels. Hashing the full text
-        // (not the truncated preview) means a shared preamble with a differing
-        // tail cannot false-suppress a distinct event. Guarded on non-empty so
-        // legacy cache rows (no `full_fingerprint`) never cross-match.
+        // An earlier event makes this one a duplicate only when both would
+        // be recorded for the same contributor. The same text seen by
+        // another agent, or in another project, is extracted again so that
+        // its contributor reaches the memory. Applies to every path below.
+        if !same_attribution(
+            &item.agent_label,
+            item.project.as_deref(),
+            item.provenance.as_deref(),
+            agent_label,
+            project,
+            provenance,
+        ) {
+            continue;
+        }
+        // FULL-content exact match: catches the post-flush + stop re-queue of
+        // identical buffered content even when the two firings carry
+        // different hook sources or run ids of one agent. Hashing the full
+        // text (not the truncated preview) means a shared preamble with a
+        // differing tail cannot false-suppress a distinct event. Guarded on
+        // non-empty so legacy cache rows (no `full_fingerprint`) never match.
         if !item.full_fingerprint.is_empty() && item.full_fingerprint == full_fingerprint {
             saw_duplicate = true;
             break;
         }
-        // Within-agent path: truncated-preview fingerprint + fuzzy similarity,
-        // scoped to the same agent so genuinely distinct agents' similar
-        // content is not cross-suppressed.
+        // Same-run path: truncated-preview fingerprint + fuzzy similarity,
+        // scoped to the exact agent label (run id included) so similar
+        // content from another run is not suppressed here.
         if item.agent_label != agent_label {
             continue;
         }
@@ -2511,6 +2573,8 @@ fn suppress_duplicate_event(
         normalized_len,
         preview,
         agent_label: agent_label.to_string(),
+        project: project.map(str::to_string),
+        provenance: provenance.map(<[_]>::to_vec),
         created_at: now,
     });
     if state.items.len() > config.async_memory.recent_event_cache_size {
@@ -2708,7 +2772,7 @@ mod tests {
         // v0.37 hook-dup safety: two events sharing the first 2000 normalized
         // chars but differing in the tail collide on the truncated preview
         // fingerprint yet must produce DIFFERENT RAW full fingerprints — so the
-        // cross-agent exact-dup check (which keys off the raw full fingerprint)
+        // exact-dup check (which keys off the raw full fingerprint)
         // can never false-suppress a distinct long event with a shared preamble.
         let shared = "x ".repeat(1500); // ~3000 chars >> the 2000-char preview cap
         let a = format!("{shared} alpha tail");
@@ -2737,7 +2801,7 @@ mod tests {
     fn raw_full_fingerprint_preserves_code_operators() {
         // The raw (unnormalized) hash must distinguish code-bearing events that
         // differ only in operators — `normalized_event_text` strips `==`/`!=`
-        // to the same text, so the cross-agent exact path MUST hash raw bytes.
+        // to the same text, so the exact-duplicate path MUST hash raw bytes.
         let a = "if x == y { merge() }";
         let b = "if x != y { merge() }";
         assert_eq!(
@@ -2784,19 +2848,49 @@ mod tests {
             second.len(),
             "equal length defeats the extension rule"
         );
-        let v1 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &first)
-            .unwrap();
+        let v1 = suppress_duplicate_event(
+            &config,
+            "hook_stop",
+            "main",
+            None,
+            None,
+            false,
+            true,
+            None,
+            &first,
+        )
+        .unwrap();
         assert_eq!(v1, SuppressVerdict::New);
-        let v2 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &second)
-            .unwrap();
+        let v2 = suppress_duplicate_event(
+            &config,
+            "hook_stop",
+            "main",
+            None,
+            None,
+            false,
+            true,
+            None,
+            &second,
+        )
+        .unwrap();
         assert_eq!(
             v2,
             SuppressVerdict::New,
             "a different conclusion is a different event"
         );
         // An exact re-send is still a duplicate.
-        let v3 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &second)
-            .unwrap();
+        let v3 = suppress_duplicate_event(
+            &config,
+            "hook_stop",
+            "main",
+            None,
+            None,
+            false,
+            true,
+            None,
+            &second,
+        )
+        .unwrap();
         assert_eq!(v3, SuppressVerdict::Duplicate);
     }
 
@@ -2808,21 +2902,50 @@ mod tests {
         let extended = format!("{base}Assistant: noted, migration plan saved.\n");
         let extended_more = format!("{extended}User: also pin MSRV at 1.86.\n");
 
-        let v1 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &base)
-            .unwrap();
+        let v1 = suppress_duplicate_event(
+            &config,
+            "hook_stop",
+            "main",
+            None,
+            None,
+            false,
+            true,
+            None,
+            &base,
+        )
+        .unwrap();
         assert_eq!(v1, SuppressVerdict::New);
 
-        let v2 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &base)
-            .unwrap();
+        let v2 = suppress_duplicate_event(
+            &config,
+            "hook_stop",
+            "main",
+            None,
+            None,
+            false,
+            true,
+            None,
+            &base,
+        )
+        .unwrap();
         assert_eq!(
             v2,
             SuppressVerdict::Duplicate,
             "identical re-send stays duplicate"
         );
 
-        let v3 =
-            suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &extended)
-                .unwrap();
+        let v3 = suppress_duplicate_event(
+            &config,
+            "hook_stop",
+            "main",
+            None,
+            None,
+            false,
+            true,
+            None,
+            &extended,
+        )
+        .unwrap();
         assert_eq!(
             v3,
             SuppressVerdict::Extension,
@@ -2833,6 +2956,8 @@ mod tests {
             &config,
             "hook_stop",
             "main",
+            None,
+            None,
             false,
             true,
             None,
@@ -2849,6 +2974,8 @@ mod tests {
             &config,
             "hook_stop",
             "main",
+            None,
+            None,
             false,
             true,
             None,
@@ -2902,6 +3029,7 @@ mod tests {
             &Some("artifact-new".into()),
             &Some("{\"new\":true}".into()),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(outcome, Some(EnqueueOutcome::Replaced));
@@ -2929,6 +3057,7 @@ mod tests {
             &MemoryJobMode::Full,
             &None,
             &None,
+            None,
             None,
         )
         .unwrap();
@@ -3280,6 +3409,7 @@ mod tests {
                 &None,
                 &None,
                 incoming,
+                None,
             )
             .unwrap();
             let content = std::fs::read_to_string(&path).unwrap();
@@ -3593,6 +3723,281 @@ mod tests {
             .unwrap();
         let keyword = format!("agent:{}", job.agent_label);
         assert!(store.get(&id).unwrap().keywords.contains(&keyword));
+    }
+
+    /// One real hook-style enqueue (recent-events suppressor, pending
+    /// checks and all).
+    fn enqueue_event(
+        config: &ReinConfig,
+        agent: &str,
+        project: Option<&str>,
+        text: &str,
+    ) -> EnqueueOutcome {
+        queue_memory_job(
+            config,
+            MemoryJobMode::Quick,
+            "hook_post",
+            "source:main-agent",
+            agent.to_string(),
+            agent.contains(':'),
+            10,
+            None,
+            text.to_string(),
+            project.map(str::to_string),
+        )
+        .unwrap()
+    }
+
+    /// `(agent_label, project)` of every pending job, in queue order.
+    fn pending_attribution(config: &ReinConfig) -> Vec<(String, Option<String>)> {
+        pending_jobs(config)
+            .into_iter()
+            .map(|job| (job.agent_label, job.project))
+            .collect()
+    }
+
+    #[test]
+    fn identical_event_from_another_project_is_queued_again() {
+        let (config, _tmp) = isolated_config();
+        for (first, second) in [
+            (Some(TEST_PROJECT), Some(OTHER_PROJECT)),
+            (Some(TEST_PROJECT), None),
+            (None, Some(OTHER_PROJECT)),
+        ] {
+            let _ = std::fs::remove_file(queue_path(&config));
+            let _ = std::fs::remove_file(recent_events_path(&config));
+            assert_eq!(
+                enqueue_event(&config, "codex", first, PENDING_TEXT),
+                EnqueueOutcome::Enqueued
+            );
+            // Byte-identical text: the full-fingerprint path.
+            assert_eq!(
+                enqueue_event(&config, "codex", second, PENDING_TEXT),
+                EnqueueOutcome::Enqueued
+            );
+            assert_eq!(
+                pending_attribution(&config),
+                vec![
+                    ("codex".to_string(), first.map(str::to_string)),
+                    ("codex".to_string(), second.map(str::to_string)),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn identical_event_from_another_agent_is_queued_again() {
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            enqueue_event(&config, "claude-code", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            pending_attribution(&config),
+            vec![
+                ("codex".to_string(), Some(TEST_PROJECT.to_string())),
+                ("claude-code".to_string(), Some(TEST_PROJECT.to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn identical_event_from_the_same_agent_and_project_is_still_suppressed() {
+        for project in [Some(TEST_PROJECT), None] {
+            let (config, _tmp) = isolated_config();
+            assert_eq!(
+                enqueue_event(&config, "codex", project, PENDING_TEXT),
+                EnqueueOutcome::Enqueued
+            );
+            assert_eq!(
+                enqueue_event(&config, "codex", project, PENDING_TEXT),
+                EnqueueOutcome::SuppressedDuplicate
+            );
+            assert_eq!(pending_jobs(&config).len(), 1);
+        }
+        // Two runs of one subagent type are the same contributor.
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_event(&config, "codex:worker@run1", None, PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            enqueue_event(&config, "codex:worker@run2", None, PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+    }
+
+    /// The preview-similarity path of the recent-events check (same agent,
+    /// near-identical text) must not swallow an event from another project.
+    #[test]
+    fn similar_event_from_another_project_is_queued_through_the_real_path() {
+        assert!(crate::extract::similarity(PENDING_TEXT, SIMILAR_TEXT) > 0.94);
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(OTHER_PROJECT), SIMILAR_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        // Same agent and project: suppressed by the recent-events check.
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(OTHER_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        assert_eq!(
+            pending_attribution(&config),
+            vec![
+                ("codex".to_string(), Some(TEST_PROJECT.to_string())),
+                ("codex".to_string(), Some(OTHER_PROJECT.to_string())),
+            ]
+        );
+    }
+
+    /// Jobs whose contributors were named by the caller (ingest op, proxy)
+    /// stand in for each other only when those contributors are the same.
+    #[test]
+    fn identical_ingest_from_another_caller_is_queued_again() {
+        use crate::store::provenance::{Provenance, ProvenanceOrigin};
+        let (config, _tmp) = isolated_config();
+        let client = |name: &str| {
+            vec![Provenance {
+                agent: Some(name.to_string()),
+                project: None,
+                origin: ProvenanceOrigin::Client,
+            }]
+        };
+        let enqueue = |who: Vec<Provenance>| {
+            queue_memory_job_attributed(
+                &config,
+                MemoryJobMode::Full,
+                "ingest_session",
+                "mcp",
+                MANUAL_INGEST_LABEL.to_string(),
+                false,
+                95,
+                None,
+                PENDING_TEXT.to_string(),
+                None,
+                None,
+                who,
+            )
+            .unwrap()
+        };
+        assert_eq!(enqueue(client("claude-desktop")), EnqueueOutcome::Enqueued);
+        assert_eq!(enqueue(client("cursor")), EnqueueOutcome::Enqueued);
+        assert_eq!(
+            enqueue(client("cursor")),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        // A hook event with the same text and label is not covered by them.
+        assert_eq!(
+            queue_memory_job(
+                &config,
+                MemoryJobMode::Full,
+                "ingest_session",
+                "mcp",
+                MANUAL_INGEST_LABEL.to_string(),
+                false,
+                95,
+                None,
+                PENDING_TEXT.to_string(),
+                None,
+            )
+            .unwrap(),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(pending_jobs(&config).len(), 3);
+    }
+
+    #[test]
+    fn recent_event_entry_without_a_project_still_deserializes() {
+        // A cache line as written before the project was recorded.
+        let old = r#"{"items":[{"fingerprint":"f","full_fingerprint":"g","is_full":false,
+            "tail_fingerprint":"t","normalized_len":3,"preview":"p","agent_label":"codex",
+            "created_at":"2026-12-09T00:00:00Z"}]}"#;
+        let state: RecentEventState = serde_json::from_str(old).unwrap();
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].project, None);
+        assert_eq!(state.items[0].provenance, None);
+    }
+
+    /// The pending-queue check compares collapsed labels: a second run of
+    /// the same subagent type is covered by the first run's pending job.
+    #[test]
+    fn pending_job_of_the_same_subagent_type_covers_another_run() {
+        let (outcome, jobs) = enqueue_similar_to_pending(
+            ("claude-code:Explore@a5521bf0", Some(TEST_PROJECT)),
+            ("claude-code:Explore@0c9d3e11", Some(TEST_PROJECT)),
+        );
+        assert_eq!(outcome, EnqueueOutcome::CoveredByPending);
+        assert_eq!(jobs.len(), 1);
+        // A different subagent type is another contributor.
+        let (outcome, jobs) = enqueue_similar_to_pending(
+            ("claude-code:Explore@a5521bf0", Some(TEST_PROJECT)),
+            ("claude-code:Plan@0c9d3e11", Some(TEST_PROJECT)),
+        );
+        assert_eq!(outcome, EnqueueOutcome::Enqueued);
+        assert_eq!(jobs.len(), 2);
+    }
+
+    /// The same through two real enqueue calls.
+    #[test]
+    fn two_runs_of_one_subagent_type_cover_each_other_through_the_real_path() {
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_event(
+                &config,
+                "claude-code:Explore@a5521bf0",
+                Some(TEST_PROJECT),
+                PENDING_TEXT
+            ),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            enqueue_event(
+                &config,
+                "claude-code:Explore@0c9d3e11",
+                Some(TEST_PROJECT),
+                SIMILAR_TEXT
+            ),
+            EnqueueOutcome::CoveredByPending
+        );
+        assert_eq!(pending_jobs(&config).len(), 1);
+    }
+
+    #[test]
+    fn pending_extension_replaces_a_job_of_the_same_subagent_type() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("memory_queue");
+        let mut job = project_job(MemoryJobMode::Full, None);
+        job.agent_label = "claude-code:Explore@a5521bf0".into();
+        job.text = "session transcript v1".into();
+        std::fs::write(&path, serde_json::to_string(&job).unwrap() + "\n").unwrap();
+        let replace = |agent: &str| {
+            try_replace_pending_extension(
+                &path,
+                agent,
+                "hook_post",
+                "session transcript v1 plus a new turn",
+                &MemoryJobMode::Full,
+                &None,
+                &None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(replace("claude-code:Plan@0c9d3e11"), None);
+        assert_eq!(
+            replace("claude-code:Explore@0c9d3e11"),
+            Some(EnqueueOutcome::Replaced)
+        );
     }
 
     #[test]

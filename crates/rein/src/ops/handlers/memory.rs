@@ -937,6 +937,7 @@ impl OpsRuntime {
                 {
                     return Err(content_too_large());
                 }
+                let content_changed = memory.content != params.content;
                 memory.content = params.content.clone();
                 memory.summary = params
                     .content
@@ -951,8 +952,12 @@ impl OpsRuntime {
                 memory.updated_at = chrono::Utc::now();
                 store.update(&memory)?;
                 // Whoever rewrote the content contributed to it; recorded
-                // in the same transaction as the rewrite.
-                store.record_provenance_with_tip(&id, &who)?;
+                // in the same transaction as the rewrite. An update that
+                // leaves the content as it was (importance only, or the
+                // same text again) contributed nothing.
+                if content_changed {
+                    store.record_provenance_with_tip(&id, &who)?;
+                }
                 Ok(UpdateOutput {
                     id: id.clone(),
                     updated: true,
@@ -1429,6 +1434,68 @@ mod tests {
             ]
         );
         assert_eq!(stored_keywords(&runtime, &out.id), vec!["yaml"]);
+    }
+
+    /// Only a rewrite of the content makes the caller a contributor.
+    #[test]
+    fn update_that_leaves_the_content_alone_records_nobody() {
+        let (runtime, _tmp) = labelled_runtime(Some("codex"));
+        let runtime = runtime.with_project_from_cwd(false);
+        let content = "TOML files in this team keep keys in alphabetical order.";
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: content.into(),
+                importance: None,
+                keywords: None,
+            })
+            .unwrap();
+        let author = vec![("codex".to_string(), String::new())];
+
+        let updater = sibling_runtime(&runtime, Some("claude-desktop"));
+        // Identical content.
+        updater
+            .update(UpdateParams {
+                id: out.id.clone(),
+                content: content.into(),
+                importance: None,
+            })
+            .unwrap();
+        assert_eq!(contributors(&runtime, &out.id), author);
+        // Identical content with a new importance: the importance changes,
+        // the contributors do not.
+        updater
+            .update(UpdateParams {
+                id: out.id.clone(),
+                content: content.into(),
+                importance: Some("critical".into()),
+            })
+            .unwrap();
+        assert_eq!(contributors(&runtime, &out.id), author);
+        let store = runtime.config().open_store().expect("open store");
+        assert_eq!(
+            store.get(&out.id).unwrap().importance,
+            crate::types::Importance::Critical
+        );
+        drop(store);
+
+        // A real rewrite still records the caller.
+        updater
+            .update(UpdateParams {
+                id: out.id.clone(),
+                content: format!("{content} Tables too."),
+                importance: None,
+            })
+            .unwrap();
+        let mut rows = contributors(&runtime, &out.id);
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("claude-desktop".to_string(), String::new()),
+                ("codex".to_string(), String::new()),
+            ]
+        );
     }
 
     #[test]
