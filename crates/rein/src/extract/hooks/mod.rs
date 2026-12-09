@@ -11,6 +11,7 @@
 pub mod buffer;
 pub mod parsing;
 pub mod persist;
+pub mod project;
 pub mod queue;
 pub mod scoring;
 pub mod working_set;
