@@ -7,7 +7,7 @@
 //! supported response shapes.
 
 mod anthropic;
-mod extract;
+pub(crate) mod extract;
 mod jwt;
 mod openai;
 mod policy;

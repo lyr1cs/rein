@@ -3559,6 +3559,42 @@ mod tests {
         assert_eq!(all_contributors(&config), Vec::new());
     }
 
+    /// The proxy relays traffic of clients the server process knows nothing
+    /// about: its own runtime label stays the search keyword, as before, but
+    /// is not recorded as a contributor.
+    #[test]
+    fn proxied_response_is_queued_and_stored_without_a_contributor() {
+        let (config, _tmp) = isolated_config();
+        let text = "The staging deploy job needs the VPN to be up before the runner starts, \
+             and the runner must hold the deploy lock for the whole rollout window.";
+        let outcome =
+            crate::proxy::extract::queue_proxy_response(&config, None, text.to_string()).unwrap();
+        assert_eq!(outcome, EnqueueOutcome::Enqueued);
+
+        let job = pending_jobs(&config).remove(0);
+        assert_eq!(job.source, "proxy_response");
+        assert_eq!(job.project, None);
+        assert_eq!(
+            job.provenance,
+            Some(vec![]),
+            "a proxied job names no contributor"
+        );
+        assert!(job_contributors(&job).is_empty());
+
+        let stored = persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(stored, 1);
+        assert_eq!(all_contributors(&config), Vec::new());
+        // The keyword is whatever label the job carries, unchanged.
+        use crate::types::traits::MemoryStore;
+        let store = config.open_store().unwrap();
+        let id: String = store
+            .conn()
+            .query_row("SELECT id FROM memories", [], |r| r.get(0))
+            .unwrap();
+        let keyword = format!("agent:{}", job.agent_label);
+        assert!(store.get(&id).unwrap().keywords.contains(&keyword));
+    }
+
     #[test]
     fn cleanup_job_fingerprint_sorts_topics() {
         let a = CleanupJob {

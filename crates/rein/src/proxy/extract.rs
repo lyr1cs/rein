@@ -2,7 +2,9 @@
 
 use crate::config::ReinConfig;
 use crate::extract::hooks::parsing::runtime_agent_label;
-use crate::extract::hooks::queue::{queue_memory_job, spawn_memory_worker, MemoryJobMode};
+use crate::extract::hooks::queue::{
+    queue_memory_job_attributed, spawn_memory_worker, EnqueueOutcome, MemoryJobMode,
+};
 
 /// Queue assistant text for background extraction and storage.
 ///
@@ -23,7 +25,26 @@ pub async fn extract_and_store(
         return;
     }
 
-    if let Err(e) = queue_memory_job(
+    if let Err(e) = queue_proxy_response(config, source_query, assistant_text) {
+        tracing::warn!("proxy extract: failed to queue memory job: {e}");
+        return;
+    }
+    spawn_memory_worker(config);
+}
+
+/// Append the extraction job for one proxied assistant response to the
+/// memory queue, without starting a worker.
+///
+/// The proxy relays traffic of clients it cannot identify, so the job names
+/// no contributor: the environment of the proxy process describes the
+/// server, not whoever sent the request. The process label is still passed
+/// as the job's `agent:` search keyword, as it always was.
+pub(crate) fn queue_proxy_response(
+    config: &ReinConfig,
+    source_query: Option<String>,
+    assistant_text: String,
+) -> anyhow::Result<EnqueueOutcome> {
+    queue_memory_job_attributed(
         config,
         MemoryJobMode::Quick,
         "proxy_response",
@@ -34,9 +55,7 @@ pub async fn extract_and_store(
         source_query,
         assistant_text,
         None,
-    ) {
-        tracing::warn!("proxy extract: failed to queue memory job: {e}");
-        return;
-    }
-    spawn_memory_worker(config);
+        None,
+        Vec::new(),
+    )
 }
