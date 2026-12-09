@@ -111,7 +111,7 @@ pub async fn handle_ingest(
             let raw = std::fs::read_to_string(path)?;
             let session: types::SessionIngest = serde_json::from_str(&raw)?;
             if asynchronous {
-                ops::queue_ingest_session(config, &session, agent_label.as_deref(), subagent)?
+                ops::queue_ingest_session(config, &session, agent_label.as_deref(), subagent, None)?
             } else {
                 ops::ingest_session_report(config, &session, agent_label.as_deref(), subagent)
                     .await?

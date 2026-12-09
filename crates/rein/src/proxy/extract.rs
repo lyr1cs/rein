@@ -33,6 +33,7 @@ pub async fn extract_and_store(
         20,
         source_query,
         assistant_text,
+        None,
     ) {
         tracing::warn!("proxy extract: failed to queue memory job: {e}");
         return;

@@ -355,7 +355,7 @@ auto_memory_enabled = false
             false,
         ))
         .unwrap();
-    rein::ops::queue_ingest_session(&config, &session, Some("test-ingest"), false).unwrap();
+    rein::ops::queue_ingest_session(&config, &session, Some("test-ingest"), false, None).unwrap();
 
     let store = config.open_store().unwrap();
     let mut stmt = store

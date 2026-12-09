@@ -217,6 +217,7 @@ impl OpsRuntime {
                         &session,
                         agent_label.as_deref(),
                         is_subagent,
+                        None,
                     )?
                 } else {
                     crate::ops::ingest_session_report(

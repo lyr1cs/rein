@@ -34,6 +34,10 @@ pub struct MemoryJob {
     #[serde(default)]
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub created_at: String,
+    /// Project the hook fired in (`extract/hooks/project.rs`). Absent on jobs
+    /// queued before v1.6.0 and on jobs with no known project.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +230,7 @@ pub fn queue_memory_job_with_session(
     text: String,
     artifact_id: Option<String>,
     session_json: Option<String>,
+    project: Option<String>,
 ) -> anyhow::Result<EnqueueOutcome> {
     _queue_memory_job(
         config,
@@ -239,6 +244,7 @@ pub fn queue_memory_job_with_session(
         text,
         artifact_id,
         session_json,
+        project,
     )
 }
 
@@ -252,6 +258,7 @@ pub fn queue_memory_job(
     priority: u8,
     source_query: Option<String>,
     text: String,
+    project: Option<String>,
 ) -> anyhow::Result<EnqueueOutcome> {
     _queue_memory_job(
         config,
@@ -265,6 +272,7 @@ pub fn queue_memory_job(
         text,
         None,
         None,
+        project,
     )
 }
 
@@ -280,6 +288,7 @@ fn _queue_memory_job(
     text: String,
     artifact_id: Option<String>,
     session_json: Option<String>,
+    project: Option<String>,
 ) -> anyhow::Result<EnqueueOutcome> {
     let text = redact_secrets(&text);
     let source_query = source_query.map(|q| redact_secrets(&q));
@@ -335,6 +344,7 @@ fn _queue_memory_job(
                 &mode,
                 &artifact_id,
                 &session_json,
+                project.as_deref(),
             )? {
                 return Ok(replaced);
             }
@@ -384,6 +394,7 @@ fn _queue_memory_job(
             attempts: 0,
             next_attempt_at: None,
             created_at: Utc::now().to_rfc3339(),
+            project,
         };
         append_jsonl(&path, &serde_json::to_string(&job)?)?;
         Ok(EnqueueOutcome::Enqueued)
@@ -406,6 +417,7 @@ fn try_replace_pending_extension(
     mode: &MemoryJobMode,
     artifact_id: &Option<String>,
     session_json: &Option<String>,
+    project: Option<&str>,
 ) -> anyhow::Result<Option<EnqueueOutcome>> {
     let queue_content = std::fs::read_to_string(path).unwrap_or_default();
     if queue_content.is_empty() {
@@ -428,6 +440,11 @@ fn try_replace_pending_extension(
             updated.text = text.to_string();
             updated.artifact_id = artifact_id.clone();
             updated.session_json = session_json.clone();
+            // The longer snapshot comes from the same session; keep a project
+            // the pending job already has when this call knows none.
+            if let Some(project) = project {
+                updated.project = Some(project.to_string());
+            }
             updated.attempts = 0;
             updated.next_attempt_at = None;
             lines[idx] = serde_json::to_string(&updated)?;
@@ -1394,56 +1411,86 @@ async fn process_job(config: &ReinConfig, job: MemoryJob) -> anyhow::Result<u32>
         MemoryJobMode::Quick => {
             let extracted =
                 crate::extract::llm::extract_with_worker_preference(config, &job.text, 2).await;
-            let extracted = dedup_quick(extracted, &job);
-            let stored = super::persist::process_quick_extraction(
-                config,
-                extracted,
-                &job.agent_label,
-                job.is_subagent,
-            )?;
-            Ok(stored)
+            persist_quick_job(config, &job, extracted)
         }
         MemoryJobMode::Full => {
             // If we have a serialized SessionIngest, use the full report path
             // so artifact-episode linking and rich metadata are preserved.
-            if let Some(ref session_json) = job.session_json {
-                if let Ok(session) =
-                    serde_json::from_str::<crate::types::SessionIngest>(session_json)
-                {
-                    let result =
-                        crate::extract::llm::extract_full_with_worker_preference(config, &job.text)
-                            .await;
-                    let mut report = crate::ops::ingest_extraction_report(
-                        config,
-                        &session,
-                        result,
-                        Some(&job.agent_label),
-                        job.is_subagent,
-                    )?;
-                    // Link pre-stored artifact to the derived episode
-                    if let (Some(ref artifact_id), Some(ref episode_id)) =
-                        (&job.artifact_id, &report.episode_id)
-                    {
-                        if let Ok(store) = config.open_store() {
-                            let _ = store.link_session_artifact_episode(artifact_id, episode_id);
-                        }
-                    }
-                    report.artifact_id = job.artifact_id.clone();
-                    return Ok(report.memory_count);
-                }
+            if let Some(session) = job_session(&job) {
+                let result =
+                    crate::extract::llm::extract_full_with_worker_preference(config, &job.text)
+                        .await;
+                return persist_session_job(config, &job, &session, result);
             }
             // Fallback: legacy text extraction path
             let result =
                 crate::extract::llm::extract_full_with_worker_preference(config, &job.text).await;
-            let (memories, _concepts, _links) = super::persist::process_full_extraction(
-                config,
-                result,
-                &job.agent_label,
-                job.is_subagent,
-            )?;
-            Ok(memories)
+            persist_full_job(config, &job, result)
         }
     }
+}
+
+/// The `SessionIngest` a Full job was queued with, when it has a parseable one.
+fn job_session(job: &MemoryJob) -> Option<crate::types::SessionIngest> {
+    serde_json::from_str(job.session_json.as_deref()?).ok()
+}
+
+// The three functions below are everything `process_job` does after the LLM
+// call. They are synchronous and take the job, so the job's agent, subagent
+// flag and project reach persistence from one place.
+
+fn persist_quick_job(
+    config: &ReinConfig,
+    job: &MemoryJob,
+    extracted: Vec<crate::extract::llm::ExtractedMemory>,
+) -> anyhow::Result<u32> {
+    let extracted = dedup_quick(extracted, job);
+    super::persist::process_quick_extraction(
+        config,
+        extracted,
+        &job.agent_label,
+        job.is_subagent,
+        job.project.as_deref(),
+    )
+}
+
+fn persist_session_job(
+    config: &ReinConfig,
+    job: &MemoryJob,
+    session: &crate::types::SessionIngest,
+    result: crate::extract::llm::ExtractionResult,
+) -> anyhow::Result<u32> {
+    let mut report = crate::ops::ingest_extraction_report(
+        config,
+        session,
+        result,
+        Some(&job.agent_label),
+        job.is_subagent,
+        job.project.as_deref(),
+    )?;
+    // Link pre-stored artifact to the derived episode
+    if let (Some(ref artifact_id), Some(ref episode_id)) = (&job.artifact_id, &report.episode_id) {
+        if let Ok(store) = config.open_store() {
+            let _ = store.link_session_artifact_episode(artifact_id, episode_id);
+        }
+    }
+    report.artifact_id = job.artifact_id.clone();
+    Ok(report.memory_count)
+}
+
+fn persist_full_job(
+    config: &ReinConfig,
+    job: &MemoryJob,
+    result: crate::extract::llm::ExtractionResult,
+) -> anyhow::Result<u32> {
+    let (memories, _concepts, _links) = super::persist::process_full_extraction(
+        config,
+        result,
+        &job.agent_label,
+        job.is_subagent,
+        job.project.as_deref(),
+    )?;
+    Ok(memories)
 }
 
 fn queue_path(config: &ReinConfig) -> std::path::PathBuf {
@@ -2764,6 +2811,7 @@ mod tests {
             attempts: 2,
             next_attempt_at: None,
             created_at: Utc::now().to_rfc3339(),
+            project: None,
         };
         let lines = [
             serde_json::to_string(&job("other", "subagent:x", "unrelated text")).unwrap(),
@@ -2779,6 +2827,7 @@ mod tests {
             &MemoryJobMode::Full,
             &Some("artifact-new".into()),
             &Some("{\"new\":true}".into()),
+            None,
         )
         .unwrap();
         assert_eq!(outcome, Some(EnqueueOutcome::Replaced));
@@ -2806,9 +2855,210 @@ mod tests {
             &MemoryJobMode::Full,
             &None,
             &None,
+            None,
         )
         .unwrap();
         assert_eq!(none, None);
+    }
+
+    const TEST_PROJECT: &str = "github.com/acme/widgets";
+
+    fn project_job(mode: MemoryJobMode, project: Option<&str>) -> MemoryJob {
+        MemoryJob {
+            id: "j1".into(),
+            mode,
+            source: "hook_post".into(),
+            source_label: "source:main-agent".into(),
+            agent_label: "codex".into(),
+            is_subagent: false,
+            priority: 10,
+            source_query: None,
+            text: "t".into(),
+            artifact_id: None,
+            session_json: None,
+            attempts: 0,
+            next_attempt_at: None,
+            created_at: "2026-12-09T00:00:00Z".into(),
+            project: project.map(str::to_string),
+        }
+    }
+
+    fn docker_item() -> crate::extract::llm::ExtractedMemory {
+        crate::extract::llm::ExtractedMemory {
+            topic: "docker".into(),
+            summary: "compose setup".into(),
+            content: "Use docker compose for local development and testing".into(),
+            keywords: vec![],
+            importance: "high".into(),
+            should_store: true,
+            quality_confidence: 0.9,
+        }
+    }
+
+    /// Keyword lists of every memory in the config's database.
+    fn stored_keywords(config: &ReinConfig) -> Vec<Vec<String>> {
+        use crate::types::traits::MemoryStore;
+        let store = config.open_store().unwrap();
+        let ids: Vec<String> = {
+            let mut stmt = store.conn().prepare("SELECT id FROM memories").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        ids.iter()
+            .map(|id| store.get(id).unwrap().keywords)
+            .collect()
+    }
+
+    fn assert_single_memory_has_project(config: &ReinConfig, project: Option<&str>) {
+        let all = stored_keywords(config);
+        assert_eq!(all.len(), 1);
+        assert!(all[0].iter().any(|k| k == "agent:codex"));
+        let projects: Vec<&str> = all[0]
+            .iter()
+            .filter_map(|k| k.strip_prefix("project:"))
+            .collect();
+        assert_eq!(projects, project.into_iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn memory_job_without_a_project_field_still_deserializes() {
+        let job = project_job(MemoryJobMode::Quick, Some(TEST_PROJECT));
+        let mut value = serde_json::to_value(&job).unwrap();
+        assert_eq!(value["project"], TEST_PROJECT);
+        value.as_object_mut().unwrap().remove("project");
+        let old: MemoryJob = serde_json::from_value(value).unwrap();
+        assert_eq!(old.project, None);
+    }
+
+    #[test]
+    fn queued_job_keeps_its_project_on_disk() {
+        let (config, _tmp) = isolated_config();
+        let outcome = queue_memory_job(
+            &config,
+            MemoryJobMode::Quick,
+            "hook_post",
+            "source:main-agent",
+            "codex".to_string(),
+            false,
+            10,
+            None,
+            "The staging deploy job needs the VPN to be up first.".to_string(),
+            Some(TEST_PROJECT.to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome, EnqueueOutcome::Enqueued);
+        let outcome = queue_memory_job_with_session(
+            &config,
+            MemoryJobMode::Full,
+            "ingest_session",
+            "source:main-agent",
+            "codex".to_string(),
+            false,
+            95,
+            None,
+            "An unrelated transcript about rotating the database credentials.".to_string(),
+            Some("artifact".to_string()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, EnqueueOutcome::Enqueued);
+
+        let content = std::fs::read_to_string(queue_path(&config)).unwrap();
+        let jobs: Vec<MemoryJob> = content
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].project.as_deref(), Some(TEST_PROJECT));
+        assert_eq!(jobs[1].project, None);
+    }
+
+    #[test]
+    fn pending_extension_takes_a_known_project_and_keeps_one_otherwise() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("memory_queue");
+        let replace = |pending: Option<&str>, incoming: Option<&str>| {
+            let mut job = project_job(MemoryJobMode::Full, pending);
+            job.text = "session transcript v1".into();
+            std::fs::write(&path, serde_json::to_string(&job).unwrap() + "\n").unwrap();
+            let outcome = try_replace_pending_extension(
+                &path,
+                "codex",
+                "hook_post",
+                "session transcript v1 plus a new turn",
+                &MemoryJobMode::Full,
+                &None,
+                &None,
+                incoming,
+            )
+            .unwrap();
+            assert_eq!(outcome, Some(EnqueueOutcome::Replaced));
+            let content = std::fs::read_to_string(&path).unwrap();
+            let job: MemoryJob = serde_json::from_str(content.lines().next().unwrap()).unwrap();
+            job.project
+        };
+        assert_eq!(
+            replace(None, Some(TEST_PROJECT)).as_deref(),
+            Some(TEST_PROJECT)
+        );
+        assert_eq!(
+            replace(Some(TEST_PROJECT), None).as_deref(),
+            Some(TEST_PROJECT)
+        );
+        assert_eq!(replace(None, None), None);
+    }
+
+    #[test]
+    fn quick_job_persists_with_the_job_project() {
+        let (config, _tmp) = isolated_config();
+        let job = project_job(MemoryJobMode::Quick, Some(TEST_PROJECT));
+        let stored = persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(stored, 1);
+        assert_single_memory_has_project(&config, Some(TEST_PROJECT));
+    }
+
+    #[test]
+    fn quick_job_without_a_project_persists_no_project_keyword() {
+        let (config, _tmp) = isolated_config();
+        let job = project_job(MemoryJobMode::Quick, None);
+        let stored = persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(stored, 1);
+        assert_single_memory_has_project(&config, None);
+    }
+
+    #[test]
+    fn full_job_persists_with_the_job_project() {
+        let (config, _tmp) = isolated_config();
+        let job = project_job(MemoryJobMode::Full, Some(TEST_PROJECT));
+        assert!(job_session(&job).is_none());
+        let result = crate::extract::llm::ExtractionResult {
+            memories: vec![docker_item()],
+            ..Default::default()
+        };
+        let stored = persist_full_job(&config, &job, result).unwrap();
+        assert_eq!(stored, 1);
+        assert_single_memory_has_project(&config, Some(TEST_PROJECT));
+    }
+
+    #[test]
+    fn session_job_persists_with_the_job_project() {
+        let (config, _tmp) = isolated_config();
+        let mut job = project_job(MemoryJobMode::Full, Some(TEST_PROJECT));
+        job.session_json = Some(
+            serde_json::json!({
+                "turns": [{ "role": "user", "content": "How do we run it locally?" }]
+            })
+            .to_string(),
+        );
+        let session = job_session(&job).expect("session parses");
+        let result = crate::extract::llm::ExtractionResult {
+            memories: vec![docker_item()],
+            ..Default::default()
+        };
+        let stored = persist_session_job(&config, &job, &session, result).unwrap();
+        assert_eq!(stored, 1);
+        assert_single_memory_has_project(&config, Some(TEST_PROJECT));
     }
 
     #[test]

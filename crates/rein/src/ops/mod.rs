@@ -1209,7 +1209,8 @@ pub async fn ingest_session_report(
     let artifact_id = store.store_session_artifact(artifact)?;
 
     let result = extract::llm::extract_full_with_fallback(config, &scrubbed).await;
-    let mut report = ingest_extraction_report(config, session, result, agent_label, is_subagent)?;
+    let mut report =
+        ingest_extraction_report(config, session, result, agent_label, is_subagent, None)?;
     report.artifact_id = Some(artifact_id.clone());
     if let Some(ref episode_id) = report.episode_id {
         let _ = store.link_session_artifact_episode(&artifact_id, episode_id);
@@ -1223,6 +1224,7 @@ pub fn ingest_extraction_report(
     mut result: extract::llm::ExtractionResult,
     agent_label: Option<&str>,
     is_subagent: bool,
+    project: Option<&str>,
 ) -> crate::types::ReinResult<IngestReport> {
     let max_items = config.hooks.max_items_per_session;
     result.memories.truncate(max_items);
@@ -1247,6 +1249,7 @@ pub fn ingest_extraction_report(
         result.memories,
         ingest_agent,
         is_subagent,
+        project,
     );
     // v1.2 audit F4: total batch loss → fail the job so the queue retries
     // (nothing has been persisted yet).
@@ -1571,14 +1574,18 @@ pub fn queue_ingest_session_text(
             content: text.to_string(),
         }],
     };
-    queue_ingest_session(config, &session, agent_label, is_subagent)
+    queue_ingest_session(config, &session, agent_label, is_subagent, None)
 }
 
+/// `project` is the project keyword value for the queued job
+/// (`extract/hooks/project.rs`); hook callers pass the one detected from the
+/// hook payload, every other caller passes `None`.
 pub fn queue_ingest_session(
     config: &ReinConfig,
     session: &SessionIngest,
     agent_label: Option<&str>,
     is_subagent: bool,
+    project: Option<String>,
 ) -> crate::types::ReinResult<IngestReport> {
     let text = render_session_ingest(session);
     let trimmed = text.trim();
@@ -1661,6 +1668,7 @@ pub fn queue_ingest_session(
         scrubbed, // use scrubbed text, not raw trimmed
         Some(artifact_id.clone()),
         serde_json::to_string(&sanitized_session).ok(),
+        project,
     )
     .map_err(|e| ReinError::Config(format!("{e}")))?;
     crate::extract::hooks::queue::spawn_memory_worker(config);

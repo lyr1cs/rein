@@ -91,6 +91,9 @@ pub async fn hook_post(config: &ReinConfig) -> anyhow::Result<()> {
                         MemoryJobMode::Full
                     };
                     let priority = if is_subagent { 10 } else { 40 };
+                    // Detected only here: this hook runs on every tool call
+                    // and usually returns before queueing anything.
+                    let project = project::hook_project(&input);
                     match queue_memory_job(
                         config,
                         mode,
@@ -105,6 +108,7 @@ pub async fn hook_post(config: &ReinConfig) -> anyhow::Result<()> {
                         priority,
                         None,
                         combined,
+                        project,
                     ) {
                         Err(e) => {
                             eprintln!("rein: failed to queue memory job: {e}");
@@ -153,12 +157,19 @@ pub async fn hook_compact(config: &ReinConfig) -> anyhow::Result<()> {
         return Ok(());
     }
     let (agent_label, is_subagent) = classify_hook_agent(&input);
+    let project = project::hook_project(&input);
 
     if let Some(mut session) = extract_hook_session_ingest(&input) {
         session.artifact_kind = "compact".to_string();
         session.source_label = Some("hook_compact".to_string());
         session.compact_summary = Some(text.clone());
-        let _ = crate::ops::queue_ingest_session(config, &session, Some(&agent_label), is_subagent);
+        let _ = crate::ops::queue_ingest_session(
+            config,
+            &session,
+            Some(&agent_label),
+            is_subagent,
+            project,
+        );
     } else {
         let priority = if is_subagent { 25 } else { 90 };
         let _ = queue_memory_job(
@@ -175,6 +186,7 @@ pub async fn hook_compact(config: &ReinConfig) -> anyhow::Result<()> {
             priority,
             None,
             text.clone(),
+            project,
         );
         spawn_memory_worker(config);
     }
@@ -481,6 +493,8 @@ pub async fn hook_stop(config: &ReinConfig) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let project = project::hook_project(&input);
+
     let buf_path = session_buffer_path(config, &input);
     let prior_flushes = flush_count(&buf_path);
     let buffered = read_and_clear_buffer(&buf_path);
@@ -521,8 +535,13 @@ pub async fn hook_stop(config: &ReinConfig) -> anyhow::Result<()> {
                     &flushed_hashes,
                 );
             }
-            let _ =
-                crate::ops::queue_ingest_session(config, &session, Some(&agent_label), is_subagent);
+            let _ = crate::ops::queue_ingest_session(
+                config,
+                &session,
+                Some(&agent_label),
+                is_subagent,
+                project,
+            );
         } else if incremental_mode {
             // Session was already extracted incrementally; only process remaining buffer.
             if !buffered.is_empty() {
@@ -548,6 +567,7 @@ pub async fn hook_stop(config: &ReinConfig) -> anyhow::Result<()> {
                         priority,
                         None,
                         combined,
+                        project,
                     ) {
                         eprintln!("rein: failed to queue incremental session tail: {e}");
                     } else {
@@ -592,6 +612,7 @@ pub async fn hook_stop(config: &ReinConfig) -> anyhow::Result<()> {
                 priority,
                 None,
                 combined,
+                project,
             ) {
                 eprintln!("rein: failed to queue session memory: {e}");
                 return Ok(());
@@ -632,6 +653,7 @@ pub async fn hook_stop(config: &ReinConfig) -> anyhow::Result<()> {
             priority,
             None,
             combined,
+            project,
         ) {
             eprintln!("rein: failed to queue session memory: {e}");
             return Ok(());

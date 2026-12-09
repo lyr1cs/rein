@@ -296,8 +296,9 @@ pub fn store_extracted(
     items: Vec<ExtractedMemory>,
     agent_label: &str,
     is_subagent: bool,
+    project: Option<&str>,
 ) -> (u32, Vec<String>) {
-    let stats = store_extracted_report(store, config, items, agent_label, is_subagent);
+    let stats = store_extracted_report(store, config, items, agent_label, is_subagent, project);
     (stats.stored_count, stats.stored_ids)
 }
 
@@ -307,6 +308,7 @@ pub fn store_extracted_report(
     mut items: Vec<ExtractedMemory>,
     agent_label: &str,
     is_subagent: bool,
+    project: Option<&str>,
 ) -> StoreExtractedStats {
     for item in &mut items {
         crate::extract::postprocess::postprocess(item);
@@ -317,6 +319,7 @@ pub fn store_extracted_report(
         {
             item.keywords.push(format!("agent:{agent_label}"));
         }
+        super::project::push_project_keyword(&mut item.keywords, project);
         if is_subagent && !item.keywords.iter().any(|k| k == "source:subagent") {
             item.keywords.push("source:subagent".to_string());
         }
@@ -504,12 +507,14 @@ pub fn process_quick_extraction(
     extracted: Vec<ExtractedMemory>,
     agent_label: &str,
     is_subagent: bool,
+    project: Option<&str>,
 ) -> anyhow::Result<u32> {
     if extracted.is_empty() {
         return Ok(0);
     }
     let store = config.open_store()?;
-    let stats = store_extracted_report(&store, config, extracted, agent_label, is_subagent);
+    let stats =
+        store_extracted_report(&store, config, extracted, agent_label, is_subagent, project);
     // v1.2 audit F4: when every admitted item failed to store (transient
     // SQLITE_BUSY / disk pressure), fail the job so the queue retries it
     // instead of marking it done with the extraction silently dropped.
@@ -547,6 +552,7 @@ pub fn process_full_extraction(
     mut result: ExtractionResult,
     agent_label: &str,
     is_subagent: bool,
+    project: Option<&str>,
 ) -> anyhow::Result<(u32, u32, u32)> {
     let max_items = config.hooks.max_items_per_session;
     result.memories.truncate(max_items);
@@ -558,7 +564,14 @@ pub fn process_full_extraction(
     let store = config.open_store()?;
     let episode_for_ws = result.episode.clone();
     let concepts_for_ws = result.concepts.clone();
-    let stats = store_extracted_report(&store, config, result.memories, agent_label, is_subagent);
+    let stats = store_extracted_report(
+        &store,
+        config,
+        result.memories,
+        agent_label,
+        is_subagent,
+        project,
+    );
     // v1.2 audit F4: total batch loss → fail the job for retry (nothing —
     // memories, KG units, episode — has been persisted yet at this point).
     if stats.stored_count == 0 && stats.store_failed_count > 0 {
@@ -807,7 +820,7 @@ mod tests {
             ),
         ];
 
-        let stored = process_quick_extraction(&config, extracted, "tester", false).unwrap();
+        let stored = process_quick_extraction(&config, extracted, "tester", false, None).unwrap();
         assert_eq!(stored, 2, "both extracted memories should be admitted");
 
         let working = load_working_set(&config);
@@ -847,7 +860,7 @@ mod tests {
             ),
         ];
 
-        let stats = store_extracted_report(&store, &config, items, "tester", false);
+        let stats = store_extracted_report(&store, &config, items, "tester", false, None);
         assert_eq!(stats.oversized_filtered_count, 1);
         assert_eq!(stats.stored_count, 1, "the normal item is still admitted");
         assert_eq!(stats.store_failed_count, 0, "a size drop is not a retry");
@@ -867,6 +880,77 @@ mod tests {
     }
 
     #[test]
+    fn store_extracted_report_tags_the_project() {
+        let store = SqliteStore::in_memory().unwrap();
+        let config = ReinConfig::default();
+        let item = extracted_memory(
+            "docker",
+            "compose setup",
+            "Use docker compose for local development and testing",
+        );
+        let stats = store_extracted_report(
+            &store,
+            &config,
+            vec![item],
+            "codex",
+            false,
+            Some("github.com/acme/widgets"),
+        );
+        assert_eq!(stats.stored_count, 1);
+        let memory = store.get(&stats.stored_ids[0]).unwrap();
+        assert!(memory.keywords.iter().any(|k| k == "agent:codex"));
+        assert_eq!(
+            memory
+                .keywords
+                .iter()
+                .filter(|k| k.starts_with("project:"))
+                .collect::<Vec<_>>(),
+            vec!["project:github.com/acme/widgets"]
+        );
+    }
+
+    #[test]
+    fn store_extracted_report_without_a_project_adds_no_project_keyword() {
+        let store = SqliteStore::in_memory().unwrap();
+        let config = ReinConfig::default();
+        let item = extracted_memory(
+            "docker",
+            "compose setup",
+            "Use docker compose for local development and testing",
+        );
+        let stats = store_extracted_report(&store, &config, vec![item], "codex", false, None);
+        assert_eq!(stats.stored_count, 1);
+        let memory = store.get(&stats.stored_ids[0]).unwrap();
+        assert!(memory.keywords.iter().any(|k| k == "agent:codex"));
+        assert!(!memory.keywords.iter().any(|k| k.starts_with("project:")));
+    }
+
+    #[test]
+    fn store_extracted_forwards_the_project() {
+        let store = SqliteStore::in_memory().unwrap();
+        let config = ReinConfig::default();
+        let item = extracted_memory(
+            "docker",
+            "compose setup",
+            "Use docker compose for local development and testing",
+        );
+        let (count, ids) = store_extracted(
+            &store,
+            &config,
+            vec![item],
+            "codex",
+            false,
+            Some("github.com/acme/widgets"),
+        );
+        assert_eq!(count, 1);
+        let memory = store.get(&ids[0]).unwrap();
+        assert!(memory
+            .keywords
+            .iter()
+            .any(|k| k == "project:github.com/acme/widgets"));
+    }
+
+    #[test]
     fn current_topic_memories_normalizes_topic_variants() {
         let config = test_config("variant-topic");
         let _ = process_quick_extraction(
@@ -878,6 +962,7 @@ mod tests {
             )],
             "tester",
             false,
+            None,
         )
         .unwrap();
 
