@@ -19,9 +19,12 @@ pub fn project_keyword(project: &str) -> String {
     format!("{PROJECT_KEYWORD_PREFIX}{project}")
 }
 
-/// Append the project keyword unless it is already present.
+/// Append the project keyword unless it is blank or already present.
 pub fn push_project_keyword(keywords: &mut Vec<String>, project: Option<&str>) {
     let Some(project) = project else { return };
+    if project.trim().is_empty() {
+        return;
+    }
     let keyword = project_keyword(project);
     if !keywords.iter().any(|k| k == &keyword) {
         keywords.push(keyword);
@@ -49,10 +52,11 @@ fn sanitize(raw: &str) -> Option<String> {
     }
 }
 
-/// Reduce a git remote URL to `host/owner/repo`. Credentials and ports are
-/// dropped. Local paths return `None` so no filesystem path is stored.
+/// Reduce a git remote URL to `host/owner/repo`. Query strings, fragments,
+/// credentials and ports are dropped. Local paths return `None` so no
+/// filesystem path is stored.
 pub fn normalize_remote_url(url: &str) -> Option<String> {
-    let url = url.trim();
+    let url = url.split(['?', '#']).next().unwrap_or("").trim();
     if url.is_empty() {
         return None;
     }
@@ -65,26 +69,32 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
         }
         None => (url, false),
     };
-    let (authority, path) = if had_scheme {
-        match rest.split_once('/') {
-            Some((authority, path)) => (authority, path),
-            None => return None,
+    // Everything up to the last `@` is user info. It goes before the host and
+    // path are told apart, so a password holding `/` or `:` cannot end up in
+    // either of them.
+    let (rest, had_user) = match rest.rsplit_once('@') {
+        Some((user, rest)) => {
+            if !had_scheme && user.contains('/') {
+                // A local path that happens to contain `@`.
+                return None;
+            }
+            (rest, true)
         }
+        None => (rest, false),
+    };
+    let (host, path) = if had_scheme {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority
+            .split_once(':')
+            .map_or(authority, |(host, _port)| host);
+        (host, path)
     } else {
         // scp-style `user@host:owner/repo`; anything else is a local path.
-        let (authority, path) = rest.split_once(':')?;
-        if authority.contains('/') || (!authority.contains('@') && !authority.contains('.')) {
+        let (host, path) = rest.split_once(':')?;
+        if host.contains('/') || (!had_user && !host.contains('.')) {
             return None;
         }
-        (authority, path)
-    };
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = if had_scheme {
-        host.split_once(':').map_or(host, |(host, _port)| host)
-    } else {
-        host
+        (host, path)
     };
     if host.is_empty() {
         return None;
@@ -97,12 +107,13 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
     sanitize(&format!("{host}/{path}"))
 }
 
-/// The shared git directory for the checkout containing `start`.
-fn find_git_dir(start: &Path) -> Option<PathBuf> {
+/// The checkout containing `start`: the directory holding the `.git` entry,
+/// and the shared git directory that entry leads to.
+fn find_repo(start: &Path) -> Option<(PathBuf, PathBuf)> {
     for dir in start.ancestors().take(MAX_ANCESTOR_DEPTH) {
         let dot_git = dir.join(".git");
         if dot_git.is_dir() {
-            return Some(dot_git);
+            return Some((dir.to_path_buf(), dot_git));
         }
         if dot_git.is_file() {
             let text = std::fs::read_to_string(&dot_git).ok()?;
@@ -112,10 +123,11 @@ fn find_git_dir(start: &Path) -> Option<PathBuf> {
             } else {
                 dir.join(target)
             };
-            if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
-                return Some(git_dir.join(common.trim()));
-            }
-            return Some(git_dir);
+            let shared = match std::fs::read_to_string(git_dir.join("commondir")) {
+                Ok(common) => git_dir.join(common.trim()),
+                Err(_) => git_dir,
+            };
+            return Some((dir.to_path_buf(), shared));
         }
     }
     None
@@ -141,9 +153,21 @@ fn origin_url(config_text: &str) -> Option<String> {
     None
 }
 
-/// Identify the project for a directory inside a git checkout.
-pub fn detect_project(start: &Path) -> Option<String> {
-    let git_dir = find_git_dir(start)?;
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// `detect_project` with the home directory passed in. A checkout rooted at
+/// the home directory is not a project: it would claim every directory below
+/// it, and its name is the account name.
+fn detect_project_with_home(start: &Path, home: Option<&Path>) -> Option<String> {
+    let (root, git_dir) = find_repo(start)?;
+    if home.is_some_and(|home| same_dir(&root, home)) {
+        return None;
+    }
     if let Some(project) = std::fs::read_to_string(git_dir.join("config"))
         .ok()
         .and_then(|text| origin_url(&text))
@@ -151,16 +175,28 @@ pub fn detect_project(start: &Path) -> Option<String> {
     {
         return Some(project);
     }
-    let root = git_dir.canonicalize().unwrap_or(git_dir);
-    let name = root.parent()?.file_name()?.to_str()?.to_string();
-    sanitize(&name)
+    let root = root.canonicalize().unwrap_or(root);
+    sanitize(root.file_name()?.to_str()?)
 }
 
-/// The project for a hook payload, from its `cwd` field.
+/// Identify the project for a directory inside a git checkout.
+pub fn detect_project(start: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    detect_project_with_home(start, home.as_deref())
+}
+
+/// The project for a hook payload, from its `cwd` field. Only an absolute
+/// `cwd` is used, so the answer never depends on this process's own
+/// working directory.
 pub fn hook_project(input: &str) -> Option<String> {
     let json: serde_json::Value = serde_json::from_str(input).ok()?;
-    let cwd = json.get("cwd")?.as_str()?;
-    detect_project(Path::new(cwd))
+    let cwd = Path::new(json.get("cwd")?.as_str()?);
+    if !cwd.is_absolute() {
+        return None;
+    }
+    detect_project(cwd)
 }
 
 #[cfg(test)]
@@ -297,5 +333,117 @@ mod tests {
         assert!(is_provenance_keyword("project:github.com/acme/widgets"));
         assert!(!is_provenance_keyword("source:subagent"));
         assert!(!is_provenance_keyword("rust"));
+    }
+
+    #[test]
+    fn credentials_with_a_slash_never_survive() {
+        assert_eq!(
+            normalize_remote_url("https://user:pa/ss@github.com/acme/widgets.git").as_deref(),
+            Some("github.com/acme/widgets")
+        );
+    }
+
+    #[test]
+    fn an_at_sign_only_in_the_path_does_not_keep_the_prefix() {
+        let got = normalize_remote_url("https://github.com/acme/widgets@v2");
+        assert!(!got
+            .as_deref()
+            .unwrap_or("")
+            .contains("github.com/acme/widgets@"));
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn scp_style_remote_with_a_bare_host_still_normalizes() {
+        assert_eq!(
+            normalize_remote_url("git@buildbox:team/tool.git").as_deref(),
+            Some("buildbox/team/tool")
+        );
+        assert_eq!(normalize_remote_url("/srv/a@b:c/repo"), None);
+    }
+
+    #[test]
+    fn query_strings_and_fragments_are_dropped() {
+        let got = normalize_remote_url("https://github.com/acme/widgets.git?token=abc#frag");
+        assert_eq!(got.as_deref(), Some("github.com/acme/widgets"));
+        let got = got.unwrap();
+        assert!(!got.contains("token"));
+        assert!(!got.contains("abc"));
+        assert_eq!(
+            normalize_remote_url("https://github.com/acme/widgets#frag?x=1").as_deref(),
+            Some("github.com/acme/widgets")
+        );
+    }
+
+    fn home_repo_with_remote() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        std::fs::write(
+            home.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/dotfiles.git\n",
+        )
+        .unwrap();
+        let sub = home.join("some/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        (dir, home, sub)
+    }
+
+    #[test]
+    fn a_repository_rooted_at_home_is_not_a_project() {
+        let (_dir, home, sub) = home_repo_with_remote();
+        assert_eq!(detect_project_with_home(&sub, Some(&home)), None);
+        assert_eq!(detect_project_with_home(&home, Some(&home)), None);
+    }
+
+    #[test]
+    fn a_repository_elsewhere_than_home_is_still_a_project() {
+        let (dir, _home, sub) = home_repo_with_remote();
+        assert_eq!(
+            detect_project_with_home(&sub, None).as_deref(),
+            Some("github.com/acme/dotfiles")
+        );
+        let other = dir.path().join("other-home");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(
+            detect_project_with_home(&sub, Some(&other)).as_deref(),
+            Some("github.com/acme/dotfiles")
+        );
+    }
+
+    #[test]
+    fn worktree_without_a_remote_falls_back_to_its_own_directory_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let gitdir = main.join(".git/worktrees/feature");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(main.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        let wt = dir.path().join("Feature Tree");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        assert_eq!(
+            detect_project_with_home(&wt.join("src"), None).as_deref(),
+            Some("feature-tree")
+        );
+    }
+
+    #[test]
+    fn hook_project_requires_a_non_empty_absolute_cwd() {
+        assert_eq!(hook_project(r#"{"cwd": ""}"#), None);
+        assert_eq!(hook_project(r#"{"cwd": "relative/dir"}"#), None);
+        assert_eq!(hook_project(r#"{"cwd": "."}"#), None);
+        // Relative to the package root cargo runs tests from, this reaches the
+        // checkout holding this crate, so it only passes when relative paths
+        // are refused outright.
+        assert_eq!(hook_project(r#"{"cwd": "../.."}"#), None);
+    }
+
+    #[test]
+    fn push_project_keyword_ignores_blank_projects() {
+        let mut keywords = vec!["agent:codex".to_string()];
+        push_project_keyword(&mut keywords, Some(""));
+        push_project_keyword(&mut keywords, Some("   "));
+        assert_eq!(keywords, vec!["agent:codex".to_string()]);
     }
 }
