@@ -615,6 +615,7 @@ mod tests {
     fn hub_store(url: &str) -> SqliteStore {
         let store = SqliteStore::in_memory().unwrap();
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
         state::set(store.conn(), state::KEY_HUB_URL, url).unwrap();
         store
     }
@@ -625,6 +626,7 @@ mod tests {
         let store = SqliteStore::new(&path, "test-model", 3072).unwrap();
         let canonical = std::fs::canonicalize(&path).unwrap();
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
         state::set(store.conn(), state::KEY_HUB_URL, url).unwrap();
         state::set(
             store.conn(),

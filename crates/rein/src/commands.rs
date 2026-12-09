@@ -613,13 +613,13 @@ pub fn handle_keys_set(name: &str, value: Option<String>, stdin: bool) -> anyhow
     {
         println!("note: {name} is also set in this process environment, which takes precedence");
     }
-    // The owner token is not a provider key: no surface "uses" it, and the
-    // provider hints below would send the operator the wrong way.
-    if name == "REIN_HTTP_TOKEN" {
-        println!(
-            "used by: HTTP auth (static bearer under `bearer_required`, owner approval under `oauth`)"
-        );
-        println!("verify with: rein doctor");
+    // The owner token and the hub token are not provider keys: no surface
+    // "uses" them, and the provider hints below would send the operator the
+    // wrong way.
+    if let Some(lines) = keys_set_note(name) {
+        for line in lines {
+            println!("{line}");
+        }
         return Ok(());
     }
     // Reporting which surfaces use the key needs the config; tolerate a
@@ -645,6 +645,23 @@ pub fn handle_keys_set(name: &str, value: Option<String>, stdin: bool) -> anyhow
         Err(e) => println!("note: config did not load ({e}); run `rein doctor`"),
     }
     Ok(())
+}
+
+/// What `rein keys set` prints for a key that is not a provider key, in
+/// place of the surface list and the provider probe hint.
+fn keys_set_note(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "REIN_HTTP_TOKEN" => Some(&[
+            "used by: HTTP auth (static bearer under `bearer_required`, owner approval under `oauth`)",
+            "verify with: rein doctor",
+        ]),
+        // `rein providers status --probe` never tests this token.
+        "REIN_HUB_TOKEN" => Some(&[
+            "used by: hub sync (`rein hub push`)",
+            "check the setup with: rein hub push --dry-run",
+        ]),
+        _ => None,
+    }
 }
 
 pub fn handle_keys_unset(name: &str) -> anyhow::Result<()> {
@@ -856,4 +873,28 @@ pub fn handle_providers_vendors(json: bool) -> anyhow::Result<()> {
     }
     println!("\nuse: rein providers set <surface> --provider <vendor> --model <model>   then   rein keys set <KEY_ENV>");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_set_names_the_right_check_for_keys_that_are_not_provider_keys() {
+        let owner = keys_set_note("REIN_HTTP_TOKEN").expect("the owner token has its own note");
+        assert_eq!(owner.last(), Some(&"verify with: rein doctor"));
+
+        let hub = keys_set_note("REIN_HUB_TOKEN").expect("the hub token has its own note");
+        assert_eq!(
+            hub,
+            [
+                "used by: hub sync (`rein hub push`)",
+                "check the setup with: rein hub push --dry-run",
+            ]
+        );
+        assert!(hub.iter().all(|line| !line.contains("providers")));
+
+        // A provider key gets the surface list and the probe hint instead.
+        assert_eq!(keys_set_note("GEMINI_API_KEY"), None);
+    }
 }

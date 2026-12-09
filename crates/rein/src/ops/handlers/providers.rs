@@ -440,10 +440,12 @@ pub fn collect(cfg: &ReinConfig, store: Option<&SqliteStore>) -> ProviderStatusR
             status: status.to_string(),
         });
     }
-    // The hub token is not a provider key and has no surface: it is listed
-    // so `rein keys list` shows whether it is set, masked like the others.
+    // The hub token is not a provider key and has no surface. It is listed,
+    // masked like the others, only when it is set: someone who does not use
+    // hub sync sees nothing of it. A token missing for an enabled hub is
+    // reported by `rein hub status` and the doctor `hub_sync` check.
     let hub = credential_for(cfg, crate::hub::push::HUB_TOKEN_SECRET, None);
-    if !credentials.iter().any(|c| c.id == hub.id) {
+    if hub.present && !credentials.iter().any(|c| c.id == hub.id) {
         credentials.push(CredentialStatus {
             id: hub.id,
             kind: hub.kind,
@@ -940,6 +942,14 @@ mod tests {
         }
     }
 
+    /// Embedding and extraction switched off.
+    fn keyless_config() -> ReinConfig {
+        let mut cfg = ReinConfig::default();
+        cfg.embedding.provider = "none".into();
+        cfg.extract.provider = "none".into();
+        cfg
+    }
+
     #[test]
     fn mask_secret_three_tiers_and_cjk() {
         assert_eq!(mask_secret("AIzaSyA1234567890abcdef3f2a"), "AIza••••3f2a");
@@ -1014,25 +1024,27 @@ mod tests {
     }
 
     #[test]
-    fn the_hub_token_is_listed_as_a_credential_used_by_hub() {
-        let hub_token = |cfg: &ReinConfig| {
+    fn the_hub_token_is_listed_only_when_it_is_set() {
+        let hub_rows = |cfg: &ReinConfig| -> Vec<CredentialStatus> {
             collect(cfg, None)
                 .credentials
                 .into_iter()
-                .find(|c| c.id == "env:REIN_HUB_TOKEN")
-                .expect("the hub token is listed")
+                .filter(|c| c.id.contains("REIN_HUB_TOKEN") || c.used_by.iter().any(|u| u == "hub"))
+                .collect()
         };
         let mut cfg = ReinConfig::default();
-        let absent = hub_token(&cfg);
-        assert!(!absent.present);
-        assert_eq!(absent.kind, "env");
-        assert!(absent.masked.is_none());
-        assert_eq!(absent.used_by, ["hub"]);
+        assert!(hub_rows(&cfg).is_empty(), "no token, no row");
+        // Blank is not set.
+        cfg.secrets.insert("REIN_HUB_TOKEN".into(), "   ".into());
+        assert!(hub_rows(&cfg).is_empty(), "a blank token, no row");
 
         cfg.secrets
             .insert("REIN_HUB_TOKEN".into(), "hubtok-TESTVALUE-0000-3f2a".into());
         let report = collect(&cfg, None);
-        let present = hub_token(&cfg);
+        let rows = hub_rows(&cfg);
+        assert_eq!(rows.len(), 1);
+        let present = &rows[0];
+        assert_eq!(present.id, "env:REIN_HUB_TOKEN");
         assert!(present.present);
         assert_eq!(present.kind, "secrets_file");
         assert_eq!(present.masked.as_deref(), Some("hubt••••3f2a"));
@@ -1049,6 +1061,25 @@ mod tests {
             render_human(&report),
         ] {
             assert!(!output.contains("TESTVALUE"), "plaintext leaked: {output}");
+        }
+    }
+
+    /// As before hub sync existed: the listing holds exactly the keys the
+    /// surfaces name, nothing else.
+    #[test]
+    fn without_a_hub_token_the_listing_is_only_what_the_surfaces_need() {
+        for cfg in [ReinConfig::default(), keyless_config()] {
+            let report = collect(&cfg, None);
+            let mut needed: Vec<&str> = report
+                .surfaces
+                .iter()
+                .filter_map(|s| s.credential.as_deref())
+                .collect();
+            needed.sort_unstable();
+            needed.dedup();
+            let mut listed: Vec<&str> = report.credentials.iter().map(|c| c.id.as_str()).collect();
+            listed.sort_unstable();
+            assert_eq!(listed, needed);
         }
     }
 

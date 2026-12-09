@@ -568,7 +568,11 @@ rein hub push
   `config.toml`), marks every long-term memory and everything the hub already
   holds for another look, and prints how many items are pending. The URL must
   be `https://`; `http://` is accepted only for a loopback host or with
-  `--allow-http`. Running it again is safe, and is how you change the options.
+  `--allow-http`. Running it again with the same hub is safe, and is how you
+  change the options. Running it with another hub (a different scheme, host or
+  port) makes the device forget what it believed the old hub holds and upload
+  everything to the new one; the old hub keeps what it had and is told nothing
+  more, including deletions that were still waiting to be sent.
 - `rein hub disable` switches it off. Nothing is deleted locally and nothing is
   sent; the hub's copy goes stale until the next `rein hub enable`.
 - `rein hub status [--json]` shows the switch, the hub's host name, whether the
@@ -588,8 +592,11 @@ whatever was not sent stays pending. `rein doctor` has a `hub_sync` check.
 
 **The token.** The hub identifies the device by the bearer token in
 `REIN_HUB_TOKEN`. Store it with `rein keys set REIN_HUB_TOKEN` (or set it in
-the process environment, which wins). `rein keys list` shows it masked, and
-the GUI cannot reveal it.
+the process environment, which wins). Once it is set, `rein keys list` and
+`rein providers status` show it masked; the GUI cannot reveal it. While it is
+not set it is not listed anywhere — `rein hub status` and `rein doctor` say
+when an enabled hub is missing its token. `rein hub push --dry-run` checks the
+setup without sending anything.
 
 **What is uploaded.** For each long-term memory, and for a memory that replaces
 one already uploaded: the memory text, topic, summary, keywords, importance,
@@ -599,6 +606,11 @@ and its first-seen and last-seen times. Short-term memories that replace
 nothing, vectors and the internal `agent:` keywords are not uploaded. When you
 delete a memory the hub holds, the next push withdraws it there; when you
 forget one, the next push tells the hub to forget it.
+
+**If you never enable it.** Nothing is recorded for upload: the outbox stays
+empty, no key is listed and no file is created. Once `rein hub enable` has run,
+supersedes, merges and forgets are noted even while hub sync is disabled, so
+the next enable can tell the hub about them.
 
 **Before you upgrade.** This version moves the database to schema version 6
 on first open, whether or not you enable hub sync. A database opened once by

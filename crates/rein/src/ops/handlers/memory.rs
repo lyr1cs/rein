@@ -1818,6 +1818,7 @@ mod tests {
         let (runtime, _tmp) = runtime_with_empty_db();
         let store = runtime.config().open_store().expect("open store");
         state::set(store.conn(), state::KEY_ENABLED, "1").expect("enable");
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").expect("ever enabled");
         let mut ids = Vec::new();
         for text in ["held", "never sent", "delete refused"] {
             let memory = crate::ops::build_memory(

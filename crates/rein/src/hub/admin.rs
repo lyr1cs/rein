@@ -30,13 +30,20 @@ pub struct EnableOutcome {
     pub pending: usize,
     pub push_after_gc: bool,
     pub token_missing: bool,
+    /// The hub URL names another hub than the one enabled before: what the
+    /// device believed the old hub holds was dropped.
+    pub hub_changed: bool,
 }
 
 /// Switches hub sync on for this database.
 ///
 /// The URL is checked by the client's policy before anything is written.
 /// The settings and the reconciliation marking are one transaction, so a
-/// failure leaves the database as it was. Safe to repeat.
+/// failure leaves the database as it was. Safe to repeat with the same hub.
+/// A URL whose scheme, host or port differs from the one enabled before is
+/// another hub: `hub_sent` and the outbox are emptied in the same
+/// transaction before the marking, so everything is uploaded to it; the
+/// `rev` counter goes on.
 pub fn enable(
     store: &SqliteStore,
     config: &ReinConfig,
@@ -62,8 +69,22 @@ pub fn enable(
     };
     let flag = |on: bool| if on { "1" } else { "0" };
     let conn = store.conn();
-    outbox::in_transaction(conn, || {
+    let hub_changed = outbox::in_transaction(conn, || {
+        // Another hub holds nothing from this device: what is recorded
+        // about the old one, and what was waiting to be sent to it, would
+        // keep unchanged memories from ever reaching the new one.
+        let hub_changed = match state::get(conn, state::KEY_HUB_URL)? {
+            Some(stored) if !stored.trim().is_empty() => {
+                hub_identity(&stored).as_ref() != hub_identity(endpoint.as_str()).as_ref()
+            }
+            _ => false,
+        };
+        if hub_changed {
+            conn.execute("DELETE FROM hub_sent", [])?;
+            conn.execute("DELETE FROM hub_outbox", [])?;
+        }
         state::set(conn, state::KEY_ENABLED, "1")?;
+        state::set(conn, state::KEY_EVER_ENABLED, "1")?;
         state::set(conn, state::KEY_HUB_URL, opts.hub_url.trim())?;
         state::set(conn, state::KEY_ALLOW_HTTP, flag(opts.allow_http))?;
         state::set(conn, state::KEY_PUSH_AFTER_GC, flag(opts.push_after_gc))?;
@@ -71,20 +92,39 @@ pub fn enable(
             state::set(conn, state::KEY_DB_PATH, path)?;
         }
         outbox::mark_for_reconciliation(store)?;
-        Ok(())
+        Ok(hub_changed)
     })?;
     Ok(EnableOutcome {
         host,
         pending: outbox::pending_count(store)?,
         push_after_gc: opts.push_after_gc,
         token_missing: config.secret(HUB_TOKEN_SECRET).is_none(),
+        hub_changed,
     })
+}
+
+/// What makes two hub URLs the same hub: scheme, host and port (the
+/// scheme's default when none is written). `None` for text that is not a
+/// URL, which is the same hub as nothing.
+fn hub_identity(url: &str) -> Option<(String, String, Option<u16>)> {
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    Some((
+        url.scheme().to_string(),
+        url.host_str()?.to_string(),
+        url.port_or_known_default(),
+    ))
 }
 
 impl EnableOutcome {
     /// What `rein hub enable` prints.
     pub fn render(&self) -> String {
         let mut out = format!("Hub sync is enabled for {}.\n", self.host);
+        if self.hub_changed {
+            out.push_str(
+                "This is a different hub than before: this device will upload everything to it \
+                 again, and the old hub keeps what it had.\n",
+            );
+        }
         out.push_str(&format!("Pending items: {}. ", self.pending));
         if self.push_after_gc {
             out.push_str(&format!(
@@ -455,6 +495,7 @@ mod tests {
                 pending: 2,
                 push_after_gc: true,
                 token_missing: true,
+                hub_changed: false,
             }
         );
         assert_eq!(get(&store, state::KEY_ENABLED).as_deref(), Some("1"));
@@ -607,6 +648,7 @@ mod tests {
             pending: 2,
             push_after_gc: true,
             token_missing: true,
+            hub_changed: false,
         };
         assert_eq!(
             outcome.render(),
@@ -628,6 +670,187 @@ mod tests {
         let text = quiet.render();
         assert!(text.contains("`rein hub push` sends them; `rein gc` does not.\n"));
         assert!(!text.contains("REIN_HUB_TOKEN"));
+    }
+
+    #[test]
+    fn the_enable_text_says_when_the_hub_changed() {
+        let outcome = EnableOutcome {
+            host: "new-hub.example".into(),
+            pending: 3,
+            push_after_gc: false,
+            token_missing: false,
+            hub_changed: true,
+        };
+        let text = outcome.render();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Hub sync is enabled for new-hub.example.");
+        assert_eq!(
+            lines[1],
+            "This is a different hub than before: this device will upload everything to it \
+             again, and the old hub keeps what it had."
+        );
+        assert!(lines[2].starts_with("Pending items: 3. "));
+        let same = EnableOutcome {
+            hub_changed: false,
+            ..outcome
+        };
+        assert!(!same.render().contains("different hub"));
+    }
+
+    fn sent_rows(store: &SqliteStore) -> usize {
+        count(store, "SELECT COUNT(*) FROM hub_sent").unwrap()
+    }
+
+    fn push_ok(store: &SqliteStore) -> PushReport {
+        let report = push::run_push_with(
+            store,
+            &with_token(),
+            PushOptions::default(),
+            test_settings(),
+        )
+        .unwrap();
+        assert_eq!(report.result, "ok");
+        report
+    }
+
+    #[test]
+    fn enabling_another_hub_forgets_what_the_old_hub_holds_and_uploads_everything() {
+        let hub_a = accepting_stub();
+        let hub_b = accepting_stub();
+        let store = SqliteStore::in_memory().unwrap();
+        let first = enable(&store, &with_token(), &opts(&hub_a.url)).unwrap();
+        assert!(!first.hub_changed, "the first enable changes nothing");
+        let kept = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
+        let deleted = ltm(&store, "deleted after the push to the old hub");
+        assert_eq!(push_ok(&store).upserted, 4);
+        // Left in the outbox for hub A: a withdraw that hub B must not get.
+        store.delete(&deleted).unwrap();
+        assert_eq!(outbox::pending_count(&store).unwrap(), 1);
+        let rev_before = get(&store, state::KEY_REV);
+
+        let outcome = enable(&store, &with_token(), &opts(&hub_b.url)).unwrap();
+        assert!(outcome.hub_changed);
+        assert_eq!(
+            sent_rows(&store),
+            0,
+            "nothing is believed about the new hub"
+        );
+        assert_eq!(
+            outcome.pending, 3,
+            "every live long-term memory, nothing else"
+        );
+        assert_eq!(get(&store, state::KEY_REV), rev_before, "rev never resets");
+
+        let requests_to_a = hub_a.requests().len();
+        assert_eq!(push_ok(&store).upserted, 3);
+        let mut sent_to_b: Vec<String> = hub_b
+            .requests()
+            .iter()
+            .flat_map(items)
+            .map(|item| {
+                assert_eq!(item["op"], "upsert");
+                item["origin_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        sent_to_b.sort();
+        let mut expected = kept.to_vec();
+        expected.sort();
+        assert_eq!(sent_to_b, expected);
+        assert_eq!(
+            hub_a.requests().len(),
+            requests_to_a,
+            "the old hub hears nothing"
+        );
+        assert_eq!(sent_rows(&store), 3);
+    }
+
+    #[test]
+    fn enabling_the_same_hub_again_resets_nothing() {
+        let stub = accepting_stub();
+        let store = SqliteStore::in_memory().unwrap();
+        enable(&store, &with_token(), &opts(&stub.url)).unwrap();
+        for text in ["one", "two", "three"] {
+            ltm(&store, text);
+        }
+        assert_eq!(push_ok(&store).upserted, 3);
+
+        // The same URL, the same URL written differently, and another base
+        // path on the same scheme, host and port.
+        let upper = stub.url.replace("http://", "HTTP://");
+        for url in [
+            stub.url.clone(),
+            format!("{}/", stub.url),
+            upper,
+            format!("{}/base", stub.url),
+        ] {
+            let again = enable(&store, &with_token(), &opts(&url)).unwrap();
+            assert!(!again.hub_changed, "{url}");
+            assert_eq!(sent_rows(&store), 3, "{url}");
+            assert_eq!(again.pending, 3, "marked for another look, as always");
+        }
+        // Still the same hub after a disable.
+        disable(&store).unwrap();
+        assert!(
+            !enable(&store, &with_token(), &opts(&stub.url))
+                .unwrap()
+                .hub_changed
+        );
+        assert_eq!(sent_rows(&store), 3);
+    }
+
+    #[test]
+    fn another_scheme_host_or_port_is_another_hub() {
+        for (before, after) in [
+            ("https://hub.example", "https://other.example"),
+            ("https://hub.example", "https://hub.example:8443"),
+            ("http://127.0.0.1:9", "https://127.0.0.1:9"),
+        ] {
+            let store = SqliteStore::in_memory().unwrap();
+            enable(&store, &with_token(), &opts(before)).unwrap();
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES ('h', 'x', 't')",
+                    [],
+                )
+                .unwrap();
+            let outcome = enable(&store, &with_token(), &opts(after)).unwrap();
+            assert!(outcome.hub_changed, "{before} -> {after}");
+            assert_eq!(sent_rows(&store), 0, "{before} -> {after}");
+        }
+        // The default port written out is the same hub.
+        let store = SqliteStore::in_memory().unwrap();
+        enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+        let same = enable(&store, &with_token(), &opts("https://hub.example:443")).unwrap();
+        assert!(!same.hub_changed);
+    }
+
+    #[test]
+    fn enable_records_that_the_hub_was_ever_enabled_and_disable_keeps_it() {
+        let store = SqliteStore::in_memory().unwrap();
+        assert_eq!(get(&store, state::KEY_EVER_ENABLED), None);
+        // A refused URL records nothing.
+        assert!(enable(&store, &with_token(), &opts("ftp://hub.example")).is_err());
+        assert_eq!(get(&store, state::KEY_EVER_ENABLED), None);
+        enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+        assert_eq!(get(&store, state::KEY_EVER_ENABLED).as_deref(), Some("1"));
+        disable(&store).unwrap();
+        assert_eq!(get(&store, state::KEY_EVER_ENABLED).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn after_enable_then_disable_the_code_side_notes_still_record() {
+        let store = SqliteStore::in_memory().unwrap();
+        enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+        store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
+        disable(&store).unwrap();
+        let old = ltm(&store, "old");
+        let new = ltm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        let rows = outbox::pending(&store, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].memory_id, new);
+        assert_eq!(rows[0].supersedes, [old]);
     }
 
     // ── disable ─────────────────────────────────────────────────────────

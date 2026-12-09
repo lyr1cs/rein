@@ -88,6 +88,7 @@ mod tests {
     fn enabled_store() -> SqliteStore {
         let store = SqliteStore::in_memory().unwrap();
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
         store
     }
 
@@ -559,6 +560,7 @@ mod tests {
         let store = SqliteStore::new(&db_path, "mock-embedder", dims).unwrap();
         let conn = store.conn();
         state::set(conn, state::KEY_ENABLED, "1").unwrap();
+        state::set(conn, state::KEY_EVER_ENABLED, "1").unwrap();
 
         for i in 0..MEMORIES {
             let layer = if i % 2 == 0 {

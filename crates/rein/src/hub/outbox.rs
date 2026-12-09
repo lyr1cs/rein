@@ -168,6 +168,15 @@ fn append_supersedes(conn: &Connection, target: &str, ids: &[String]) -> rusqlit
     Ok(())
 }
 
+/// Whether `rein hub enable` ever ran on this database. The notes below
+/// keep what a later enable could not reconstruct, which only matters once
+/// the hub has been used; before that they record nothing, so a database
+/// that never uses the hub gets no outbox rows. False on any error,
+/// including a database without the hub tables.
+fn hub_ever_enabled(conn: &Connection) -> bool {
+    matches!(state::get(conn, state::KEY_EVER_ENABLED), Ok(Some(value)) if value == "1")
+}
+
 /// A note must never fail the write it rides on. The error names no memory.
 fn note_failed(what: &'static str, error: &rusqlite::Error) {
     tracing::debug!(note = what, error = %error, "hub outbox note skipped");
@@ -179,11 +188,12 @@ fn note_failed(what: &'static str, error: &rusqlite::Error) {
 /// replaced.
 ///
 /// Runs on the caller's connection inside the caller's transaction or
-/// savepoint and opens none of its own. Not gated on the switch. Never
+/// savepoint and opens none of its own. Not gated on the switch, only on
+/// the hub having ever been enabled ([`hub_ever_enabled`]). Never
 /// fails: any error, including missing hub tables, leaves the caller's write
 /// as it was.
 pub fn note_superseded(conn: &Connection, old: &str, survivor: &str) {
-    if old == survivor {
+    if old == survivor || !hub_ever_enabled(conn) {
         return;
     }
     let noted = (|| -> rusqlite::Result<()> {
@@ -207,7 +217,7 @@ pub fn note_superseded(conn: &Connection, old: &str, survivor: &str) {
 ///
 /// Same contract as [`note_superseded`].
 pub fn note_resurrected(conn: &Connection, victim: &str, predecessor: &str) {
-    if victim == predecessor {
+    if victim == predecessor || !hub_ever_enabled(conn) {
         return;
     }
     let noted = (|| -> rusqlite::Result<()> {
@@ -230,6 +240,9 @@ pub fn note_resurrected(conn: &Connection, victim: &str, predecessor: &str) {
 ///
 /// Same contract as [`note_superseded`].
 pub fn note_forgotten(conn: &Connection, memory_id: &str) {
+    if !hub_ever_enabled(conn) {
+        return;
+    }
     let noted = (|| -> rusqlite::Result<()> {
         if matches!(sent_state(conn, memory_id)?, Sent::Unknown) {
             let queued: bool = conn.query_row(
@@ -719,6 +732,7 @@ mod tests {
     fn enabled_store() -> SqliteStore {
         let store = SqliteStore::in_memory().unwrap();
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
         store
     }
 
@@ -1331,6 +1345,8 @@ mod tests {
         let new = stm(&store, "new");
         let other = ltm(&store, "other");
         assert_eq!(outbox_len(&store), 0, "switch off: triggers mark nothing");
+        // Enabled once, switched off since: the switch has no row here.
+        state::set(conn, state::KEY_EVER_ENABLED, "1").unwrap();
 
         note_superseded(conn, &old, &new);
         assert_eq!(
@@ -1990,6 +2006,68 @@ mod tests {
     }
 
     #[test]
+    fn a_database_that_never_enabled_the_hub_records_no_notes() {
+        // No `hub_state` row at all, as after an upgrade from 1.5.x.
+        let store = SqliteStore::in_memory().unwrap();
+        let hub_rows = |store: &SqliteStore| -> (i64, i64, i64) {
+            let n = |table: &str| {
+                store
+                    .conn()
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap()
+            };
+            (n("hub_outbox"), n("hub_sent"), n("hub_state"))
+        };
+        // Superseded long-term memories.
+        let old = ltm(&store, "old");
+        let new = ltm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        assert_eq!(hub_rows(&store), (0, 0, 0), "supersede");
+        // Consolidated ones.
+        let one = ltm(&store, "one");
+        let two = ltm(&store, "two");
+        store
+            .consolidate_by_ids_atomic(&[one, two], memory("t", "merged", MemoryLayer::LTM))
+            .unwrap();
+        assert_eq!(hub_rows(&store), (0, 0, 0), "consolidation");
+        // A predecessor resurrected by deleting its successor.
+        store.delete(&new).unwrap();
+        assert!(store.get(&old).unwrap().superseded_by.is_none());
+        assert_eq!(hub_rows(&store), (0, 0, 0), "resurrection");
+        // Forgotten ones, also with a stray outbox row for the id.
+        let stray = ltm(&store, "to forget");
+        mark_dirty(store.conn(), &stray).unwrap();
+        forget(&store, &stray);
+        assert_eq!(
+            outbox(&store),
+            [(stray, false, vec![])],
+            "the row is not flagged and no other was added"
+        );
+
+        // The switch alone, set by hand, is not "ever enabled" either.
+        state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+        let a = ltm(&store, "a");
+        let b = ltm(&store, "b");
+        store.mark_superseded(&a, &b).unwrap();
+        assert_eq!(outbox_len(&store), 1);
+    }
+
+    #[test]
+    fn the_notes_record_once_the_hub_was_ever_enabled_whatever_the_switch_says() {
+        for switch in ["1", "0"] {
+            let store = SqliteStore::in_memory().unwrap();
+            state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
+            let old = ltm(&store, "old");
+            let new = ltm(&store, "new");
+            state::set(store.conn(), state::KEY_ENABLED, switch).unwrap();
+            store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
+            store.mark_superseded(&old, &new).unwrap();
+            let row = entry(&store, &new);
+            assert_eq!(row.supersedes, [old], "switch {switch}");
+        }
+    }
+
+    #[test]
     fn lifecycle_13_changes_made_while_disabled_are_found_on_enable() {
         let store = enabled_store();
         let forgotten = ltm(&store, "to forget");
@@ -2015,6 +2093,7 @@ mod tests {
         });
 
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
         // Four ids in hub_sent, plus the one live long-term memory not there.
         assert_eq!(mark_for_reconciliation(&store).unwrap(), 5);
         assert_eq!(outbox_len(&store), 6);

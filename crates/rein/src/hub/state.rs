@@ -1,8 +1,8 @@
 //! `hub_state`: the key/value table holding the hub switch, the hub URL and
 //! its options, and the `rev` counter.
 //!
-//! Keys: `enabled` (`'1'` | `'0'`), `hub_url`, `allow_http`, `push_after_gc`,
-//! `db_path`, `rev`, `last_push_at`, `last_push_result`.
+//! Keys: `enabled` (`'1'` | `'0'`), `ever_enabled`, `hub_url`, `allow_http`,
+//! `push_after_gc`, `db_path`, `rev`, `last_push_at`, `last_push_result`.
 //!
 //! Every function that reads or writes the table takes the caller's
 //! connection and opens no transaction, so it joins whatever transaction or
@@ -18,6 +18,8 @@ pub const KEY_HUB_URL: &str = "hub_url";
 pub const KEY_ALLOW_HTTP: &str = "allow_http";
 pub const KEY_DB_PATH: &str = "db_path";
 pub const KEY_PUSH_AFTER_GC: &str = "push_after_gc";
+/// `'1'` once `rein hub enable` has run on this database; never cleared.
+pub const KEY_EVER_ENABLED: &str = "ever_enabled";
 pub const KEY_LAST_PUSH_AT: &str = "last_push_at";
 pub const KEY_LAST_PUSH_RESULT: &str = "last_push_result";
 
