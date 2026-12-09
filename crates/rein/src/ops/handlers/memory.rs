@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::extract::hooks::project;
 use crate::ops::{IntoCliText, IntoJson, IntoMarkdown, OpsRuntime};
 use crate::types::{MemoryStore, ReinResult};
 
@@ -21,6 +22,30 @@ pub const MAX_MEMORY_CONTENT_BYTES: usize = 100_000;
 
 /// Number of results `rein_recall` returns when the caller gives no `limit`.
 pub const RECALL_DEFAULT_LIMIT: usize = 10;
+
+/// The agent label to tag a manual store with. A caller-supplied `agent:`
+/// keyword wins and nothing is added; otherwise the MCP client's label, then
+/// the label detected from the process environment unless it is unknown.
+fn manual_agent_label(
+    keywords: &[String],
+    client_label: Option<&str>,
+    runtime_label: &str,
+) -> Option<String> {
+    if keywords
+        .iter()
+        .any(|k| k.starts_with(project::AGENT_KEYWORD_PREFIX))
+    {
+        return None;
+    }
+    let runtime_label = runtime_label.trim();
+    client_label
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .or_else(|| {
+            (!runtime_label.is_empty() && runtime_label != "unknown-agent").then_some(runtime_label)
+        })
+        .map(str::to_string)
+}
 
 /// The bad-request error for content over [`MAX_MEMORY_CONTENT_BYTES`].
 fn content_too_large() -> crate::types::ReinError {
@@ -812,7 +837,18 @@ impl OpsRuntime {
                     .with_kind(crate::types::OpsErrorKind::BadRequest))
                 }
             };
-        let keywords = params.keywords.unwrap_or_default();
+        let mut keywords = params.keywords.unwrap_or_default();
+        // Provenance: who stored this, and in which project.
+        let runtime_label = crate::extract::hooks::parsing::runtime_agent_label();
+        if let Some(label) =
+            manual_agent_label(&keywords, self.client_label.as_deref(), &runtime_label)
+        {
+            keywords.push(format!("{}{label}", project::AGENT_KEYWORD_PREFIX));
+        }
+        let detected = std::env::current_dir()
+            .ok()
+            .and_then(|dir| project::detect_project(&dir));
+        project::push_project_keyword(&mut keywords, detected.as_deref());
         let memory = crate::ops::build_memory(
             &self.config,
             params.topic,
@@ -1221,6 +1257,98 @@ mod tests {
         let config = Arc::new(config);
         let _ = config.open_store().expect("open store applies migrations");
         (Arc::new(OpsRuntime::for_rest(config)), tmp)
+    }
+
+    /// A runtime over an empty tempdir database, with the given MCP client
+    /// label.
+    fn labelled_runtime(label: Option<&str>) -> (OpsRuntime, TempDir) {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut config = crate::config::ReinConfig::default();
+        config.database.path = tmp
+            .path()
+            .join("memories.db")
+            .to_string_lossy()
+            .into_owned();
+        let config = Arc::new(config);
+        let _ = config.open_store().expect("open store applies migrations");
+        let runtime = OpsRuntime::for_mcp(config).with_client_label(label.map(str::to_string));
+        (runtime, tmp)
+    }
+
+    fn stored_keywords(runtime: &OpsRuntime, id: &str) -> Vec<String> {
+        let store = runtime.config().open_store().expect("open store");
+        store.get(id).expect("memory exists").keywords
+    }
+
+    fn with_prefix<'a>(keywords: &'a [String], prefix: &str) -> Vec<&'a str> {
+        keywords
+            .iter()
+            .map(String::as_str)
+            .filter(|k| k.starts_with(prefix))
+            .collect()
+    }
+
+    #[test]
+    fn manual_store_records_the_client_as_agent_keyword() {
+        let (runtime, _tmp) = labelled_runtime(Some("claude-desktop"));
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "The team standard is four-space indentation in TOML files.".into(),
+                importance: None,
+                keywords: Some(vec!["toml".into()]),
+            })
+            .unwrap();
+        let keywords = stored_keywords(&runtime, &out.id);
+        assert_eq!(
+            with_prefix(&keywords, "agent:"),
+            vec!["agent:claude-desktop"]
+        );
+        assert!(keywords.iter().any(|k| k == "toml"));
+        // The project comes from the process working directory, which a
+        // test does not control: only its count is asserted.
+        assert!(with_prefix(&keywords, "project:").len() <= 1);
+    }
+
+    #[test]
+    fn manual_store_keeps_a_caller_supplied_agent_keyword() {
+        let (runtime, _tmp) = labelled_runtime(Some("claude-desktop"));
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "Line length limit for Rust sources in this team is one hundred.".into(),
+                importance: None,
+                keywords: Some(vec!["agent:custom".into()]),
+            })
+            .unwrap();
+        let keywords = stored_keywords(&runtime, &out.id);
+        assert_eq!(with_prefix(&keywords, "agent:"), vec!["agent:custom"]);
+        assert!(with_prefix(&keywords, "project:").len() <= 1);
+    }
+
+    #[test]
+    fn manual_agent_label_prefers_caller_then_client_then_runtime() {
+        let none: Vec<String> = Vec::new();
+        let tagged = vec!["rust".to_string(), "agent:custom".to_string()];
+        assert_eq!(
+            manual_agent_label(&none, Some("claude-desktop"), "codex").as_deref(),
+            Some("claude-desktop")
+        );
+        assert_eq!(
+            manual_agent_label(&none, None, "codex").as_deref(),
+            Some("codex")
+        );
+        assert_eq!(manual_agent_label(&none, None, "unknown-agent"), None);
+        assert_eq!(manual_agent_label(&none, None, "  "), None);
+        assert_eq!(
+            manual_agent_label(&none, Some("claude-desktop"), "unknown-agent").as_deref(),
+            Some("claude-desktop")
+        );
+        assert_eq!(
+            manual_agent_label(&tagged, Some("claude-desktop"), "codex"),
+            None
+        );
+        assert_eq!(manual_agent_label(&tagged, None, "codex"), None);
     }
 
     #[test]

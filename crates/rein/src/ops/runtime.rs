@@ -31,6 +31,10 @@ pub struct OpsRuntime {
     /// serialized JSON. Mirrors `ReinServer::compact()` (driven by
     /// `config.server.compact`). CLI and REST surfaces always ignore this flag.
     pub(crate) compact: AtomicBool,
+    /// Agent label of the MCP client that made this call, taken from its
+    /// `initialize` handshake. `None` on the CLI and REST surfaces and when
+    /// the client is not known.
+    pub(crate) client_label: Option<String>,
 }
 
 impl OpsRuntime {
@@ -41,6 +45,7 @@ impl OpsRuntime {
             exit_code: AtomicI32::new(0),
             dry_run: AtomicBool::new(false),
             compact: AtomicBool::new(false),
+            client_label: None,
         }
     }
 
@@ -51,6 +56,7 @@ impl OpsRuntime {
             exit_code: AtomicI32::new(0),
             dry_run: AtomicBool::new(false),
             compact: AtomicBool::new(false),
+            client_label: None,
         }
     }
 
@@ -61,7 +67,14 @@ impl OpsRuntime {
             exit_code: AtomicI32::new(0),
             dry_run: AtomicBool::new(false),
             compact: AtomicBool::new(false),
+            client_label: None,
         }
+    }
+
+    /// Record which MCP client this runtime serves.
+    pub fn with_client_label(mut self, label: Option<String>) -> Self {
+        self.client_label = label;
+        self
     }
 
     /// CLI-only: ops that want the process to exit with a specific code call

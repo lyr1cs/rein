@@ -900,7 +900,7 @@ impl ServerHandler for ReinServer {
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         let tool_name = request.name.as_ref();
         let entry = inventory::iter::<crate::ops::OpsMcpEntry>().find(|e| e.mcp_name == tool_name);
@@ -914,9 +914,13 @@ impl ServerHandler for ReinServer {
             .clone()
             .map(serde_json::Value::Object)
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-        let runtime = std::sync::Arc::new(crate::ops::OpsRuntime::for_mcp(std::sync::Arc::new(
-            self.config.clone(),
-        )));
+        // The peer info is absent when the transport skipped the initialize
+        // handshake; the call then simply carries no client label.
+        let client_label = client_label_from_peer(context.peer.peer_info().as_deref());
+        let runtime = std::sync::Arc::new(
+            crate::ops::OpsRuntime::for_mcp(std::sync::Arc::new(self.config.clone()))
+                .with_client_label(client_label),
+        );
         // Propagate the server-level compact flag so the macro-emitted MCP
         // output branch renders IntoMarkdown when compact is set.
         runtime.set_compact(self.compact());
@@ -935,6 +939,11 @@ impl ServerHandler for ReinServer {
             .find(|e| e.mcp_name == name)
             .map(inventory_entry_to_tool)
     }
+}
+
+/// The agent label for an MCP client, from the name it gave in `initialize`.
+fn client_label_from_peer(info: Option<&rmcp::model::ClientInfo>) -> Option<String> {
+    crate::extract::hooks::parsing::normalize_agent_label(&info?.client_info.name)
 }
 
 /// Convert an `OpsMcpEntry` into the `rmcp::model::Tool` that `list_tools`
@@ -1615,6 +1624,24 @@ pub(crate) fn http_request_needs_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_label_comes_from_the_initialize_client_name() {
+        let info = rmcp::model::ClientInfo::new(
+            rmcp::model::ClientCapabilities::default(),
+            rmcp::model::Implementation::new("Claude Desktop", "1.0.0"),
+        );
+        assert_eq!(
+            client_label_from_peer(Some(&info)).as_deref(),
+            Some("claude-desktop")
+        );
+        let blank = rmcp::model::ClientInfo::new(
+            rmcp::model::ClientCapabilities::default(),
+            rmcp::model::Implementation::new("  ", "1.0.0"),
+        );
+        assert_eq!(client_label_from_peer(Some(&blank)), None);
+        assert_eq!(client_label_from_peer(None), None);
+    }
 
     #[test]
     fn constant_time_eq_matches_proxy_digest_style() {

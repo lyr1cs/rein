@@ -179,6 +179,32 @@ pub fn runtime_label_is_codex(label: &str) -> bool {
     }
 }
 
+const MAX_AGENT_LABEL_CHARS: usize = 64;
+
+/// Reduce a free-form client name to an agent label: lowercase, whitespace
+/// runs become `-`, only `[a-z0-9._:@-]` is kept, at most 64 characters,
+/// no `-` at either end. `None` when nothing is left.
+pub fn normalize_agent_label(raw: &str) -> Option<String> {
+    let label: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_lowercase()
+        .chars()
+        .filter(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | ':' | '@' | '-')
+        })
+        .take(MAX_AGENT_LABEL_CHARS)
+        .collect();
+    // A dash left at either end stood next to characters that were dropped.
+    let label = label.trim_matches('-');
+    if label.is_empty() {
+        None
+    } else {
+        Some(label.to_string())
+    }
+}
+
 pub fn runtime_agent_label() -> String {
     if let Ok(label) = std::env::var("REIN_AGENT_LABEL") {
         let trimmed = label.trim();
@@ -662,6 +688,41 @@ mod tests {
     };
     use std::io::Write;
     use tempfile::tempdir;
+
+    #[test]
+    fn normalize_agent_label_cleans_client_names() {
+        use super::normalize_agent_label;
+        assert_eq!(
+            normalize_agent_label("Claude Desktop").as_deref(),
+            Some("claude-desktop")
+        );
+        assert_eq!(
+            normalize_agent_label("  claude-code ").as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(
+            normalize_agent_label("codex:default@019f").as_deref(),
+            Some("codex:default@019f")
+        );
+        assert_eq!(
+            normalize_agent_label("weird/name!").as_deref(),
+            Some("weirdname")
+        );
+        assert_eq!(normalize_agent_label("   "), None);
+    }
+
+    #[test]
+    fn normalize_agent_label_collapses_whitespace_and_caps_length() {
+        use super::normalize_agent_label;
+        assert_eq!(
+            normalize_agent_label("My \t\n Client  v2").as_deref(),
+            Some("my-client-v2")
+        );
+        assert_eq!(normalize_agent_label("客户端 !/"), None);
+        assert_eq!(normalize_agent_label("Éditeur").as_deref(), Some("diteur"));
+        let long = normalize_agent_label(&"Ab".repeat(100)).unwrap();
+        assert_eq!(long, "ab".repeat(32));
+    }
 
     #[test]
     fn redact_masks_assignment_and_bearer_values() {
