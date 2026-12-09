@@ -1711,6 +1711,16 @@ mod tests {
         store.apply_evolution(new_id, new_content, None).unwrap();
 
         assert_eq!(store.get(&old_id).unwrap().content, old_content);
+        // The refine branch did run for this row: it asked for a resummerize.
+        let flagged: i64 = store
+            .conn()
+            .query_row(
+                "SELECT needs_resummerize FROM memories WHERE id = ?1",
+                rusqlite::params![&old_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flagged, 1);
         assert!(contributors(&store, &old_id).is_empty());
     }
 

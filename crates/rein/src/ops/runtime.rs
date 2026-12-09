@@ -41,6 +41,10 @@ pub struct OpsRuntime {
     /// that arrive over HTTP: that server serves many projects from one
     /// directory, so its own directory says nothing about the caller.
     pub(crate) project_from_cwd: bool,
+    /// Stands in for the label of the process environment
+    /// (`runtime_agent_label`) when set. Tests set it so they need not touch
+    /// environment variables; production runtimes leave it `None`.
+    pub(crate) runtime_label: Option<String>,
 }
 
 impl OpsRuntime {
@@ -53,6 +57,7 @@ impl OpsRuntime {
             compact: AtomicBool::new(false),
             client_label: None,
             project_from_cwd: true,
+            runtime_label: None,
         }
     }
 
@@ -65,6 +70,7 @@ impl OpsRuntime {
             compact: AtomicBool::new(false),
             client_label: None,
             project_from_cwd: true,
+            runtime_label: None,
         }
     }
 
@@ -77,6 +83,7 @@ impl OpsRuntime {
             compact: AtomicBool::new(false),
             client_label: None,
             project_from_cwd: false,
+            runtime_label: None,
         }
     }
 
@@ -90,6 +97,13 @@ impl OpsRuntime {
     /// directory of this process.
     pub fn with_project_from_cwd(mut self, value: bool) -> Self {
         self.project_from_cwd = value;
+        self
+    }
+
+    /// Use `label` in place of the label of the process environment.
+    #[cfg(test)]
+    pub(crate) fn with_runtime_label(mut self, label: &str) -> Self {
+        self.runtime_label = Some(label.to_string());
         self
     }
 

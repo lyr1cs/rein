@@ -66,6 +66,18 @@ impl OpsRuntime {
     /// Who a manual write through this runtime (store, update or ingest) is
     /// recorded for; see [`manual_provenance`].
     pub fn caller_provenance(&self) -> crate::store::provenance::Provenance {
+        match self.runtime_label.as_deref() {
+            Some(label) => self.caller_provenance_with(label),
+            None => {
+                self.caller_provenance_with(&crate::extract::hooks::parsing::runtime_agent_label())
+            }
+        }
+    }
+
+    /// [`Self::caller_provenance`] with the label of the process environment
+    /// passed in, so the rule can be tested without setting that
+    /// environment.
+    fn caller_provenance_with(&self, runtime_label: &str) -> crate::store::provenance::Provenance {
         // The process environment and working directory name the caller
         // only when the caller started this process; an HTTP server's do
         // not (`OpsRuntime::project_from_cwd`).
@@ -80,7 +92,7 @@ impl OpsRuntime {
         manual_provenance(
             self.client_label.as_deref(),
             local_process,
-            &crate::extract::hooks::parsing::runtime_agent_label(),
+            runtime_label,
             detected_project,
         )
     }
@@ -1392,6 +1404,92 @@ mod tests {
             .unwrap();
         assert_eq!(stored_keywords(&runtime, &out.id), vec!["shell"]);
         assert_eq!(contributors(&runtime, &out.id), Vec::new());
+    }
+
+    /// `(agent, origin)` of every row of a memory. The project of a local
+    /// process comes from the working directory of the test run, which the
+    /// test does not control, so it is left out.
+    fn agents_with_origin(runtime: &OpsRuntime, id: &str) -> Vec<(String, String)> {
+        let store = runtime.config().open_store().expect("open store");
+        store
+            .provenance_for(id)
+            .expect("provenance rows")
+            .into_iter()
+            .map(|row| (row.agent, row.origin))
+            .collect()
+    }
+
+    /// The label of the process environment names the caller only when the
+    /// caller started this process. With the label injected, a store and an
+    /// update through a runtime that is not a local process must record
+    /// nobody, whatever the environment of the test run is.
+    #[test]
+    fn store_and_update_over_http_ignore_the_process_label() {
+        let (runtime, _tmp) = labelled_runtime(None);
+        let runtime = runtime
+            .with_project_from_cwd(false)
+            .with_runtime_label("codex");
+        assert!(runtime.caller_provenance().is_empty());
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "Dockerfiles in this team pin base images by digest.".into(),
+                importance: None,
+                keywords: None,
+            })
+            .unwrap();
+        assert_eq!(agents_with_origin(&runtime, &out.id), Vec::new());
+        runtime
+            .update(UpdateParams {
+                id: out.id.clone(),
+                content: "Dockerfiles in this team pin base images by digest, never by tag.".into(),
+                importance: None,
+            })
+            .unwrap();
+        assert_eq!(agents_with_origin(&runtime, &out.id), Vec::new());
+    }
+
+    /// The same calls through a local process record that label as `local`.
+    #[test]
+    fn store_and_update_by_a_local_process_record_the_process_label() {
+        let (runtime, _tmp) = labelled_runtime(None);
+        let runtime = runtime
+            .with_project_from_cwd(true)
+            .with_runtime_label("codex");
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "Makefiles in this team declare every phony target.".into(),
+                importance: None,
+                keywords: None,
+            })
+            .unwrap();
+        let local = |agent: &str| (agent.to_string(), "local".to_string());
+        assert_eq!(agents_with_origin(&runtime, &out.id), vec![local("codex")]);
+
+        let updater = OpsRuntime::for_cli(Arc::new(runtime.config().clone()))
+            .with_runtime_label("Grok-Build@run2");
+        updater
+            .update(UpdateParams {
+                id: out.id.clone(),
+                content: "Makefiles in this team declare every phony target up front.".into(),
+                importance: None,
+            })
+            .unwrap();
+        let mut rows = agents_with_origin(&runtime, &out.id);
+        rows.sort();
+        assert_eq!(rows, vec![local("codex"), local("grok-build")]);
+
+        // A client name still wins over the process label, as `client`.
+        let named = sibling_runtime(&runtime, Some("claude-desktop")).with_runtime_label("codex");
+        assert_eq!(
+            named.caller_provenance().agent.as_deref(),
+            Some("claude-desktop")
+        );
+        assert_eq!(
+            named.caller_provenance().origin,
+            crate::store::provenance::ProvenanceOrigin::Client
+        );
     }
 
     /// A second runtime over the same database as `runtime`.

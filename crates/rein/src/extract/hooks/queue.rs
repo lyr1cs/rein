@@ -3642,7 +3642,7 @@ mod tests {
         .unwrap();
         let job = pending_jobs(&config).remove(0);
         assert_eq!(job.provenance, None);
-        // A hook job does not even write the field.
+        // On disk a hook job carries no contributor list (the field is null).
         let raw = std::fs::read_to_string(queue_path(&config)).unwrap();
         let value: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
         assert!(value["provenance"].is_null());
@@ -3837,17 +3837,20 @@ mod tests {
     fn similar_event_from_another_project_is_queued_through_the_real_path() {
         assert!(crate::extract::similarity(PENDING_TEXT, SIMILAR_TEXT) > 0.94);
         let (config, _tmp) = isolated_config();
+        // The longer text goes first: the shorter one after it is not a
+        // prefix extension, so the similarity rule itself decides.
         assert_eq!(
-            enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
+            enqueue_event(&config, "codex", Some(TEST_PROJECT), SIMILAR_TEXT),
             EnqueueOutcome::Enqueued
         );
-        assert_eq!(
-            enqueue_event(&config, "codex", Some(OTHER_PROJECT), SIMILAR_TEXT),
-            EnqueueOutcome::Enqueued
-        );
-        // Same agent and project: suppressed by the recent-events check.
         assert_eq!(
             enqueue_event(&config, "codex", Some(OTHER_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        // The same shorter text from the first project is not byte-identical
+        // to anything that project sent, only similar: still suppressed.
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
             EnqueueOutcome::SuppressedDuplicate
         );
         assert_eq!(

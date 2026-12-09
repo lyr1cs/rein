@@ -5582,6 +5582,209 @@ enabled = true
         assert!(store.provenance_for(&replacement_id).unwrap().is_empty());
     }
 
+    /// The Supersede outcome of a real store: the old memory is outside
+    /// the dedup time window, so the new one replaces it and must carry
+    /// the old contributor.
+    #[test]
+    fn store_that_supersedes_carries_the_old_contributor_to_the_new_memory() {
+        let store = SqliteStore::in_memory().unwrap();
+        let old = test_memory_with_content(
+            "rust",
+            "ownership rules",
+            "Rust ownership rules are fundamental to memory safety in systems programming",
+            Importance::High,
+        );
+        let old_id = store
+            .store_with_dedup_from(old, 0.85, 7, &who("codex", Some("github.com/acme/app")))
+            .unwrap();
+        let old_date = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+        store
+            .conn
+            .execute(
+                "UPDATE memories SET created_at = ?1 WHERE id = ?2",
+                rusqlite::params![old_date, old_id],
+            )
+            .unwrap();
+
+        let new = test_memory_with_content(
+            "rust",
+            "ownership rules updated",
+            "Rust ownership rules are fundamental to memory safety in Rust systems programming",
+            Importance::High,
+        );
+        let new_id = store
+            .store_with_dedup_from(
+                new,
+                0.85,
+                7,
+                &who("claude-code", Some("github.com/acme/lib")),
+            )
+            .unwrap();
+
+        assert_ne!(new_id, old_id);
+        assert_eq!(
+            store.get(&old_id).unwrap().superseded_by.as_deref(),
+            Some(new_id.as_str()),
+            "the store took the Supersede path"
+        );
+        assert_eq!(
+            contributors(&store, &new_id),
+            vec![
+                pair("claude-code", "github.com/acme/lib"),
+                pair("codex", "github.com/acme/app")
+            ]
+        );
+        assert_eq!(
+            contributors(&store, &old_id),
+            vec![pair("codex", "github.com/acme/app")]
+        );
+    }
+
+    /// The MergeIntoMany outcome of a real store: several live memories
+    /// exceed the threshold, one wins, the others are folded into it, and
+    /// the incoming text is merged into the winner. The winner must end up
+    /// with every loser's contributor and the incoming one.
+    #[test]
+    fn store_that_folds_several_duplicates_carries_every_contributor_to_the_winner() {
+        let store = SqliteStore::in_memory().unwrap();
+        // Identical content, stored without dedup, so all three clear the
+        // threshold (FTS matches with implicit AND on every token).
+        let shared = "deploys docker compose healthchecks restart";
+        let mut seeded = Vec::new();
+        for (agent, project) in [("codex", "app"), ("claude-code", "lib"), ("cursor", "ops")] {
+            let id = store
+                .store(test_memory_with_content(
+                    "deploys",
+                    "deploys summary",
+                    shared,
+                    Importance::High,
+                ))
+                .unwrap();
+            store
+                .record_provenance(&id, &who(agent, Some(project)))
+                .unwrap();
+            seeded.push(id);
+        }
+
+        let incoming =
+            test_memory_with_content("deploys", "deploys summary", shared, Importance::High);
+        let result_id = store
+            .store_with_dedup_from(incoming, 0.85, 7, &who("grok-build", Some("infra")))
+            .unwrap();
+
+        assert!(
+            seeded.contains(&result_id),
+            "the write resolved to a winner"
+        );
+        let losers: Vec<&String> = seeded.iter().filter(|id| **id != result_id).collect();
+        assert_eq!(losers.len(), 2);
+        for loser in &losers {
+            assert_eq!(
+                store.get(loser).unwrap().superseded_by.as_deref(),
+                Some(result_id.as_str()),
+                "the store took the MergeIntoMany path"
+            );
+            // A loser keeps its own single row.
+            assert_eq!(contributors(&store, loser).len(), 1);
+        }
+        assert_eq!(
+            contributors(&store, &result_id),
+            vec![
+                pair("claude-code", "lib"),
+                pair("codex", "app"),
+                pair("cursor", "ops"),
+                pair("grok-build", "infra"),
+            ]
+        );
+    }
+
+    #[test]
+    fn n_merge_carries_the_losers_contributors_to_the_winner() {
+        let store = SqliteStore::in_memory().unwrap();
+        let winner = store
+            .store(test_memory("k", "winner", Importance::High))
+            .unwrap();
+        let first = store
+            .store(test_memory("k", "first loser", Importance::High))
+            .unwrap();
+        let second = store
+            .store(test_memory("k", "second loser", Importance::High))
+            .unwrap();
+        store
+            .record_provenance(&winner, &who("codex", Some("app")))
+            .unwrap();
+        store
+            .record_provenance(&first, &who("claude-code", Some("lib")))
+            .unwrap();
+        store
+            .record_provenance(&second, &who("cursor", None))
+            .unwrap();
+        store
+            .record_provenance(&second, &who("codex", Some("app")))
+            .unwrap();
+
+        let folded = store
+            .apply_n_merge(&winner, &[first.clone(), second.clone()])
+            .unwrap();
+        assert_eq!(folded, 2);
+
+        assert_eq!(
+            contributors(&store, &winner),
+            vec![
+                pair("claude-code", "lib"),
+                pair("codex", "app"),
+                pair("cursor", "")
+            ]
+        );
+        assert_eq!(
+            contributors(&store, &first),
+            vec![pair("claude-code", "lib")]
+        );
+    }
+
+    /// The contributor is written in the transaction of the memory write:
+    /// when that write fails, the memory is not stored either.
+    #[test]
+    fn failed_provenance_write_rolls_back_the_memory_write() {
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .conn
+            .execute_batch("ALTER TABLE memory_provenance RENAME TO memory_provenance_away")
+            .unwrap();
+        let memory = || {
+            test_memory_with_content(
+                "rust",
+                "ownership rules",
+                "Rust ownership rules are fundamental to memory safety",
+                Importance::High,
+            )
+        };
+
+        let result = store.store_with_dedup_from(memory(), 0.85, 7, &who("codex", Some("app")));
+
+        assert!(result.is_err(), "the provenance write must fail the store");
+        assert!(store.conn.is_autocommit(), "the transaction was closed");
+        let count = |table: &str| -> i64 {
+            store
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("memories"), 0, "no memory row survives");
+        assert_eq!(count("memory_provenance_away"), 0);
+
+        // With the table back the same store succeeds and records the row.
+        store
+            .conn
+            .execute_batch("ALTER TABLE memory_provenance_away RENAME TO memory_provenance")
+            .unwrap();
+        let id = store
+            .store_with_dedup_from(memory(), 0.85, 7, &who("codex", Some("app")))
+            .unwrap();
+        assert_eq!(count("memories"), 1);
+        assert_eq!(contributors(&store, &id), vec![pair("codex", "app")]);
+    }
+
     #[test]
     fn test_list_canonical_memories_filters_superseded() {
         let store = SqliteStore::in_memory().unwrap();
