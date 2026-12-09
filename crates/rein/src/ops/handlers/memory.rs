@@ -845,10 +845,15 @@ impl OpsRuntime {
         {
             keywords.push(format!("{}{label}", project::AGENT_KEYWORD_PREFIX));
         }
-        let detected = std::env::current_dir()
-            .ok()
-            .and_then(|dir| project::detect_project(&dir));
-        project::push_project_keyword(&mut keywords, detected.as_deref());
+        // The working directory names the caller's project only when the
+        // caller started this process there; an HTTP server's directory
+        // does not (`OpsRuntime::project_from_cwd`).
+        if self.project_from_cwd {
+            let detected = std::env::current_dir()
+                .ok()
+                .and_then(|dir| project::detect_project(&dir));
+            project::push_project_keyword(&mut keywords, detected.as_deref());
+        }
         let memory = crate::ops::build_memory(
             &self.config,
             params.topic,
@@ -1308,6 +1313,55 @@ mod tests {
         // The project comes from the process working directory, which a
         // test does not control: only its count is asserted.
         assert!(with_prefix(&keywords, "project:").len() <= 1);
+    }
+
+    #[test]
+    fn manual_store_without_the_cwd_flag_adds_no_project_keyword() {
+        let (runtime, _tmp) = labelled_runtime(Some("claude-desktop"));
+        let runtime = runtime.with_project_from_cwd(false);
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "Shell scripts in this team are checked with shellcheck in CI.".into(),
+                importance: None,
+                keywords: Some(vec!["shell".into()]),
+            })
+            .unwrap();
+        let keywords = stored_keywords(&runtime, &out.id);
+        assert_eq!(with_prefix(&keywords, "project:"), Vec::<&str>::new());
+        assert_eq!(
+            with_prefix(&keywords, "agent:"),
+            vec!["agent:claude-desktop"]
+        );
+    }
+
+    #[test]
+    fn manual_store_with_the_cwd_flag_adds_at_most_one_project_keyword() {
+        let (runtime, _tmp) = labelled_runtime(None);
+        let runtime = runtime.with_project_from_cwd(true);
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "Markdown files in this team wrap at eighty columns.".into(),
+                importance: None,
+                keywords: None,
+            })
+            .unwrap();
+        let keywords = stored_keywords(&runtime, &out.id);
+        assert!(with_prefix(&keywords, "project:").len() <= 1);
+    }
+
+    #[test]
+    fn only_the_rest_surface_starts_without_the_cwd_project() {
+        let config = Arc::new(crate::config::ReinConfig::default());
+        assert!(OpsRuntime::for_cli(config.clone()).project_from_cwd);
+        assert!(OpsRuntime::for_mcp(config.clone()).project_from_cwd);
+        assert!(!OpsRuntime::for_rest(config.clone()).project_from_cwd);
+        assert!(
+            OpsRuntime::for_rest(config)
+                .with_project_from_cwd(true)
+                .project_from_cwd
+        );
     }
 
     #[test]

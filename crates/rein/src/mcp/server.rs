@@ -919,7 +919,8 @@ impl ServerHandler for ReinServer {
         let client_label = client_label_from_peer(context.peer.peer_info().as_deref());
         let runtime = std::sync::Arc::new(
             crate::ops::OpsRuntime::for_mcp(std::sync::Arc::new(self.config.clone()))
-                .with_client_label(client_label),
+                .with_client_label(client_label)
+                .with_project_from_cwd(project_from_cwd_for(&context.extensions)),
         );
         // Propagate the server-level compact flag so the macro-emitted MCP
         // output branch renders IntoMarkdown when compact is set.
@@ -944,6 +945,15 @@ impl ServerHandler for ReinServer {
 /// The agent label for an MCP client, from the name it gave in `initialize`.
 fn client_label_from_peer(info: Option<&rmcp::model::ClientInfo>) -> Option<String> {
     crate::extract::hooks::parsing::normalize_agent_label(&info?.client_info.name)
+}
+
+/// Whether a tool call may take its project from this server's working
+/// directory. rmcp's streamable HTTP transport attaches the HTTP request
+/// head to every request it delivers; a stdio call carries none. An HTTP
+/// server serves many projects from one directory, so only a call without
+/// the request head may use it.
+fn project_from_cwd_for(extensions: &rmcp::model::Extensions) -> bool {
+    extensions.get::<hyper::http::request::Parts>().is_none()
 }
 
 /// Convert an `OpsMcpEntry` into the `rmcp::model::Tool` that `list_tools`
@@ -1624,6 +1634,18 @@ pub(crate) fn http_request_needs_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_that_arrived_over_http_does_not_use_the_server_directory() {
+        let mut extensions = rmcp::model::Extensions::new();
+        assert!(project_from_cwd_for(&extensions));
+        // An unrelated extension does not mark the call as HTTP.
+        extensions.insert(7u32);
+        assert!(project_from_cwd_for(&extensions));
+        let (parts, ()) = hyper::http::Request::new(()).into_parts();
+        extensions.insert(parts);
+        assert!(!project_from_cwd_for(&extensions));
+    }
 
     #[test]
     fn client_label_comes_from_the_initialize_client_name() {

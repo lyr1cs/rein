@@ -35,6 +35,12 @@ pub struct OpsRuntime {
     /// `initialize` handshake. `None` on the CLI and REST surfaces and when
     /// the client is not known.
     pub(crate) client_label: Option<String>,
+    /// Whether a manual store may take its project from this process's
+    /// working directory. True on the CLI and for a stdio MCP server, which
+    /// the client starts inside the project. False on REST and for MCP calls
+    /// that arrive over HTTP: that server serves many projects from one
+    /// directory, so its own directory says nothing about the caller.
+    pub(crate) project_from_cwd: bool,
 }
 
 impl OpsRuntime {
@@ -46,6 +52,7 @@ impl OpsRuntime {
             dry_run: AtomicBool::new(false),
             compact: AtomicBool::new(false),
             client_label: None,
+            project_from_cwd: true,
         }
     }
 
@@ -57,6 +64,7 @@ impl OpsRuntime {
             dry_run: AtomicBool::new(false),
             compact: AtomicBool::new(false),
             client_label: None,
+            project_from_cwd: true,
         }
     }
 
@@ -68,12 +76,20 @@ impl OpsRuntime {
             dry_run: AtomicBool::new(false),
             compact: AtomicBool::new(false),
             client_label: None,
+            project_from_cwd: false,
         }
     }
 
     /// Record which MCP client this runtime serves.
     pub fn with_client_label(mut self, label: Option<String>) -> Self {
         self.client_label = label;
+        self
+    }
+
+    /// Override whether manual stores take their project from the working
+    /// directory of this process.
+    pub fn with_project_from_cwd(mut self, value: bool) -> Self {
+        self.project_from_cwd = value;
         self
     }
 
