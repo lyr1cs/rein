@@ -1,0 +1,411 @@
+//! HTTP client for the hub's push endpoint.
+//!
+//! One request: `POST {hub_url}/api/sync/push` with the device's bearer
+//! token. The hub URL is checked against the URL policy before a client
+//! exists, so nothing is ever sent to an address the policy refuses.
+//!
+//! Errors are bare variants on purpose: the text of a transport or parse
+//! error can quote the URL or what the hub sent, and neither belongs in a
+//! log line or an error message.
+
+use crate::hub::protocol::{PushRequest, PushResponse, HUB_PROTOCOL_VERSION};
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use std::net::IpAddr;
+use std::time::Duration;
+
+/// Path of the push endpoint below the hub URL.
+pub const PUSH_PATH: &str = "/api/sync/push";
+
+/// Why a push request did not produce an answer to act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushError {
+    /// The hub URL or the token cannot be used; no request was made.
+    Config,
+    /// The hub refused the token (HTTP 401 or 403), or there is none.
+    Unauthorized,
+    /// No usable answer: transport failure, timeout, HTTP 408, 429 or 5xx.
+    Unreachable,
+    /// A 2xx answer whose body is not a push response of this protocol.
+    Protocol,
+    /// Any other non-2xx status.
+    Status(u16),
+}
+
+/// How the client connects. [`Transport::default`] is what a real push
+/// uses; tests shorten the timeouts and switch the proxies off.
+#[derive(Debug, Clone, Copy)]
+pub struct Transport {
+    pub connect_timeout: Duration,
+    pub timeout: Duration,
+    /// Whether the system and environment proxy settings apply.
+    pub use_proxy: bool,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(5),
+            timeout: Duration::from_secs(30),
+            use_proxy: true,
+        }
+    }
+}
+
+/// The push endpoint for a hub URL, or `Config` when the policy refuses the
+/// URL: `https://` is allowed; `http://` only for a loopback host or with
+/// `allow_http`; a URL with credentials, a query or a fragment is refused.
+pub fn endpoint(hub_url: &str, allow_http: bool) -> Result<reqwest::Url, PushError> {
+    let mut url = reqwest::Url::parse(hub_url.trim()).map_err(|_| PushError::Config)?;
+    let host = url.host_str().unwrap_or("");
+    if host.is_empty()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(PushError::Config);
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_http || is_loopback_host(host) => {}
+        _ => return Err(PushError::Config),
+    }
+    let path = format!("{}{PUSH_PATH}", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    Ok(url)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    // The parsed host, never a prefix of the URL text: `127.0.0.1.evil.example`
+    // is a domain name. An IPv6 host comes in brackets.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+pub struct HubClient {
+    http: reqwest::Client,
+    endpoint: reqwest::Url,
+    authorization: HeaderValue,
+}
+
+impl HubClient {
+    /// A client for `hub_url` with the default timeouts (connect 5 s, total
+    /// 30 s). Fails with `Config` when the URL policy refuses the URL, with
+    /// `Unauthorized` when the token is empty.
+    pub fn new(hub_url: &str, token: &str, allow_http: bool) -> Result<Self, PushError> {
+        Self::with_transport(hub_url, token, allow_http, Transport::default())
+    }
+
+    pub fn with_transport(
+        hub_url: &str,
+        token: &str,
+        allow_http: bool,
+        transport: Transport,
+    ) -> Result<Self, PushError> {
+        let endpoint = endpoint(hub_url, allow_http)?;
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(PushError::Unauthorized);
+        }
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| PushError::Config)?;
+        authorization.set_sensitive(true);
+        // A redirect is never followed: it would carry the body to an
+        // address the URL policy has not seen.
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(transport.connect_timeout)
+            .timeout(transport.timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        if !transport.use_proxy {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().map_err(|_| PushError::Config)?;
+        Ok(Self {
+            http,
+            endpoint,
+            authorization,
+        })
+    }
+
+    /// Short timeouts and no proxy: the only client a test may send with.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        hub_url: &str,
+        token: &str,
+        allow_http: bool,
+    ) -> Result<Self, PushError> {
+        Self::with_transport(hub_url, token, allow_http, Transport::for_test())
+    }
+
+    pub async fn push(&self, request: &PushRequest) -> Result<PushResponse, PushError> {
+        let body = serde_json::to_vec(request).map_err(|_| PushError::Protocol)?;
+        self.push_body(body).await
+    }
+
+    /// Sends an already serialized [`PushRequest`].
+    pub(crate) async fn push_body(&self, body: Vec<u8>) -> Result<PushResponse, PushError> {
+        let response = self
+            .http
+            .post(self.endpoint.clone())
+            .header(AUTHORIZATION, self.authorization.clone())
+            .header("x-rein-action", "1")
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| PushError::Unreachable)?;
+        let status = response.status().as_u16();
+        match status {
+            200..=299 => {}
+            401 | 403 => return Err(PushError::Unauthorized),
+            408 | 429 | 500..=599 => return Err(PushError::Unreachable),
+            other => return Err(PushError::Status(other)),
+        }
+        let bytes = response.bytes().await.map_err(|_| PushError::Unreachable)?;
+        let answer: PushResponse =
+            serde_json::from_slice(&bytes).map_err(|_| PushError::Protocol)?;
+        if answer.protocol != HUB_PROTOCOL_VERSION {
+            return Err(PushError::Protocol);
+        }
+        Ok(answer)
+    }
+}
+
+#[cfg(test)]
+impl Transport {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(2),
+            timeout: Duration::from_secs(5),
+            use_proxy: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::protocol::{PushItem, PushStatus};
+    use crate::stub_http::StubServer;
+
+    const TOKEN: &str = "test-hub-token-3f2a";
+
+    fn request() -> PushRequest {
+        PushRequest {
+            protocol: HUB_PROTOCOL_VERSION,
+            items: vec![
+                PushItem::Withdraw {
+                    origin_id: "m1".into(),
+                    rev: 7,
+                },
+                PushItem::Forget {
+                    origin_id: "m2".into(),
+                    rev: 8,
+                },
+            ],
+        }
+    }
+
+    const OK_BODY: &str = r#"{"protocol":1,"results":[
+        {"origin_id":"m1","status":"removed"},
+        {"origin_id":"m2","status":"rejected","reason":"a reason this build does not know"}]}"#;
+
+    async fn push_to(stub: &StubServer) -> Result<PushResponse, PushError> {
+        HubClient::for_test(&stub.url, TOKEN, false)
+            .expect("a loopback http URL is allowed")
+            .push(&request())
+            .await
+    }
+
+    #[test]
+    fn url_policy() {
+        let ok = |url: &str, allow_http: bool| endpoint(url, allow_http).map(|u| u.to_string());
+        assert_eq!(
+            ok("https://hub.example", false).as_deref(),
+            Ok("https://hub.example/api/sync/push")
+        );
+        assert_eq!(
+            ok("https://hub.example/base/", false).as_deref(),
+            Ok("https://hub.example/base/api/sync/push"),
+            "a base path is kept, without a doubled slash"
+        );
+        assert_eq!(
+            ok("  https://hub.example:8443  ", false).as_deref(),
+            Ok("https://hub.example:8443/api/sync/push")
+        );
+        for loopback in [
+            "http://127.0.0.1:8080",
+            "http://127.9.9.9",
+            "http://localhost:3000",
+            "http://LOCALHOST",
+            "http://[::1]:9",
+        ] {
+            assert!(endpoint(loopback, false).is_ok(), "{loopback}");
+        }
+        for refused in [
+            "http://hub.example",
+            "http://192.168.1.10:8080",
+            "http://127.0.0.1.evil.example",
+            "http://localhost.evil.example",
+            "http://[::2]",
+        ] {
+            assert_eq!(
+                endpoint(refused, false),
+                Err(PushError::Config),
+                "{refused}"
+            );
+            assert!(endpoint(refused, true).is_ok(), "{refused} with allow_http");
+        }
+        for never in [
+            "",
+            "hub.example",
+            "ftp://hub.example",
+            "file:///tmp/x",
+            "https://",
+            "https://user:pw@hub.example",
+            "https://hub.example/?a=1",
+            "https://hub.example/#frag",
+        ] {
+            assert_eq!(endpoint(never, true), Err(PushError::Config), "{never:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_is_only_built_for_an_allowed_url_and_a_usable_token() {
+        assert!(HubClient::new("https://hub.example", TOKEN, false).is_ok());
+        assert!(matches!(
+            HubClient::new("http://hub.example", TOKEN, false),
+            Err(PushError::Config)
+        ));
+        // Built, never used: with `allow_http` the policy lets it through.
+        assert!(HubClient::new("http://hub.example", TOKEN, true).is_ok());
+        assert!(matches!(
+            HubClient::new("https://hub.example", "  ", false),
+            Err(PushError::Unauthorized)
+        ));
+        assert!(matches!(
+            HubClient::new("https://hub.example", "line\nbreak", false),
+            Err(PushError::Config)
+        ));
+    }
+
+    #[test]
+    fn default_timeouts_are_five_and_thirty_seconds() {
+        let t = Transport::default();
+        assert_eq!(t.connect_timeout, Duration::from_secs(5));
+        assert_eq!(t.timeout, Duration::from_secs(30));
+        assert!(t.use_proxy);
+        assert!(!Transport::for_test().use_proxy);
+    }
+
+    #[tokio::test]
+    async fn a_push_carries_the_headers_and_parses_the_answer() {
+        let stub = StubServer::start_with(|_| (200, OK_BODY.to_string()));
+        let answer = push_to(&stub).await.expect("a parsed answer");
+        assert_eq!(answer.protocol, 1);
+        assert_eq!(answer.results.len(), 2);
+        assert_eq!(answer.results[0].origin_id, "m1");
+        assert!(answer.results[0].status == PushStatus::Removed);
+        assert!(answer.results[1].status == PushStatus::Rejected);
+        assert!(answer.results[1].reason == Some(crate::hub::protocol::RejectReason::Other));
+
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/api/sync/push");
+        assert_eq!(
+            seen[0].header("authorization"),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+        assert_eq!(seen[0].header("x-rein-action"), Some("1"));
+        assert_eq!(seen[0].header("content-type"), Some("application/json"));
+        let body = seen[0].json();
+        assert_eq!(body["protocol"], 1);
+        assert_eq!(body["items"][0]["op"], "withdraw");
+        assert_eq!(body["items"][0]["origin_id"], "m1");
+        assert_eq!(body["items"][0]["rev"], 7);
+        assert_eq!(body["items"][1]["op"], "forget");
+    }
+
+    #[tokio::test]
+    async fn statuses_map_to_errors() {
+        for (status, expected) in [
+            (401, PushError::Unauthorized),
+            (403, PushError::Unauthorized),
+            (408, PushError::Unreachable),
+            (429, PushError::Unreachable),
+            (500, PushError::Unreachable),
+            (503, PushError::Unreachable),
+            (400, PushError::Status(400)),
+            (404, PushError::Status(404)),
+            (413, PushError::Status(413)),
+        ] {
+            // The body is a valid answer: only the status decides.
+            let stub = StubServer::start_with(move |_| (status, OK_BODY.to_string()));
+            assert_eq!(push_to(&stub).await.err(), Some(expected), "HTTP {status}");
+            assert_eq!(stub.requests().len(), 1, "HTTP {status}: no retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_status_is_reported_as_it_is() {
+        // The stub cannot send a Location header, so this does not show
+        // that a redirect is not followed; only that a 3xx is a `Status`.
+        let stub = StubServer::start_with(|_| (307, String::new()));
+        assert_eq!(push_to(&stub).await.err(), Some(PushError::Status(307)));
+        assert_eq!(stub.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_this_protocol_is_a_protocol_error() {
+        for body in [
+            "<html>gateway</html>",
+            "",
+            r#"{"results":[]}"#,
+            r#"{"protocol":2,"results":[]}"#,
+            r#"{"protocol":1,"results":[{"origin_id":"m1","status":"teleported"}]}"#,
+        ] {
+            let stub = StubServer::start_with(move |_| (200, body.to_string()));
+            assert_eq!(
+                push_to(&stub).await.err(),
+                Some(PushError::Protocol),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let client = HubClient::for_test(&url, TOKEN, false).unwrap();
+        assert_eq!(
+            client.push(&request()).await.err(),
+            Some(PushError::Unreachable)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_hub_times_out_as_unreachable() {
+        let stub = StubServer::start_with(|_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            (200, OK_BODY.to_string())
+        });
+        let transport = Transport {
+            connect_timeout: Duration::from_millis(500),
+            timeout: Duration::from_millis(200),
+            use_proxy: false,
+        };
+        let client = HubClient::with_transport(&stub.url, TOKEN, false, transport).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            client.push(&request()).await.err(),
+            Some(PushError::Unreachable)
+        );
+        assert!(started.elapsed() < Duration::from_millis(1200));
+    }
+}

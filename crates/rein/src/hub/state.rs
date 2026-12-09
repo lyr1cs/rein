@@ -12,6 +12,11 @@ use rusqlite::{Connection, OptionalExtension};
 
 pub const KEY_ENABLED: &str = "enabled";
 pub const KEY_REV: &str = "rev";
+pub const KEY_HUB_URL: &str = "hub_url";
+pub const KEY_ALLOW_HTTP: &str = "allow_http";
+pub const KEY_DB_PATH: &str = "db_path";
+pub const KEY_LAST_PUSH_AT: &str = "last_push_at";
+pub const KEY_LAST_PUSH_RESULT: &str = "last_push_result";
 
 /// The value stored under `key`, or `None` when there is no such row.
 pub fn get(conn: &Connection, key: &str) -> ReinResult<Option<String>> {

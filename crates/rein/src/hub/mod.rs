@@ -9,11 +9,13 @@
 //! `rein sync`, `src/sync/` and `[sync]` are the Supermemory integration and
 //! have nothing to do with this module.
 
+pub mod client;
 pub mod outbox;
 // The wire types are kept exactly as the protocol states them; an item is
 // built once and serialized, so the variant sizes do not matter.
 #[allow(clippy::large_enum_variant)]
 pub mod protocol;
+pub mod push;
 pub mod state;
 
 #[cfg(test)]

@@ -312,16 +312,77 @@ pub fn pending(store: &SqliteStore, limit: usize) -> ReinResult<Vec<Pending>> {
          ORDER BY seq, memory_id LIMIT ?1",
     )?;
     let rows = stmt
-        .query_map(rusqlite::params![limit], |row| {
-            Ok(Pending {
-                memory_id: row.get(0)?,
-                seq: row.get(1)?,
-                forgotten: row.get::<_, i64>(2)? != 0,
-                supersedes: parse_ids(&row.get::<_, String>(3)?),
-            })
-        })?
+        .query_map(rusqlite::params![limit], read_pending)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pending> {
+    Ok(Pending {
+        memory_id: row.get(0)?,
+        seq: row.get(1)?,
+        forgotten: row.get::<_, i64>(2)? != 0,
+        supersedes: parse_ids(&row.get::<_, String>(3)?),
+    })
+}
+
+/// One page of a walk over the outbox: up to `limit` rows in `seq,
+/// memory_id` order that come after `after` and whose `seq` is at most
+/// `max_seq`. A push reads `max_seq` once before it starts, so an entry
+/// marked again or moved to the tail while it runs is not met twice.
+pub fn pending_after(
+    store: &SqliteStore,
+    after: Option<(i64, &str)>,
+    max_seq: i64,
+    limit: usize,
+) -> ReinResult<Vec<Pending>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let (after_seq, after_id) = match after {
+        Some((seq, id)) => (Some(seq), id),
+        None => (None, ""),
+    };
+    let mut stmt = store.conn().prepare(
+        "SELECT memory_id, seq, forgotten, supersedes FROM hub_outbox
+          WHERE seq <= ?1
+            AND (?2 IS NULL OR seq > ?2 OR (seq = ?2 AND memory_id > ?3))
+          ORDER BY seq, memory_id LIMIT ?4",
+    )?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![max_seq, after_seq, after_id, limit],
+            read_pending,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The outbox row of one memory id, if it has one.
+pub fn pending_entry(store: &SqliteStore, memory_id: &str) -> ReinResult<Option<Pending>> {
+    Ok(store
+        .conn()
+        .query_row(
+            "SELECT memory_id, seq, forgotten, supersedes FROM hub_outbox WHERE memory_id = ?1",
+            rusqlite::params![memory_id],
+            read_pending,
+        )
+        .optional()?)
+}
+
+/// The largest `seq` in the outbox, 0 when it is empty.
+pub fn max_seq(store: &SqliteStore) -> ReinResult<i64> {
+    Ok(store
+        .conn()
+        .query_row("SELECT COALESCE(MAX(seq), 0) FROM hub_outbox", [], |row| {
+            row.get(0)
+        })?)
+}
+
+/// How many rows the outbox holds.
+pub fn pending_count(store: &SqliteStore) -> ReinResult<usize> {
+    let rows: i64 = store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM hub_outbox", [], |row| row.get(0))?;
+    Ok(usize::try_from(rows).unwrap_or(0))
 }
 
 fn load_row(conn: &Connection, memory_id: &str) -> rusqlite::Result<Option<Row>> {
@@ -851,6 +912,57 @@ mod tests {
     }
 
     const LONG: &str = "a long body that is well past the fifty characters kept as the summary";
+
+    #[test]
+    fn the_outbox_is_read_in_pages_up_to_a_bound() {
+        let store = enabled_store();
+        let conn = store.conn();
+        assert_eq!(max_seq(&store).unwrap(), 0);
+        assert_eq!(pending_count(&store).unwrap(), 0);
+        // Two rows share a seq so that the id breaks the tie.
+        for (id, seq) in [("a", 1), ("c", 2), ("b", 2), ("d", 5), ("e", 9)] {
+            conn.execute(
+                "INSERT INTO hub_outbox (memory_id, seq, forgotten, supersedes, enqueued_at)
+                 VALUES (?1, ?2, ?3, '[\"x\"]', 't')",
+                rusqlite::params![id, seq, id == "d"],
+            )
+            .unwrap();
+        }
+        assert_eq!(max_seq(&store).unwrap(), 9);
+        assert_eq!(pending_count(&store).unwrap(), 5);
+        let ids =
+            |rows: Vec<Pending>| -> Vec<String> { rows.into_iter().map(|p| p.memory_id).collect() };
+        assert_eq!(
+            ids(pending_after(&store, None, 9, 10).unwrap()),
+            ["a", "b", "c", "d", "e"]
+        );
+        assert_eq!(
+            ids(pending_after(&store, None, 5, 10).unwrap()),
+            ["a", "b", "c", "d"],
+            "rows above the bound are left out"
+        );
+        let first = pending_after(&store, None, 9, 2).unwrap();
+        assert_eq!(first.len(), 2);
+        let last = first.last().unwrap();
+        assert_eq!((last.memory_id.as_str(), last.seq), ("b", 2));
+        assert_eq!(
+            ids(pending_after(&store, Some((2, "b")), 9, 2).unwrap()),
+            ["c", "d"]
+        );
+        assert_eq!(
+            ids(pending_after(&store, Some((5, "d")), 9, 2).unwrap()),
+            ["e"]
+        );
+        assert!(pending_after(&store, Some((9, "e")), 9, 2)
+            .unwrap()
+            .is_empty());
+
+        let d = pending_entry(&store, "d").unwrap().expect("row d");
+        assert_eq!(d.seq, 5);
+        assert!(d.forgotten);
+        assert_eq!(d.supersedes, ["x"]);
+        assert!(pending_entry(&store, "zz").unwrap().is_none());
+    }
 
     // ── decision table, one test per row ────────────────────────────────
 

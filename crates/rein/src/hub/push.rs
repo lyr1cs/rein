@@ -1,0 +1,1701 @@
+//! The push loop: walks the outbox once, sends what each entry resolves to
+//! and records what the hub answered.
+//!
+//! No database transaction is open while a request is in flight: an entry
+//! is resolved (reads, plus one statement for its `rev`), the request is
+//! sent, and each answered item is then settled in a transaction of its
+//! own. An entry that changes while its request is in flight keeps its
+//! outbox row, because settling deletes by the `seq` that was read.
+
+use crate::config::ReinConfig;
+use crate::hub::client::{self, HubClient, PushError, Transport};
+use crate::hub::outbox::{self, Pending, Resolution};
+use crate::hub::protocol::{PushItem, PushResponse, PushStatus, HUB_PROTOCOL_VERSION};
+use crate::hub::state;
+use crate::store::SqliteStore;
+use crate::types::error::{ReinError, ReinResult};
+
+/// The secret holding the device's bearer token for the hub.
+pub const HUB_TOKEN_SECRET: &str = "REIN_HUB_TOKEN";
+
+/// A request body stays under this size; one larger item is sent alone.
+pub const MAX_REQUEST_BYTES: usize = 512 * 1024;
+
+/// Suffix of the single-flight lock file next to the database.
+pub(crate) const PUSH_LOCK_SUFFIX: &str = ".hub_push.lock";
+
+const PAGE_SIZE: usize = 200;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PushOptions {
+    /// Resolve and count, send nothing, change nothing.
+    pub dry_run: bool,
+    /// Stop after this many items have been sent. Entries that resolve to
+    /// nothing or are deferred do not count.
+    pub max_items: Option<usize>,
+}
+
+/// What one push did.
+///
+/// `upserted`, `withdrawn` and `forgotten` count the items of each kind the
+/// hub accepted (`stored`, `removed` or `stale`); `unchanged` counts the
+/// upserts it answered with `unchanged`; `rejected` the items it refused.
+/// `deferred` is how many entries were left waiting for a successor's
+/// upsert, `remaining` how many rows the outbox holds afterwards. In a dry
+/// run the first three count what would be sent and `unchanged` and
+/// `rejected` stay 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushReport {
+    pub upserted: usize,
+    pub withdrawn: usize,
+    pub forgotten: usize,
+    pub unchanged: usize,
+    pub rejected: usize,
+    pub deferred: usize,
+    pub remaining: usize,
+    /// `ok`, `unauthorized`, `unreachable`, `protocol`, `config`, `busy`,
+    /// `lock_error`, `disabled`, `wrong_database` or `dry_run`.
+    pub result: &'static str,
+}
+
+impl PushReport {
+    fn new(result: &'static str) -> Self {
+        Self {
+            upserted: 0,
+            withdrawn: 0,
+            forgotten: 0,
+            unchanged: 0,
+            rejected: 0,
+            deferred: 0,
+            remaining: 0,
+            result,
+        }
+    }
+}
+
+/// What a test may vary: how the client connects and how many outbox rows
+/// one page reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Settings {
+    pub transport: Transport,
+    pub page_size: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            transport: Transport::default(),
+            page_size: PAGE_SIZE,
+        }
+    }
+}
+
+/// Pushes pending outbox entries to the hub.
+///
+/// Checks, in this order, each ending the push with the named result and
+/// without a request: the switch (`disabled`); that this database is the one
+/// hub sync was enabled for (`wrong_database`; an in-memory database is
+/// exempt); the hub URL (`config`) and the token (`unauthorized`); the
+/// single-flight lock (`busy` when another push holds it, `lock_error` when
+/// it cannot be taken; an in-memory database takes none). A dry run passes
+/// the same checks.
+///
+/// A push that got as far as the URL check records its result and the time
+/// in `hub_state`, except for `busy`, `lock_error` and a dry run. An `Err`
+/// is a local database failure; what was settled before it stays settled.
+///
+/// Sync on purpose. Inside a tokio runtime it must be a multi-thread one
+/// (`block_in_place`).
+pub fn run_push(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    opts: PushOptions,
+) -> ReinResult<PushReport> {
+    run_push_with(store, config, opts, Settings::default())
+}
+
+pub(crate) fn run_push_with(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    opts: PushOptions,
+    settings: Settings,
+) -> ReinResult<PushReport> {
+    let conn = store.conn();
+    if !state::is_enabled(conn) {
+        return Ok(PushReport::new("disabled"));
+    }
+    let remaining = outbox::pending_count(store)?;
+    let ended = |result: &'static str| PushReport {
+        remaining,
+        ..PushReport::new(result)
+    };
+
+    let in_memory = store.db_path().to_str() == Some(":memory:");
+    if !in_memory {
+        let recorded = state::get(conn, state::KEY_DB_PATH)?;
+        let actual = std::fs::canonicalize(store.db_path()).ok();
+        let same = match (recorded, actual) {
+            (Some(recorded), Some(actual)) => std::path::Path::new(&recorded) == actual,
+            _ => false,
+        };
+        if !same {
+            return Ok(ended("wrong_database"));
+        }
+    }
+
+    // The URL before the token: `HubClient` checks them in that order.
+    let hub_url = state::get(conn, state::KEY_HUB_URL)?.unwrap_or_default();
+    let allow_http = state::get(conn, state::KEY_ALLOW_HTTP)?.as_deref() == Some("1");
+    let client = if hub_url.trim().is_empty() {
+        Err(PushError::Config)
+    } else if let Err(refused) = client::endpoint(&hub_url, allow_http) {
+        Err(refused)
+    } else {
+        let token = config.secret(HUB_TOKEN_SECRET).unwrap_or_default();
+        HubClient::with_transport(&hub_url, &token, allow_http, settings.transport)
+    };
+    let client = match client {
+        Ok(client) => client,
+        Err(error) => {
+            let report = ended(result_of(error));
+            if !opts.dry_run {
+                record(store, report.result)?;
+            }
+            return Ok(report);
+        }
+    };
+
+    let _lock = if in_memory {
+        None
+    } else {
+        let path = crate::ops::adaptive::database_lock_path(store.db_path(), PUSH_LOCK_SUFFIX);
+        match crate::ops::adaptive::SingleFlightLock::try_acquire(
+            &path,
+            std::time::SystemTime::now(),
+        ) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return Ok(ended("busy")),
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "hub push lock could not be taken");
+                return Ok(ended("lock_error"));
+            }
+        }
+    };
+
+    let max_items = opts.max_items.unwrap_or(usize::MAX);
+    let page_size = settings.page_size.max(1);
+    if opts.dry_run {
+        return dry_run(store, max_items, page_size);
+    }
+
+    let bridge = Bridge::new()?;
+    let mut pusher = Pusher {
+        store,
+        client: &client,
+        bridge: &bridge,
+        report: PushReport::new("ok"),
+        max_items,
+        queued: 0,
+        settled_any: false,
+        stopped: None,
+        batch: Vec::new(),
+        batch_bytes: 0,
+    };
+    pusher.run(page_size)?;
+    let mut report = pusher.report;
+    report.result = pusher.stopped.unwrap_or("ok");
+    report.remaining = outbox::pending_count(store)?;
+    record(store, report.result)?;
+    tracing::info!(
+        result = report.result,
+        upserted = report.upserted,
+        withdrawn = report.withdrawn,
+        forgotten = report.forgotten,
+        unchanged = report.unchanged,
+        rejected = report.rejected,
+        deferred = report.deferred,
+        remaining = report.remaining,
+        "hub push finished"
+    );
+    Ok(report)
+}
+
+fn result_of(error: PushError) -> &'static str {
+    match error {
+        PushError::Config => "config",
+        PushError::Unauthorized => "unauthorized",
+        PushError::Unreachable => "unreachable",
+        PushError::Protocol => "protocol",
+        // Handled where it occurs; a refusal that reaches here is the
+        // hub's, not the network's.
+        PushError::Status(_) => "protocol",
+    }
+}
+
+fn record(store: &SqliteStore, result: &str) -> ReinResult<()> {
+    let conn = store.conn();
+    state::set(
+        conn,
+        state::KEY_LAST_PUSH_AT,
+        &chrono::Utc::now().to_rfc3339(),
+    )?;
+    state::set(conn, state::KEY_LAST_PUSH_RESULT, result)
+}
+
+/// Walks the outbox the way a push does and counts what it would send.
+/// Reads only: no `rev` is drawn and no row is settled, not even one that
+/// resolves to nothing.
+fn dry_run(store: &SqliteStore, max_items: usize, page_size: usize) -> ReinResult<PushReport> {
+    let mut report = PushReport::new("dry_run");
+    let bound = outbox::max_seq(store)?;
+    let mut after: Option<(i64, String)> = None;
+    let mut counted = 0usize;
+    'walk: loop {
+        let cursor = after.as_ref().map(|(seq, id)| (*seq, id.as_str()));
+        let page = outbox::pending_after(store, cursor, bound, page_size)?;
+        let last_page = page.len() < page_size;
+        for p in page {
+            if counted >= max_items {
+                break 'walk;
+            }
+            match outbox::resolve(store, &p, false)? {
+                Resolution::Upsert { .. } => report.upserted += 1,
+                Resolution::Withdraw { .. } => report.withdrawn += 1,
+                Resolution::Forget { .. } => report.forgotten += 1,
+                Resolution::Defer => report.deferred += 1,
+                Resolution::Nothing => {}
+            }
+            counted = report.upserted + report.withdrawn + report.forgotten;
+            after = Some((p.seq, p.memory_id));
+        }
+        if last_page {
+            break;
+        }
+    }
+    report.remaining = outbox::pending_count(store)?;
+    Ok(report)
+}
+
+/// How the sync push loop waits for the async client: on the caller's
+/// runtime when there is one, otherwise on a runtime of its own that lives
+/// as long as the push (the client keeps connections between requests).
+enum Bridge {
+    Current(tokio::runtime::Handle),
+    Own(tokio::runtime::Runtime),
+}
+
+impl Bridge {
+    fn new() -> ReinResult<Self> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return Ok(Self::Current(handle));
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(Self::Own)
+            .map_err(|e| ReinError::Config(format!("failed to build tokio runtime: {e}")))
+    }
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        match self {
+            Self::Current(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
+            Self::Own(runtime) => runtime.block_on(future),
+        }
+    }
+}
+
+/// One entry waiting in the current request.
+struct Queued {
+    pending: Pending,
+    resolution: Resolution,
+    /// The item, serialized.
+    item: Vec<u8>,
+}
+
+fn envelope_start() -> String {
+    format!("{{\"protocol\":{HUB_PROTOCOL_VERSION},\"items\":[")
+}
+
+const ENVELOPE_END: &str = "]}";
+
+/// The body of a `PushRequest` holding these items: the same bytes
+/// `serde_json` gives for the struct.
+fn request_body(items: &[&Queued]) -> Vec<u8> {
+    let mut body = envelope_start().into_bytes();
+    for (n, queued) in items.iter().enumerate() {
+        if n > 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(&queued.item);
+    }
+    body.extend_from_slice(ENVELOPE_END.as_bytes());
+    body
+}
+
+struct Pusher<'a> {
+    store: &'a SqliteStore,
+    client: &'a HubClient,
+    bridge: &'a Bridge,
+    report: PushReport,
+    max_items: usize,
+    /// Items handed to a request so far; what `max_items` limits.
+    queued: usize,
+    /// Whether any entry was settled, sent or not.
+    settled_any: bool,
+    /// Set when the push must stop: the result to report.
+    stopped: Option<&'static str>,
+    batch: Vec<Queued>,
+    /// Size of the request body the batch makes.
+    batch_bytes: usize,
+}
+
+impl Pusher<'_> {
+    fn run(&mut self, page_size: usize) -> ReinResult<()> {
+        // Rows above this were marked, or moved to the tail, after the
+        // push began; they wait for the next one.
+        let bound = outbox::max_seq(self.store)?;
+        let mut deferred: Vec<Pending> = Vec::new();
+        let mut after: Option<(i64, String)> = None;
+        'walk: loop {
+            let cursor = after.as_ref().map(|(seq, id)| (*seq, id.as_str()));
+            // The page is read into memory: no statement stays open while
+            // a request is in flight.
+            let page = outbox::pending_after(self.store, cursor, bound, page_size)?;
+            let last_page = page.len() < page_size;
+            for p in page {
+                if self.stopped.is_some() || self.queued >= self.max_items {
+                    break 'walk;
+                }
+                after = Some((p.seq, p.memory_id.clone()));
+                match outbox::resolve(self.store, &p, true)? {
+                    Resolution::Defer => deferred.push(p),
+                    resolution => self.take(p, resolution)?,
+                }
+            }
+            if last_page {
+                break;
+            }
+        }
+        self.flush()?;
+
+        // A second look at the deferred rows, once: a successor settled in
+        // this push may have freed them. Without anything settled nothing
+        // can have changed for them.
+        if self.stopped.is_some() || !self.settled_any {
+            self.report.deferred = deferred.len();
+            return Ok(());
+        }
+        for earlier in deferred {
+            if self.stopped.is_some() {
+                self.report.deferred += 1;
+                continue;
+            }
+            let p = match outbox::pending_entry(self.store, &earlier.memory_id)? {
+                Some(p) if p.seq == earlier.seq => p,
+                // Settled by someone else, or marked again: not this push's.
+                _ => continue,
+            };
+            // At the item limit a row is only looked at, without a `rev`:
+            // it is settled when it needs no send and left otherwise.
+            let may_send = self.queued < self.max_items;
+            match outbox::resolve(self.store, &p, may_send)? {
+                Resolution::Defer => self.report.deferred += 1,
+                Resolution::Nothing => self.take(p, Resolution::Nothing)?,
+                resolution if may_send => self.take(p, resolution)?,
+                _ => {}
+            }
+        }
+        self.flush()
+    }
+
+    /// Settles an entry that needs no send; queues any other.
+    fn take(&mut self, pending: Pending, resolution: Resolution) -> ReinResult<()> {
+        let item = match &resolution {
+            Resolution::Defer => return Ok(()),
+            Resolution::Nothing => {
+                outbox::settle(self.store, &pending, &resolution, None)?;
+                self.settled_any = true;
+                return Ok(());
+            }
+            Resolution::Upsert { item, .. } => serde_json::to_vec(&**item)?,
+            Resolution::Withdraw { rev } => serde_json::to_vec(&PushItem::Withdraw {
+                origin_id: pending.memory_id.clone(),
+                rev: *rev,
+            })?,
+            Resolution::Forget { rev } => serde_json::to_vec(&PushItem::Forget {
+                origin_id: pending.memory_id.clone(),
+                rev: *rev,
+            })?,
+        };
+        // Adding the item would pass the limit: what is waiting goes first.
+        // An item larger than the limit thus ends up alone.
+        if !self.batch.is_empty() && self.batch_bytes + 1 + item.len() > MAX_REQUEST_BYTES {
+            self.flush()?;
+            if self.stopped.is_some() {
+                return Ok(());
+            }
+        }
+        self.batch_bytes = if self.batch.is_empty() {
+            envelope_start().len() + ENVELOPE_END.len() + item.len()
+        } else {
+            self.batch_bytes + 1 + item.len()
+        };
+        self.batch.push(Queued {
+            pending,
+            resolution,
+            item,
+        });
+        self.queued += 1;
+        Ok(())
+    }
+
+    fn send(&self, items: &[&Queued]) -> Result<PushResponse, PushError> {
+        self.bridge
+            .block_on(self.client.push_body(request_body(items)))
+    }
+
+    /// Sends what is waiting and records the answers. Nothing is sent once
+    /// the push has stopped.
+    fn flush(&mut self) -> ReinResult<()> {
+        let batch = std::mem::take(&mut self.batch);
+        self.batch_bytes = 0;
+        if batch.is_empty() || self.stopped.is_some() {
+            return Ok(());
+        }
+        let all: Vec<&Queued> = batch.iter().collect();
+        match self.send(&all) {
+            Ok(answer) => self.apply(&all, &answer)?,
+            Err(PushError::Status(status)) if all.len() > 1 => {
+                tracing::warn!(
+                    status,
+                    items = all.len(),
+                    "hub refused a push request; sending its items one by one"
+                );
+                for queued in &all {
+                    let one = std::slice::from_ref(queued);
+                    match self.send(one) {
+                        Ok(answer) => self.apply(one, &answer)?,
+                        Err(PushError::Status(_)) => self.reject(queued)?,
+                        Err(error) => {
+                            self.stop(error);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(PushError::Status(_)) => self.reject(all[0])?,
+            Err(error) => self.stop(error),
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, error: PushError) {
+        let result = result_of(error);
+        tracing::warn!(result, "hub push stopped");
+        self.stopped = Some(result);
+    }
+
+    fn reject(&mut self, queued: &Queued) -> ReinResult<()> {
+        outbox::reseq(self.store, &queued.pending)?;
+        self.report.rejected += 1;
+        Ok(())
+    }
+
+    /// Records the hub's answer for each item of one request. An item the
+    /// answer does not name is left; so is one it names twice with different
+    /// statuses. Ids that were not in the request are ignored.
+    fn apply(&mut self, sent: &[&Queued], answer: &PushResponse) -> ReinResult<()> {
+        let mut statuses: std::collections::HashMap<&str, Option<PushStatus>> =
+            std::collections::HashMap::new();
+        for result in &answer.results {
+            statuses
+                .entry(result.origin_id.as_str())
+                .and_modify(|seen| {
+                    if *seen != Some(result.status) {
+                        *seen = None;
+                    }
+                })
+                .or_insert(Some(result.status));
+        }
+        for queued in sent {
+            let Some(Some(status)) = statuses.get(queued.pending.memory_id.as_str()).copied()
+            else {
+                continue;
+            };
+            if status == PushStatus::Rejected {
+                self.reject(queued)?;
+                continue;
+            }
+            outbox::settle(
+                self.store,
+                &queued.pending,
+                &queued.resolution,
+                Some(status),
+            )?;
+            self.settled_any = true;
+            match (&queued.resolution, status) {
+                (Resolution::Upsert { .. }, PushStatus::Unchanged) => self.report.unchanged += 1,
+                (Resolution::Upsert { .. }, _) => self.report.upserted += 1,
+                (Resolution::Withdraw { .. }, _) => self.report.withdrawn += 1,
+                (Resolution::Forget { .. }, _) => self.report.forgotten += 1,
+                (Resolution::Nothing | Resolution::Defer, _) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::tests::memory;
+    use crate::ops::adaptive::{database_lock_path, SingleFlightLock};
+    use crate::stub_http::{StubRequest, StubServer};
+    use crate::types::traits::MemoryStore;
+    use crate::types::MemoryLayer;
+    use rusqlite::OptionalExtension;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    const TOKEN: &str = "test-hub-token-3f2a";
+
+    fn config() -> ReinConfig {
+        let mut config = ReinConfig::default();
+        config
+            .secrets
+            .insert(HUB_TOKEN_SECRET.to_string(), TOKEN.to_string());
+        config
+    }
+
+    fn settings() -> Settings {
+        Settings {
+            transport: Transport::for_test(),
+            page_size: PAGE_SIZE,
+        }
+    }
+
+    /// An in-memory store with the switch on and `url` as its hub.
+    fn hub_store(url: &str) -> SqliteStore {
+        let store = SqliteStore::in_memory().unwrap();
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        state::set(store.conn(), state::KEY_HUB_URL, url).unwrap();
+        store
+    }
+
+    /// A store on a file in `dir`, enabled for exactly that file.
+    fn file_store(dir: &tempfile::TempDir, url: &str) -> SqliteStore {
+        let path = dir.path().join("memories.db");
+        let store = SqliteStore::new(&path, "test-model", 3072).unwrap();
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        state::set(store.conn(), state::KEY_HUB_URL, url).unwrap();
+        state::set(
+            store.conn(),
+            state::KEY_DB_PATH,
+            canonical.to_str().unwrap(),
+        )
+        .unwrap();
+        store
+    }
+
+    fn push(store: &SqliteStore) -> PushReport {
+        run_push_with(store, &config(), PushOptions::default(), settings()).unwrap()
+    }
+
+    fn push_limited(store: &SqliteStore, max_items: usize) -> PushReport {
+        let opts = PushOptions {
+            dry_run: false,
+            max_items: Some(max_items),
+        };
+        run_push_with(store, &config(), opts, settings()).unwrap()
+    }
+
+    fn ltm(store: &SqliteStore, text: &str) -> String {
+        store.store(memory("t", text, MemoryLayer::LTM)).unwrap()
+    }
+
+    fn stm(store: &SqliteStore, text: &str) -> String {
+        store.store(memory("t", text, MemoryLayer::STM)).unwrap()
+    }
+
+    fn set_content(store: &SqliteStore, id: &str, text: &str) {
+        let mut m = store.get(id).unwrap();
+        m.content = text.to_string();
+        store.update(&m).unwrap();
+    }
+
+    fn sent(store: &SqliteStore, id: &str) -> Option<String> {
+        store
+            .conn()
+            .query_row(
+                "SELECT content_hash FROM hub_sent WHERE memory_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn held(store: &SqliteStore, id: &str) -> bool {
+        sent(store, id).is_some_and(|hash| !hash.is_empty())
+    }
+
+    fn sent_rows(store: &SqliteStore) -> i64 {
+        store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM hub_sent", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn outbox_ids(store: &SqliteStore) -> Vec<String> {
+        outbox::pending(store, 10_000)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.memory_id)
+            .collect()
+    }
+
+    fn seq_of(store: &SqliteStore, id: &str) -> Option<i64> {
+        outbox::pending(store, 10_000)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.memory_id == id)
+            .map(|p| p.seq)
+    }
+
+    fn last_result(store: &SqliteStore) -> Option<String> {
+        state::get(store.conn(), state::KEY_LAST_PUSH_RESULT).unwrap()
+    }
+
+    /// Every row of the three hub tables, as text.
+    fn hub_tables(store: &SqliteStore) -> Vec<String> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT 'state', key, value, '', '' FROM hub_state ORDER BY key",
+            "SELECT 'outbox', memory_id, seq, forgotten, supersedes FROM hub_outbox ORDER BY memory_id",
+            "SELECT 'sent', memory_id, content_hash, sent_at, '' FROM hub_sent ORDER BY memory_id",
+        ] {
+            let mut stmt = store.conn().prepare(sql).unwrap();
+            let found = stmt
+                .query_map([], |r| {
+                    let cells: Vec<String> = (0..5)
+                        .map(|i| {
+                            r.get::<_, rusqlite::types::Value>(i)
+                                .map(|v| format!("{v:?}"))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Ok(cells.join("|"))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows.extend(found);
+        }
+        rows
+    }
+
+    fn items(req: &StubRequest) -> Vec<Value> {
+        req.json()["items"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn all_items(stub: &StubServer) -> Vec<Value> {
+        stub.requests().iter().flat_map(items).collect()
+    }
+
+    /// An answer with the status `status_for` gives each item; `None` leaves
+    /// the item out of the answer.
+    fn answer(
+        req: &StubRequest,
+        status_for: impl Fn(&Value) -> Option<&'static str>,
+    ) -> (u16, String) {
+        let results: Vec<Value> = items(req)
+            .iter()
+            .filter_map(|item| {
+                status_for(item).map(|s| json!({"origin_id": item["origin_id"], "status": s}))
+            })
+            .collect();
+        (200, json!({"protocol": 1, "results": results}).to_string())
+    }
+
+    fn accept(req: &StubRequest) -> (u16, String) {
+        answer(req, |item| {
+            Some(if item["op"] == "upsert" {
+                "stored"
+            } else {
+                "removed"
+            })
+        })
+    }
+
+    fn accepting_stub() -> StubServer {
+        StubServer::start_with(accept)
+    }
+
+    // ── the plain path ──────────────────────────────────────────────────
+
+    #[test]
+    fn three_memories_go_out_in_one_request_and_a_second_push_sends_nothing() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let ids = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.remaining, report.rejected),
+            (3, 0, 0)
+        );
+
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 1, "one request");
+        let req = &seen[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/sync/push");
+        assert_eq!(
+            req.header("authorization"),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+        assert_eq!(req.header("x-rein-action"), Some("1"));
+        assert_eq!(req.header("content-type"), Some("application/json"));
+        assert!(req.body.len() < MAX_REQUEST_BYTES);
+        // The body is exactly a serialized PushRequest.
+        let parsed: crate::hub::protocol::PushRequest = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(parsed.protocol, HUB_PROTOCOL_VERSION);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), req.body);
+        let sent_ids: Vec<String> = items(req)
+            .iter()
+            .map(|i| i["origin_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(sent_ids, ids, "in outbox order");
+        assert!(items(req).iter().all(|i| i["op"] == "upsert"));
+
+        assert!(outbox_ids(&store).is_empty());
+        assert_eq!(sent_rows(&store), 3);
+        assert!(ids.iter().all(|id| held(&store, id)));
+        assert_eq!(last_result(&store).as_deref(), Some("ok"));
+        let at = state::get(store.conn(), state::KEY_LAST_PUSH_AT)
+            .unwrap()
+            .expect("the time of the push is recorded");
+        assert!(chrono::DateTime::parse_from_rfc3339(&at).is_ok());
+
+        let again = push(&store);
+        assert_eq!(again.result, "ok");
+        assert_eq!(again.upserted, 0);
+        assert_eq!(stub.requests().len(), 1, "nothing to send, no request");
+    }
+
+    #[test]
+    fn an_edit_a_delete_and_a_forget_each_send_their_item() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let edited = ltm(&store, "to edit");
+        let deleted = ltm(&store, "to delete");
+        let forgotten = ltm(&store, "to forget");
+        push(&store);
+        let first = all_items(&stub);
+        let first_rev = |id: &str| {
+            first
+                .iter()
+                .find(|i| i["origin_id"] == id)
+                .and_then(|i| i["rev"].as_u64())
+                .unwrap()
+        };
+        let old_hash = sent(&store, &edited).unwrap();
+
+        set_content(&store, &edited, "edited text");
+        store.delete(&deleted).unwrap();
+        outbox::note_forgotten(store.conn(), &forgotten);
+        store.delete(&forgotten).unwrap();
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.withdrawn, report.forgotten),
+            (1, 1, 1)
+        );
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 2);
+        let second = items(&seen[1]);
+        let item = |id: &str| {
+            second
+                .iter()
+                .find(|i| i["origin_id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(item(&edited)["op"], "upsert");
+        assert_eq!(item(&edited)["content"], "edited text");
+        assert!(item(&edited)["rev"].as_u64().unwrap() > first_rev(&edited));
+        assert_eq!(item(&deleted)["op"], "withdraw");
+        assert!(item(&deleted)["rev"].as_u64().unwrap() > first_rev(&deleted));
+        assert_eq!(item(&forgotten)["op"], "forget");
+
+        assert!(outbox_ids(&store).is_empty());
+        assert_ne!(sent(&store, &edited).unwrap(), old_hash);
+        assert_eq!(sent(&store, &deleted), None);
+        assert_eq!(sent(&store, &forgotten), None);
+    }
+
+    #[test]
+    fn a_stale_answer_settles_like_stored() {
+        let stub = StubServer::start_with(|req| answer(req, |_| Some("stale")));
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "the hub has something newer");
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.upserted, 1);
+        assert!(outbox_ids(&store).is_empty());
+        assert!(held(&store, &id));
+    }
+
+    #[test]
+    fn an_unchanged_answer_settles_and_is_counted_apart() {
+        let stub = StubServer::start_with(|req| answer(req, |_| Some("unchanged")));
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "the hub has this already");
+        let report = push(&store);
+        assert_eq!((report.upserted, report.unchanged), (0, 1));
+        assert!(outbox_ids(&store).is_empty());
+        assert!(held(&store, &id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_push_runs_inside_a_multi_thread_runtime() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "pushed from a runtime");
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.upserted, 1);
+        assert!(held(&store, &id));
+    }
+
+    // ── answers the hub can give ────────────────────────────────────────
+
+    #[test]
+    fn a_rejected_item_moves_to_the_tail_and_the_others_settle() {
+        let bad = Arc::new(Mutex::new(String::new()));
+        let bad_in_stub = Arc::clone(&bad);
+        let stub = StubServer::start_with(move |req| {
+            let bad = bad_in_stub.lock().unwrap().clone();
+            let (status, body) = answer(req, |item| {
+                Some(if item["origin_id"] == bad.as_str() {
+                    "rejected"
+                } else {
+                    "stored"
+                })
+            });
+            // A reason this build may not know must not break parsing.
+            (
+                status,
+                body.replace("\"rejected\"", "\"rejected\",\"reason\":\"too_large\""),
+            )
+        });
+        let store = hub_store(&stub.url);
+        let a = ltm(&store, "first");
+        let b = ltm(&store, "second, refused");
+        let c = ltm(&store, "third");
+        *bad.lock().unwrap() = b.clone();
+        let seq_before = seq_of(&store, &b).unwrap();
+        let top_before = seq_of(&store, &c).unwrap();
+
+        // One row per page: the rejected row gets a seq above every other
+        // and must not be met again by the same push.
+        let small_pages = Settings {
+            page_size: 1,
+            ..settings()
+        };
+        let report = run_push_with(&store, &config(), PushOptions::default(), small_pages).unwrap();
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.rejected, report.remaining),
+            (2, 1, 1)
+        );
+        assert_eq!(stub.requests().len(), 1, "sent once");
+        assert_eq!(outbox_ids(&store), [b.clone()]);
+        let seq_after = seq_of(&store, &b).unwrap();
+        assert!(seq_after > seq_before && seq_after > top_before);
+        assert!(held(&store, &a) && held(&store, &c));
+        assert_eq!(sent(&store, &b), None);
+    }
+
+    fn assert_nothing_settled(
+        store: &SqliteStore,
+        ids: &[String],
+        report: &PushReport,
+        result: &str,
+    ) {
+        assert_eq!(report.result, result);
+        assert_eq!(
+            (
+                report.upserted,
+                report.withdrawn,
+                report.forgotten,
+                report.unchanged,
+                report.rejected
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(report.remaining, ids.len());
+        assert_eq!(outbox_ids(store), ids);
+        assert_eq!(sent_rows(store), 0);
+        assert_eq!(last_result(store).as_deref(), Some(result));
+    }
+
+    #[test]
+    fn a_refused_token_or_an_unavailable_hub_stops_the_push_with_nothing_settled() {
+        for (status, result) in [
+            (401, "unauthorized"),
+            (403, "unauthorized"),
+            (503, "unreachable"),
+            (429, "unreachable"),
+        ] {
+            let stub = StubServer::start_with(move |req| (status, accept(req).1));
+            let store = hub_store(&stub.url);
+            let ids = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
+            let report = push(&store);
+            assert_nothing_settled(&store, &ids, &report, result);
+            assert_eq!(stub.requests().len(), 1, "HTTP {status}: stopped at once");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_is_unreachable_with_nothing_settled() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let store = hub_store(&url);
+        let ids = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
+        let report = push(&store);
+        assert_nothing_settled(&store, &ids, &report, "unreachable");
+    }
+
+    #[test]
+    fn a_refused_three_item_request_is_resent_item_by_item() {
+        let bad = Arc::new(Mutex::new(String::new()));
+        let bad_in_stub = Arc::clone(&bad);
+        let stub = StubServer::start_with(move |req| {
+            let sent = items(req);
+            let bad = bad_in_stub.lock().unwrap().clone();
+            if sent.len() > 1 || sent[0]["origin_id"] == bad.as_str() {
+                (413, "too large".to_string())
+            } else {
+                accept(req)
+            }
+        });
+        let store = hub_store(&stub.url);
+        let a = ltm(&store, "first");
+        let b = ltm(&store, "second, always refused");
+        let c = ltm(&store, "third");
+        *bad.lock().unwrap() = b.clone();
+        let seq_before = seq_of(&store, &b).unwrap();
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.rejected, report.remaining),
+            (2, 1, 1)
+        );
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 4, "the batch, then its three items singly");
+        assert_eq!(items(&seen[0]).len(), 3);
+        let singles: Vec<Value> = seen[1..].iter().flat_map(items).collect();
+        assert_eq!(singles.len(), 3);
+        assert_eq!(singles, items(&seen[0]), "the same items, the same revs");
+        assert!(held(&store, &a) && held(&store, &c));
+        assert_eq!(sent(&store, &b), None);
+        assert_eq!(outbox_ids(&store), [b.clone()]);
+        assert!(seq_of(&store, &b).unwrap() > seq_before);
+    }
+
+    #[test]
+    fn a_refused_single_item_request_counts_as_rejected() {
+        let stub = StubServer::start_with(|_| (400, String::new()));
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "only one");
+        let seq_before = seq_of(&store, &id).unwrap();
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.rejected, report.remaining), (1, 1));
+        assert_eq!(stub.requests().len(), 1);
+        assert!(seq_of(&store, &id).unwrap() > seq_before);
+        assert_eq!(sent(&store, &id), None);
+    }
+
+    #[test]
+    fn a_hub_that_fails_during_the_single_resends_stops_the_push() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let calls_in_stub = Arc::clone(&calls);
+        let stub = StubServer::start_with(move |req| {
+            let mut n = calls_in_stub.lock().unwrap();
+            *n += 1;
+            match *n {
+                1 => (413, String::new()),
+                2 => accept(req),
+                _ => (503, String::new()),
+            }
+        });
+        let store = hub_store(&stub.url);
+        let a = ltm(&store, "first");
+        let b = ltm(&store, "second");
+        let c = ltm(&store, "third");
+        let report = push(&store);
+        assert_eq!(report.result, "unreachable");
+        assert_eq!((report.upserted, report.rejected), (1, 0));
+        assert_eq!(stub.requests().len(), 3, "nothing after the failure");
+        assert!(held(&store, &a));
+        assert_eq!(outbox_ids(&store), [b, c]);
+        assert_eq!(last_result(&store).as_deref(), Some("unreachable"));
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_protocol_stops_the_push() {
+        for body in ["<html>gateway</html>", r#"{"protocol":2,"results":[]}"#] {
+            let stub = StubServer::start_with(move |_| (200, body.to_string()));
+            let store = hub_store(&stub.url);
+            let ids = [ltm(&store, "one"), ltm(&store, "two")];
+            let report = push(&store);
+            assert_nothing_settled(&store, &ids, &report, "protocol");
+        }
+    }
+
+    #[test]
+    fn an_item_missing_from_the_answer_stays_as_it_was() {
+        let skip = Arc::new(Mutex::new(String::new()));
+        let skip_in_stub = Arc::clone(&skip);
+        let stub = StubServer::start_with(move |req| {
+            let skip = skip_in_stub.lock().unwrap().clone();
+            answer(req, |item| {
+                (item["origin_id"] != skip.as_str()).then_some("stored")
+            })
+        });
+        let store = hub_store(&stub.url);
+        let a = ltm(&store, "answered");
+        let b = ltm(&store, "not answered");
+        *skip.lock().unwrap() = b.clone();
+        let seq_before = seq_of(&store, &b).unwrap();
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.rejected, report.remaining),
+            (1, 0, 1)
+        );
+        assert_eq!(stub.requests().len(), 1, "not sent again in the same push");
+        assert!(held(&store, &a));
+        assert_eq!(sent(&store, &b), None);
+        assert_eq!(
+            seq_of(&store, &b),
+            Some(seq_before),
+            "left exactly as it was"
+        );
+
+        // The next push offers it again, with a new rev.
+        skip.lock().unwrap().clear();
+        assert_eq!(push(&store).upserted, 1);
+        let all = all_items(&stub);
+        assert_eq!(all[2]["origin_id"], b.as_str());
+        assert!(all[2]["rev"].as_u64() > all[1]["rev"].as_u64());
+        assert!(held(&store, &b));
+    }
+
+    #[test]
+    fn contradicting_answers_for_one_item_and_answers_for_unknown_ids_change_nothing() {
+        let stub = StubServer::start_with(|req| {
+            let id = items(req)[0]["origin_id"].clone();
+            let body = json!({"protocol": 1, "results": [
+                {"origin_id": "never-sent", "status": "stored"},
+                {"origin_id": id, "status": "stored"},
+                {"origin_id": id, "status": "rejected"},
+            ]});
+            (200, body.to_string())
+        });
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "answered twice");
+        let seq_before = seq_of(&store, &id).unwrap();
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.rejected, report.remaining),
+            (0, 0, 1)
+        );
+        assert_eq!(seq_of(&store, &id), Some(seq_before));
+        assert_eq!(sent_rows(&store), 0);
+    }
+
+    // ── batching, paging and the item limit ─────────────────────────────
+
+    #[test]
+    fn items_past_the_size_limit_go_out_in_several_requests() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let size = 200 * 1024;
+        let ids = [
+            ltm(&store, &"a".repeat(size)),
+            ltm(&store, &"b".repeat(size)),
+            ltm(&store, &"c".repeat(size)),
+        ];
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.upserted, 3);
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 2, "two fit in one request, the third does not");
+        assert_eq!(items(&seen[0]).len(), 2);
+        assert_eq!(items(&seen[1]).len(), 1);
+        for req in &seen {
+            assert!(req.body.len() <= MAX_REQUEST_BYTES, "{}", req.body.len());
+            assert!(req.body.len() > size, "the text went out whole");
+        }
+        assert!(ids.iter().all(|id| held(&store, id)));
+    }
+
+    #[test]
+    fn one_oversized_item_goes_alone() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let before = ltm(&store, "small before");
+        let big = ltm(&store, &"x".repeat(600 * 1024));
+        let after = ltm(&store, "small after");
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.upserted, 3);
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 3);
+        for req in &seen {
+            let sent = items(req);
+            if sent.iter().any(|i| i["origin_id"] == big.as_str()) {
+                assert_eq!(sent.len(), 1, "the oversized item is alone");
+                assert!(req.body.len() > MAX_REQUEST_BYTES);
+            } else {
+                assert!(req.body.len() <= MAX_REQUEST_BYTES);
+            }
+        }
+        assert!(held(&store, &before) && held(&store, &big) && held(&store, &after));
+    }
+
+    #[test]
+    fn a_row_moved_to_the_tail_mid_walk_is_not_met_again_by_the_same_push() {
+        let bad = Arc::new(Mutex::new(String::new()));
+        let bad_in_stub = Arc::clone(&bad);
+        let stub = StubServer::start_with(move |req| {
+            let bad = bad_in_stub.lock().unwrap().clone();
+            answer(req, |item| {
+                Some(if item["origin_id"] == bad.as_str() {
+                    "rejected"
+                } else {
+                    "stored"
+                })
+            })
+        });
+        let store = hub_store(&stub.url);
+        // Too large to share a request: the first is answered, and moved
+        // to the tail, while the walk still has rows to read.
+        let refused = ltm(&store, &"r".repeat(300 * 1024));
+        let big = ltm(&store, &"s".repeat(300 * 1024));
+        let small = ltm(&store, "small");
+        *bad.lock().unwrap() = refused.clone();
+        let small_pages = Settings {
+            page_size: 1,
+            ..settings()
+        };
+        let report = run_push_with(&store, &config(), PushOptions::default(), small_pages).unwrap();
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.rejected, report.remaining),
+            (2, 1, 1)
+        );
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 2, "the refused item was sent once");
+        assert_eq!(all_items(&stub).len(), 3);
+        assert_eq!(outbox_ids(&store), [refused]);
+        assert!(held(&store, &big) && held(&store, &small));
+    }
+
+    #[test]
+    fn the_outbox_is_walked_in_pages() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let ids: Vec<String> = (0..5)
+            .map(|n| ltm(&store, &format!("memory {n}")))
+            .collect();
+        // A short-term memory in between resolves to nothing.
+        let short = stm(&store, "short term");
+        let small_pages = Settings {
+            page_size: 2,
+            ..settings()
+        };
+        let report = run_push_with(&store, &config(), PushOptions::default(), small_pages).unwrap();
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.remaining), (5, 0));
+        assert_eq!(stub.requests().len(), 1, "pages do not split a request");
+        assert_eq!(all_items(&stub).len(), 5);
+        assert!(ids.iter().all(|id| held(&store, id)));
+        assert_eq!(sent(&store, &short), None);
+    }
+
+    #[test]
+    fn the_item_limit_stops_a_push_and_the_next_one_continues() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let ids: Vec<String> = (0..5)
+            .map(|n| ltm(&store, &format!("memory {n}")))
+            .collect();
+        let first = push_limited(&store, 2);
+        assert_eq!(first.result, "ok");
+        assert_eq!((first.upserted, first.remaining), (2, 3));
+        assert_eq!(outbox_ids(&store), ids[2..]);
+        let second = push_limited(&store, 2);
+        assert_eq!((second.upserted, second.remaining), (2, 1));
+        assert_eq!(outbox_ids(&store), ids[4..]);
+        assert_eq!(all_items(&stub).len(), 4);
+    }
+
+    /// A held memory superseded by a short-term one, then one more
+    /// long-term memory. Returns `(old, new, extra)`.
+    fn superseded_setup(store: &SqliteStore) -> (String, String, String) {
+        let old = ltm(store, "old");
+        assert_eq!(push(store).upserted, 1);
+        let new = stm(store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        let extra = ltm(store, "extra");
+        (old, new, extra)
+    }
+
+    #[test]
+    fn a_deferred_row_at_the_head_does_not_stall_a_limited_push() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (old, new, extra) = superseded_setup(&store);
+        assert_eq!(
+            outbox_ids(&store),
+            [old.clone(), new.clone(), extra.clone()],
+            "the deferred row comes first"
+        );
+        let head = outbox::pending_entry(&store, &old).unwrap().unwrap();
+        assert!(matches!(
+            outbox::resolve(&store, &head, false).unwrap(),
+            Resolution::Defer
+        ));
+
+        let report = push_limited(&store, 1);
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.upserted, 1);
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 2, "the setup push and this one");
+        let sent_now = items(&seen[1]);
+        assert_eq!(sent_now.len(), 1, "the limit is one item");
+        assert_eq!(sent_now[0]["origin_id"], new.as_str());
+        assert_eq!(sent_now[0]["supersedes"], json!([old]));
+        // The deferred row was settled by the second look, without a send.
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        assert_eq!(outbox_ids(&store), [extra]);
+        assert_eq!((report.deferred, report.remaining), (0, 1));
+    }
+
+    #[test]
+    fn a_second_look_settles_a_row_deferred_earlier_in_the_same_push() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (old, new, extra) = superseded_setup(&store);
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.withdrawn), (2, 0));
+        assert_eq!((report.deferred, report.remaining), (0, 0));
+        assert_eq!(stub.requests().len(), 2, "no request for the deferred row");
+        assert!(outbox_ids(&store).is_empty(), "one push was enough");
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        assert!(held(&store, &new) && held(&store, &extra));
+    }
+
+    #[test]
+    fn a_deferred_row_whose_successor_did_not_get_through_stays_deferred() {
+        let fail = Arc::new(Mutex::new(false));
+        let fail_in_stub = Arc::clone(&fail);
+        let stub = StubServer::start_with(move |req| {
+            if *fail_in_stub.lock().unwrap() {
+                (200, r#"{"protocol":1,"results":[]}"#.to_string())
+            } else {
+                accept(req)
+            }
+        });
+        let store = hub_store(&stub.url);
+        let (old, new, extra) = superseded_setup(&store);
+        *fail.lock().unwrap() = true;
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.deferred, report.remaining),
+            (0, 1, 3)
+        );
+        assert_eq!(stub.requests().len(), 2, "nothing settled, no second look");
+        assert_eq!(outbox_ids(&store), [old.clone(), new, extra]);
+        assert!(held(&store, &old));
+    }
+
+    // ── checks before anything is sent ──────────────────────────────────
+
+    #[test]
+    fn a_disabled_hub_sends_nothing() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        ltm(&store, "pending");
+        state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+        let report = push(&store);
+        assert_eq!(report.result, "disabled");
+        assert!(stub.requests().is_empty());
+        assert_eq!(last_result(&store), None);
+    }
+
+    #[test]
+    fn plain_http_to_another_host_is_refused_before_any_request() {
+        let stub = accepting_stub();
+        let store = hub_store("http://hub.invalid");
+        let id = ltm(&store, "pending");
+        let report = push(&store);
+        assert_eq!(report.result, "config");
+        assert_eq!(report.remaining, 1);
+        assert!(stub.requests().is_empty());
+        assert_eq!(outbox_ids(&store), [id]);
+        assert_eq!(last_result(&store).as_deref(), Some("config"));
+    }
+
+    #[test]
+    fn a_missing_url_is_config_and_a_missing_token_is_unauthorized() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "pending");
+
+        let no_token = ReinConfig::default();
+        let report = run_push_with(&store, &no_token, PushOptions::default(), settings()).unwrap();
+        assert_eq!(report.result, "unauthorized");
+        assert_eq!(last_result(&store).as_deref(), Some("unauthorized"));
+
+        store
+            .conn()
+            .execute("DELETE FROM hub_state WHERE key = 'hub_url'", [])
+            .unwrap();
+        assert_eq!(push(&store).result, "config");
+        // The URL is looked at before the token.
+        let report = run_push_with(&store, &no_token, PushOptions::default(), settings()).unwrap();
+        assert_eq!(report.result, "config");
+
+        assert!(stub.requests().is_empty());
+        assert_eq!(outbox_ids(&store), [id]);
+    }
+
+    #[test]
+    fn a_database_other_than_the_enabled_one_is_refused() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir, &stub.url);
+        let id = ltm(&store, "pending");
+
+        state::set(
+            store.conn(),
+            state::KEY_DB_PATH,
+            "/somewhere/else/memories.db",
+        )
+        .unwrap();
+        let report = push(&store);
+        assert_eq!(report.result, "wrong_database");
+        assert_eq!(report.remaining, 1);
+
+        store
+            .conn()
+            .execute("DELETE FROM hub_state WHERE key = 'db_path'", [])
+            .unwrap();
+        assert_eq!(push(&store).result, "wrong_database", "no recorded path");
+
+        assert!(stub.requests().is_empty());
+        assert_eq!(outbox_ids(&store), [id]);
+        assert_eq!(
+            last_result(&store),
+            None,
+            "nothing is written to this database"
+        );
+        assert!(!database_lock_path(store.db_path(), PUSH_LOCK_SUFFIX).exists());
+    }
+
+    #[test]
+    fn a_file_database_pushes_under_its_lock() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir, &stub.url);
+        let id = ltm(&store, "on disk");
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert!(held(&store, &id));
+        let lock = database_lock_path(store.db_path(), PUSH_LOCK_SUFFIX);
+        assert!(lock.exists());
+        // Released: the next push takes it again.
+        set_content(&store, &id, "edited on disk");
+        assert_eq!(push(&store).upserted, 1);
+    }
+
+    #[test]
+    fn a_push_while_another_holds_the_lock_is_busy() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir, &stub.url);
+        let id = ltm(&store, "pending");
+        let lock = database_lock_path(store.db_path(), PUSH_LOCK_SUFFIX);
+        let holder = SingleFlightLock::try_acquire(&lock, std::time::SystemTime::now())
+            .unwrap()
+            .expect("the test takes the lock first");
+
+        let report = push(&store);
+        assert_eq!(report.result, "busy");
+        assert_eq!(report.remaining, 1);
+        assert!(stub.requests().is_empty());
+        assert_eq!(outbox_ids(&store), [id.clone()]);
+        assert_eq!(last_result(&store), None);
+
+        drop(holder);
+        assert_eq!(push(&store).result, "ok");
+        assert!(held(&store, &id));
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_taken_is_a_lock_error() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir, &stub.url);
+        let id = ltm(&store, "pending");
+        // A directory where the lock file should be: it cannot be opened.
+        std::fs::create_dir(database_lock_path(store.db_path(), PUSH_LOCK_SUFFIX)).unwrap();
+
+        let report = push(&store);
+        assert_eq!(report.result, "lock_error");
+        assert!(stub.requests().is_empty());
+        assert_eq!(outbox_ids(&store), [id]);
+        assert_eq!(sent_rows(&store), 0);
+        assert_eq!(last_result(&store), None);
+    }
+
+    #[test]
+    fn an_in_memory_database_pushes_without_a_lock_file() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "in memory");
+        // No `db_path` is recorded either: the check does not apply.
+        assert_eq!(state::get(store.conn(), state::KEY_DB_PATH).unwrap(), None);
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert!(held(&store, &id));
+        assert!(!database_lock_path(store.db_path(), PUSH_LOCK_SUFFIX).exists());
+    }
+
+    // ── a request in flight ─────────────────────────────────────────────
+
+    #[test]
+    fn a_memory_edited_while_its_request_is_in_flight_stays_in_the_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let edits = Arc::new(Mutex::new(Vec::<Result<usize, String>>::new()));
+        let edits_in_stub = Arc::clone(&edits);
+        let stub = StubServer::start_with(move |req| {
+            // Another connection writes while the push waits for its
+            // answer. With no busy timeout it fails at once if the push
+            // holds a transaction.
+            let mut log = edits_in_stub.lock().unwrap();
+            if log.is_empty() {
+                let id = items(req)[0]["origin_id"].as_str().unwrap().to_string();
+                let edit = rusqlite::Connection::open(&db)
+                    .and_then(|conn| {
+                        conn.busy_timeout(std::time::Duration::ZERO)?;
+                        conn.execute(
+                            "UPDATE memories SET content = 'edited in flight' WHERE id = ?1",
+                            rusqlite::params![id],
+                        )
+                    })
+                    .map_err(|e| e.to_string());
+                log.push(edit);
+            }
+            accept(req)
+        });
+        let store = file_store(&dir, &stub.url);
+        let id = ltm(&store, "as first written");
+        let seq_before = seq_of(&store, &id).unwrap();
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(*edits.lock().unwrap(), [Ok(1)], "the edit went through");
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.remaining, 1);
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "the new mark waits for the next push"
+        );
+        assert!(seq_of(&store, &id).unwrap() > seq_before);
+        // `hub_sent` holds what the hub was given, not the newer text.
+        let first_hash = sent(&store, &id).unwrap();
+        assert_eq!(all_items(&stub)[0]["content_hash"], first_hash.as_str());
+
+        assert_eq!(push(&store).upserted, 1);
+        let all = all_items(&stub);
+        assert_eq!(all[1]["content"], "edited in flight");
+        assert_ne!(sent(&store, &id).unwrap(), first_hash);
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    // ── dry run ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_dry_run_counts_and_changes_nothing() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let gone = ltm(&store, "sent, then deleted");
+        let forgotten = ltm(&store, "sent, then forgotten");
+        let edited = ltm(&store, "sent, then edited");
+        assert_eq!(push(&store).upserted, 3);
+        store.delete(&gone).unwrap();
+        outbox::note_forgotten(store.conn(), &forgotten);
+        store.delete(&forgotten).unwrap();
+        set_content(&store, &edited, "edited");
+        ltm(&store, "new");
+        // Resolves to nothing; a real push would drop its row.
+        stm(&store, "short term");
+        let requests_before = stub.requests().len();
+        let before = hub_tables(&store);
+        let rev_before = state::get(store.conn(), state::KEY_REV).unwrap();
+
+        let opts = PushOptions {
+            dry_run: true,
+            max_items: None,
+        };
+        let report = run_push_with(&store, &config(), opts, settings()).unwrap();
+        assert_eq!(report.result, "dry_run");
+        assert_eq!(
+            (report.upserted, report.withdrawn, report.forgotten),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            (report.unchanged, report.rejected, report.deferred),
+            (0, 0, 0)
+        );
+        assert_eq!(report.remaining, 5);
+        assert_eq!(hub_tables(&store), before, "no table changed");
+        assert_eq!(
+            state::get(store.conn(), state::KEY_REV).unwrap(),
+            rev_before
+        );
+        assert_eq!(stub.requests().len(), requests_before, "nothing was sent");
+
+        let limited = PushOptions {
+            dry_run: true,
+            max_items: Some(3),
+        };
+        let report = run_push_with(&store, &config(), limited, settings()).unwrap();
+        assert_eq!(report.upserted + report.withdrawn + report.forgotten, 3);
+        assert_eq!(hub_tables(&store), before);
+    }
+
+    #[test]
+    fn a_dry_run_counts_deferred_rows() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (_old, _new, _extra) = superseded_setup(&store);
+        let before = hub_tables(&store);
+        let opts = PushOptions {
+            dry_run: true,
+            max_items: None,
+        };
+        let report = run_push_with(&store, &config(), opts, settings()).unwrap();
+        assert_eq!(report.result, "dry_run");
+        assert_eq!(
+            (report.upserted, report.deferred, report.remaining),
+            (2, 1, 3)
+        );
+        assert_eq!(hub_tables(&store), before);
+    }
+
+    // ── logs ────────────────────────────────────────────────────────────
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn info_and_warn_lines_carry_no_url_token_or_memory_text() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let calls_in_stub = Arc::clone(&calls);
+        let stub = StubServer::start_with(move |req| {
+            let mut n = calls_in_stub.lock().unwrap();
+            *n += 1;
+            match *n {
+                // The batch is refused, then its items go through singly.
+                1 => (413, "hub-supplied-text".to_string()),
+                2..=3 => accept(req),
+                _ => (401, "hub-supplied-text".to_string()),
+            }
+        });
+        let captured = Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // While exactly one dispatcher exists, tracing decides whether a
+        // log statement is enabled by asking the default of whichever
+        // thread reaches it first; a test running next to this one has
+        // none, and the statement would stay off for this thread too. A
+        // second dispatcher makes tracing ask every one of them.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let dir = tempfile::tempdir().unwrap();
+        let ids = tracing::dispatcher::with_default(&capture, || {
+            let store = file_store(&dir, &stub.url);
+            let mut m = memory("secret-topic", "secret-memory-text one", MemoryLayer::LTM);
+            m.keywords = vec!["secret-keyword".to_string()];
+            let a = store.store(m).unwrap();
+            let b = ltm(&store, "secret-memory-text two");
+            assert_eq!(push(&store).upserted, 2);
+            set_content(&store, &a, "secret-memory-text three");
+            assert_eq!(push(&store).result, "unauthorized");
+            // And a lock that cannot be taken.
+            let lock = database_lock_path(store.db_path(), PUSH_LOCK_SUFFIX);
+            std::fs::remove_file(&lock).unwrap();
+            std::fs::create_dir(&lock).unwrap();
+            assert_eq!(push(&store).result, "lock_error");
+            [a, b]
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("hub push finished"), "captured: {log}");
+        assert!(log.contains("WARN"), "captured: {log}");
+        let dir_name = dir.path().file_name().unwrap().to_str().unwrap();
+        for secret in [
+            TOKEN,
+            stub.url.as_str(),
+            "127.0.0.1",
+            "http",
+            "secret-memory-text",
+            "secret-topic",
+            "secret-keyword",
+            "hub-supplied-text",
+            dir_name,
+            "memories.db",
+            ids[0].as_str(),
+            ids[1].as_str(),
+        ] {
+            assert!(!log.contains(secret), "{secret:?} in a log line: {log}");
+        }
+    }
+}
