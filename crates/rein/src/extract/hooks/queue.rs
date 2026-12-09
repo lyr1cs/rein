@@ -12,7 +12,7 @@ pub enum MemoryJobMode {
     Full,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MemoryJob {
     pub id: String,
     pub mode: MemoryJobMode,
@@ -24,20 +24,15 @@ pub struct MemoryJob {
     pub source_query: Option<String>,
     pub text: String,
     /// Pre-stored artifact ID — worker links it to the derived episode after extraction.
-    #[serde(default)]
     pub artifact_id: Option<String>,
     /// Serialized SessionIngest JSON — lets the worker use the full report path.
-    #[serde(default)]
     pub session_json: Option<String>,
-    #[serde(default)]
     pub attempts: u32,
-    #[serde(default)]
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub created_at: String,
     /// Project the hook fired in (`extract/hooks/project.rs`). Absent on jobs
     /// queued before v1.6.0 and on jobs with no known project. A value that
     /// is not a string reads as absent.
-    #[serde(default, deserialize_with = "lenient_project")]
     pub project: Option<String>,
     /// Who the memories of this job are recorded for: exactly these entries,
     /// so an empty list records nobody. Every job this build queues has a
@@ -51,9 +46,9 @@ pub struct MemoryJob {
     /// queued hook, ingest and proxy jobs alike: `agent_label` and `project`
     /// are then recorded with origin `claimed` (`job_contributors`).
     /// `agent_label` stays the `agent:` search keyword either way.
-    /// Reading is lenient (`lenient_contributors`): a value that is not a
-    /// list reads as absent and an unreadable entry is left out.
-    #[serde(default, deserialize_with = "lenient_contributors")]
+    /// Reading is lenient (`read_contributors`): a value that is not a
+    /// list reads as absent, and an entry that is not a JSON object or
+    /// cannot be read is left out.
     pub provenance: Option<Vec<crate::store::provenance::Provenance>>,
     /// Whether the event that queued this job, or the last event whose text
     /// replaced the job's text, came from one of rein's own hook entry
@@ -66,44 +61,161 @@ pub struct MemoryJob {
     /// earlier v1.6.0 development build, whose `hook` and `local` entries
     /// are not relied on (`job_contributors`). A value that is not a boolean
     /// reads as absent.
-    #[serde(default, deserialize_with = "lenient_flag")]
     pub hook_captured: Option<bool>,
 }
 
-/// Read `provenance` without ever failing the queue line: a JSON list gives
-/// its readable entries (one that is not a contributor object is left out),
-/// anything else reads as an absent field.
-fn lenient_contributors<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<crate::store::provenance::Provenance>>, D::Error> {
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Array(entries) => Some(
-            entries
-                .into_iter()
-                .filter_map(|entry| serde_json::from_value(entry).ok())
-                .collect(),
-        ),
-        _ => None,
-    })
+/// The keys a queue line had before v1.6.0, read as rein 1.5.x read them: a
+/// line is a job when these parse, whatever its other keys hold.
+#[derive(Deserialize)]
+struct MemoryJobCore {
+    id: String,
+    mode: MemoryJobMode,
+    source: String,
+    source_label: String,
+    agent_label: String,
+    is_subagent: bool,
+    priority: u8,
+    source_query: Option<String>,
+    text: String,
+    #[serde(default)]
+    artifact_id: Option<String>,
+    #[serde(default)]
+    session_json: Option<String>,
+    #[serde(default)]
+    attempts: u32,
+    #[serde(default)]
+    next_attempt_at: Option<DateTime<Utc>>,
+    created_at: String,
 }
 
-/// Read `project` without ever failing the queue line: anything but a JSON
-/// string reads as an absent field.
-fn lenient_project<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(project) => Some(project),
-        _ => None,
-    })
+/// One of the keys v1.6.0 added to a queue line, as found on the line.
+#[derive(Clone, Copy, Default)]
+enum AddedKey<'a> {
+    #[default]
+    Absent,
+    /// The key occurs once; its value is kept unparsed.
+    Once(&'a serde_json::value::RawValue),
+    /// The key occurs more than once, which reads as absent.
+    Repeated,
 }
 
-/// Read `hook_captured` without ever failing the queue line: anything but a
-/// JSON boolean reads as an absent field.
-fn lenient_flag<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<bool>, D::Error> {
-    Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
+impl<'a> AddedKey<'a> {
+    fn seen(&mut self, value: &'a serde_json::value::RawValue) {
+        *self = match self {
+            AddedKey::Absent => AddedKey::Once(value),
+            _ => AddedKey::Repeated,
+        };
+    }
+
+    /// The value as `T`; `None` when the key is absent or repeated, the
+    /// value is `null`, or it does not parse as `T`.
+    fn read<T: Deserialize<'a>>(self) -> Option<T> {
+        match self {
+            AddedKey::Once(raw) => serde_json::from_str::<Option<T>>(raw.get()).ok().flatten(),
+            _ => None,
+        }
+    }
+}
+
+/// The three keys v1.6.0 added to a queue line, picked out without parsing
+/// their values, so that no value in them can make the line unreadable.
+#[derive(Default)]
+struct MemoryJobAddedKeys<'a> {
+    project: AddedKey<'a>,
+    provenance: AddedKey<'a>,
+    hook_captured: AddedKey<'a>,
+}
+
+impl<'de> Deserialize<'de> for MemoryJobAddedKeys<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = MemoryJobAddedKeys<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a queue line object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut keys = MemoryJobAddedKeys::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "project" => keys.project.seen(map.next_value()?),
+                        "provenance" => keys.provenance.seen(map.next_value()?),
+                        "hook_captured" => keys.hook_captured.seen(map.next_value()?),
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(keys)
+            }
+        }
+        deserializer.deserialize_map(Keys)
+    }
+}
+
+/// Read `provenance`: a JSON list gives its readable entries, anything else
+/// reads as an absent field. An entry is read only when it is a JSON object
+/// that parses as a contributor; every other entry is left out.
+fn read_contributors(key: AddedKey<'_>) -> Option<Vec<crate::store::provenance::Provenance>> {
+    let entries: Vec<&serde_json::value::RawValue> = key.read()?;
+    Some(
+        entries
+            .into_iter()
+            .filter(|entry| entry.get().trim_start().starts_with('{'))
+            .filter_map(|entry| serde_json::from_str(entry.get()).ok())
+            .collect(),
+    )
+}
+
+impl MemoryJob {
+    /// Parse one line of the queue file. The line is a job exactly when it
+    /// was one for rein 1.5.x (`MemoryJobCore`); `project`, `provenance` and
+    /// `hook_captured` are read afterwards, each on its own, and one that
+    /// cannot be read (or occurs twice) is absent.
+    fn from_line(line: &str) -> serde_json::Result<MemoryJob> {
+        let core: MemoryJobCore = serde_json::from_str(line)?;
+        let added: MemoryJobAddedKeys<'_> = serde_json::from_str(line).unwrap_or_default();
+        Ok(MemoryJob {
+            id: core.id,
+            mode: core.mode,
+            source: core.source,
+            source_label: core.source_label,
+            agent_label: core.agent_label,
+            is_subagent: core.is_subagent,
+            priority: core.priority,
+            source_query: core.source_query,
+            text: core.text,
+            artifact_id: core.artifact_id,
+            session_json: core.session_json,
+            attempts: core.attempts,
+            next_attempt_at: core.next_attempt_at,
+            created_at: core.created_at,
+            project: added.project.read(),
+            provenance: read_contributors(added.provenance),
+            hook_captured: added.hook_captured.read(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryJob {
+    /// Any JSON value is first taken unparsed and then read with
+    /// [`MemoryJob::from_line`], so every reader is equally tolerant.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        MemoryJob::from_line(raw.get()).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The text of a queue line and nothing else, for scans that compare texts.
+#[derive(Deserialize)]
+struct JobTextView<'a> {
+    #[serde(borrow)]
+    text: std::borrow::Cow<'a, str>,
 }
 
 /// Label the ingest op queues a job under when the caller named no agent.
@@ -177,7 +289,12 @@ fn downgraded(who: &crate::store::provenance::Provenance) -> crate::store::prove
 /// same agent and project: it is skipped when one is there and removed when
 /// one arrives. At a
 /// full list a `hook` or `local` entry replaces the last `claimed` entry in
-/// list order, when there is one; any other entry is dropped.
+/// list order, when there is one; any other entry is dropped. List order is
+/// the order of arrival, except that a text replace puts the new text's
+/// contributors first and the replaced text's right after them
+/// (`add_contributors`), so the entry replaced is the newest `claimed` one
+/// that did not supply a text the job held, and one that did only when no
+/// other `claimed` entry is left.
 fn push_contributor(
     list: &mut Vec<crate::store::provenance::Provenance>,
     who: &crate::store::provenance::Provenance,
@@ -266,8 +383,9 @@ enum StandIn {
 ///   when the event's text is byte-identical to the job's, otherwise its
 ///   `hook` / `local` entries are added as `claimed`;
 /// - the job takes the event's text: the event's entries come first,
-///   unchanged, then the job's earlier entries with `hook` / `local` turned
-///   into `claimed`, and `hook_captured` becomes the event's value.
+///   unchanged, then the job's `hook` / `local` entries turned into
+///   `claimed`, then the job's other entries in the order they had, and
+///   `hook_captured` becomes the event's value.
 ///
 /// Entries that name nobody are skipped, entries that are equal (after a
 /// downgrade too) are listed once, a `claimed` entry that a `hook` or
@@ -298,8 +416,13 @@ fn add_contributors(job: &mut MemoryJob, incoming: IncomingEvent<'_>, stand_in: 
             for who in incoming.contributors {
                 push_contributor(&mut list, who);
             }
-            for who in &before {
+            // Whoever supplied the replaced text comes next, so that at a
+            // full list an unrelated entry is the one that no longer fits.
+            for who in before.iter().filter(|who| is_trusted_origin(who.origin)) {
                 push_contributor(&mut list, &downgraded(who));
+            }
+            for who in before.iter().filter(|who| !is_trusted_origin(who.origin)) {
+                push_contributor(&mut list, who);
             }
             (list, incoming.hook_captured)
         }
@@ -706,7 +829,7 @@ fn _queue_memory_job(
             let mut lines: Vec<String> = queue_content.lines().map(str::to_string).collect();
             let oldest_checked = lines.len().saturating_sub(50);
             for idx in (oldest_checked..lines.len()).rev() {
-                if let Ok(mut existing) = serde_json::from_str::<MemoryJob>(&lines[idx]) {
+                if let Ok(mut existing) = MemoryJob::from_line(&lines[idx]) {
                     // Don't suppress a Full job if existing is Quick.
                     if is_full && matches!(existing.mode, MemoryJobMode::Quick) {
                         continue;
@@ -797,7 +920,7 @@ fn try_replace_pending_extension(
     // Scan newest-first: the most recent pending snapshot is the one this
     // extension grew from.
     for idx in (0..lines.len()).rev() {
-        let Ok(existing) = serde_json::from_str::<MemoryJob>(&lines[idx]) else {
+        let Ok(existing) = MemoryJob::from_line(&lines[idx]) else {
             continue;
         };
         if existing.agent_label != agent_label || existing.source != source {
@@ -876,7 +999,9 @@ fn rewrite_queue_lines_with(
 /// snapshot replaced the job's text), else the newest whose text the event's
 /// text extends. A job that merely resembles the event is left alone — it
 /// may be another agent's. Does nothing when no pending job matches: the
-/// earlier capture was already drained. Caller holds the queue advisory
+/// earlier capture was already drained. The scan reads only the text of each
+/// line, parses the one matching line as a job, and leaves the file alone
+/// when the job's list does not change. Caller holds the queue advisory
 /// lock; an error only means nobody was credited.
 fn credit_pending_duplicate(
     path: &std::path::Path,
@@ -894,31 +1019,39 @@ fn credit_pending_duplicate(
     if queue_content.is_empty() {
         return Ok(());
     }
-    let mut lines: Vec<String> = queue_content.lines().map(str::to_string).collect();
-    let jobs: Vec<Option<MemoryJob>> = lines
+    // Only the text of each line is read here; the one line that matches
+    // is parsed as a job. A line with a matching text that is not a job is
+    // passed over.
+    let lines: Vec<&str> = queue_content.lines().collect();
+    let mut texts: Vec<Option<JobTextView<'_>>> = lines
         .iter()
         .map(|line| serde_json::from_str(line).ok())
         .collect();
-    let newest = |matches: &dyn Fn(&MemoryJob) -> bool| {
-        (0..jobs.len())
-            .rev()
-            .find(|&idx| jobs[idx].as_ref().is_some_and(matches))
-    };
-    let found = newest(&|job| job.text == text)
-        .or_else(|| newest(&|job| job.text.len() > text.len() && job.text.starts_with(text)))
-        .or_else(|| {
-            newest(&|job| {
-                !job.text.is_empty() && job.text.len() < text.len() && text.starts_with(&job.text)
-            })
-        });
-    let Some(idx) = found else {
-        return Ok(());
-    };
-    let Some(mut job) = jobs[idx].clone() else {
-        return Ok(());
+    let (idx, mut job) = loop {
+        let newest = |matches: &dyn Fn(&str) -> bool| {
+            (0..texts.len())
+                .rev()
+                .find(|&idx| texts[idx].as_ref().is_some_and(|view| matches(&view.text)))
+        };
+        let found = newest(&|have| have == text)
+            .or_else(|| newest(&|have| have.len() > text.len() && have.starts_with(text)))
+            .or_else(|| {
+                newest(&|have| {
+                    !have.is_empty() && have.len() < text.len() && text.starts_with(have)
+                })
+            });
+        let Some(idx) = found else {
+            return Ok(());
+        };
+        match MemoryJob::from_line(lines[idx]) {
+            Ok(job) => break (idx, job),
+            Err(_) => texts[idx] = None,
+        }
     };
     if add_contributors(&mut job, incoming, StandIn::KeepsOwnText) {
-        lines[idx] = serde_json::to_string(&job)?;
+        let rewritten = serde_json::to_string(&job)?;
+        let mut lines: Vec<String> = lines.into_iter().map(str::to_string).collect();
+        lines[idx] = rewritten;
         rewrite_queue_lines(path, &lines)?;
     }
     Ok(())
@@ -1747,7 +1880,7 @@ async fn drain_memory_queue_locked(
     };
     let jobs = content
         .lines()
-        .filter_map(|line| serde_json::from_str::<MemoryJob>(line).ok())
+        .filter_map(|line| MemoryJob::from_line(line).ok())
         .collect::<Vec<_>>();
 
     let now = Utc::now();
@@ -1982,7 +2115,7 @@ fn queue_has_ready_job(path: &std::path::Path) -> bool {
     content
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .any(|line| match serde_json::from_str::<MemoryJob>(line) {
+        .any(|line| match MemoryJob::from_line(line) {
             Ok(job) => job.next_attempt_at.is_none_or(|ts| ts <= now),
             Err(_) => true,
         })
@@ -4428,6 +4561,75 @@ mod tests {
         );
     }
 
+    /// `line` holds a job with `PENDING_TEXT` queued under the label `codex`
+    /// from `hook_post`. It must parse, record `recorded`, cover a similar
+    /// event and be replaced by a longer snapshot of its text.
+    fn assert_odd_line_is_still_a_job(
+        name: &str,
+        line: &str,
+        recorded: &[(String, String, String)],
+    ) {
+        let job: MemoryJob = serde_json::from_str(line).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(job.text, PENDING_TEXT, "{name}");
+
+        // It records what can be read.
+        let (config, _tmp) = isolated_config();
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(all_contributors(&config), recorded, "{name}");
+
+        // It still covers a similar event, whose sender joins it.
+        let (config, _tmp) = isolated_config();
+        let path = queue_path(&config);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        assert_eq!(
+            enqueue_event(&config, "claude-code", Some(OTHER_PROJECT), SIMILAR_TEXT),
+            EnqueueOutcome::CoveredByPending,
+            "{name}"
+        );
+        let covered = only_pending_job(&config);
+        assert_eq!(covered.text, PENDING_TEXT, "{name}");
+        let mut expected = recorded.to_vec();
+        expected.push(triple("claude-code", OTHER_PROJECT, "claimed"));
+        expected.sort();
+        assert_eq!(job_triples(&covered), expected, "{name}");
+
+        // It is still replaced by a longer snapshot of its text.
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let longer = format!("{PENDING_TEXT} And one more turn.");
+        let outcome = try_replace_pending_extension(
+            &path,
+            "codex",
+            "hook_post",
+            &longer,
+            &MemoryJobMode::Quick,
+            &None,
+            &None,
+            IncomingEvent {
+                contributors: &[super::super::persist::hook_provenance(
+                    "codex",
+                    Some(OTHER_PROJECT),
+                )],
+                hook_captured: true,
+                text: &longer,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, Some(EnqueueOutcome::Replaced), "{name}");
+        let replaced = only_pending_job(&config);
+        assert_eq!(replaced.text, longer, "{name}");
+        let mut expected: Vec<_> = recorded
+            .iter()
+            .map(|(agent, project, origin)| {
+                let origin = if origin == "hook" { "claimed" } else { origin };
+                triple(agent, project, origin)
+            })
+            .collect();
+        expected.push(triple("codex", OTHER_PROJECT, "hook"));
+        expected.sort();
+        assert_eq!(job_triples(&replaced), expected, "{name}");
+    }
+
     /// A value of the wrong type in `provenance` or `hook_captured` must not
     /// make the line unreadable: the job would never be extracted and would
     /// no longer cover or absorb later events.
@@ -4506,6 +4708,14 @@ mod tests {
                 json!(true),
                 vec![],
             ),
+            // An entry is a JSON object; the same fields as a list are not
+            // an entry.
+            (
+                "array entry",
+                json!([["codex", TEST_PROJECT, "hook"]]),
+                json!(true),
+                vec![],
+            ),
         ];
         for (name, list, flag, recorded) in cases {
             let mut value =
@@ -4514,66 +4724,7 @@ mod tests {
             value["text"] = json!(PENDING_TEXT);
             value["provenance"] = list;
             value["hook_captured"] = flag;
-            let line = value.to_string();
-            let job: MemoryJob =
-                serde_json::from_str(&line).unwrap_or_else(|e| panic!("{name}: {e}"));
-
-            // It records what can be read.
-            let (config, _tmp) = isolated_config();
-            persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
-            assert_eq!(all_contributors(&config), recorded, "{name}");
-
-            // It still covers a similar event, whose sender joins it.
-            let (config, _tmp) = isolated_config();
-            let path = queue_path(&config);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, format!("{line}\n")).unwrap();
-            assert_eq!(
-                enqueue_event(&config, "claude-code", Some(OTHER_PROJECT), SIMILAR_TEXT),
-                EnqueueOutcome::CoveredByPending,
-                "{name}"
-            );
-            let covered = only_pending_job(&config);
-            assert_eq!(covered.text, PENDING_TEXT, "{name}");
-            let mut expected = recorded.clone();
-            expected.push(triple("claude-code", OTHER_PROJECT, "claimed"));
-            expected.sort();
-            assert_eq!(job_triples(&covered), expected, "{name}");
-
-            // It is still replaced by a longer snapshot of its text.
-            std::fs::write(&path, format!("{line}\n")).unwrap();
-            let longer = format!("{PENDING_TEXT} And one more turn.");
-            let outcome = try_replace_pending_extension(
-                &path,
-                "codex",
-                "hook_post",
-                &longer,
-                &MemoryJobMode::Quick,
-                &None,
-                &None,
-                IncomingEvent {
-                    contributors: &[super::super::persist::hook_provenance(
-                        "codex",
-                        Some(OTHER_PROJECT),
-                    )],
-                    hook_captured: true,
-                    text: &longer,
-                },
-            )
-            .unwrap();
-            assert_eq!(outcome, Some(EnqueueOutcome::Replaced), "{name}");
-            let replaced = only_pending_job(&config);
-            assert_eq!(replaced.text, longer, "{name}");
-            let mut expected: Vec<_> = recorded
-                .iter()
-                .map(|(agent, project, origin)| {
-                    let origin = if origin == "hook" { "claimed" } else { origin };
-                    triple(agent, project, origin)
-                })
-                .collect();
-            expected.push(triple("codex", OTHER_PROJECT, "hook"));
-            expected.sort();
-            assert_eq!(job_triples(&replaced), expected, "{name}");
+            assert_odd_line_is_still_a_job(name, &value.to_string(), &recorded);
         }
 
         // A `project` that is not a string reads as no project.
@@ -5939,7 +6090,9 @@ mod tests {
         assert_eq!(job_contributors(&job), vec![hook(TEST_PROJECT)]);
     }
 
-    /// Entries that a downgrade makes equal are listed once.
+    /// Entries that a downgrade makes equal are listed once: a `hook` and a
+    /// `local` entry for one agent and project both become that agent's
+    /// `claimed` entry when another firing's text replaces theirs.
     #[test]
     fn entries_made_equal_by_an_extension_downgrade_are_listed_once() {
         use crate::store::provenance::ProvenanceOrigin;
@@ -5949,20 +6102,23 @@ mod tests {
             enqueue_full_hook_event(&config, "codex", Some(TEST_PROJECT), &base),
             EnqueueOutcome::Enqueued
         );
-        // A caller that names the same agent and project, as a claim.
+        // A local ingest of the same bytes by the same agent in the same
+        // project.
         assert_eq!(
             enqueue_attributed(
                 &config,
                 MANUAL_INGEST_LABEL,
                 &base,
-                vec![who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Claimed)],
+                vec![who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Local)],
             ),
             EnqueueOutcome::SuppressedDuplicate
         );
-        // The job's `hook` entry for that agent and project covers it.
         assert_eq!(
-            only_pending_job(&config).provenance.map(|list| list.len()),
-            Some(1)
+            only_pending_job(&config).provenance,
+            Some(vec![
+                who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Hook),
+                who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Local),
+            ])
         );
         assert_eq!(
             enqueue_full_hook_event(&config, "codex", Some(OTHER_PROJECT), &extended),
@@ -5975,6 +6131,288 @@ mod tests {
                 who("codex", Some(OTHER_PROJECT), ProvenanceOrigin::Hook),
                 who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Claimed),
             ])
+        );
+    }
+
+    /// When a text is replaced at a full list, the contributors who supplied
+    /// the replaced text stay (as `claimed`) and an unrelated `claimed` entry
+    /// is the one that no longer fits.
+    #[test]
+    fn the_contributors_of_a_replaced_text_outlast_unrelated_claimed_entries() {
+        use crate::store::provenance::ProvenanceOrigin;
+        let (config, _tmp) = isolated_config();
+        let (base, extended) = growing_text();
+        let opening: String = base.chars().take(600).collect();
+        assert_eq!(
+            enqueue_full_hook_event(&config, "codex", Some(TEST_PROJECT), &base),
+            EnqueueOutcome::Enqueued
+        );
+        for n in 0..MAX_JOB_CONTRIBUTORS - 1 {
+            // Same opening, another ending: covered by the pending job.
+            let text = format!("{opening}\nRemote note number {n}.");
+            assert_eq!(
+                enqueue_attributed(
+                    &config,
+                    &format!("remote-{n}"),
+                    &text,
+                    vec![who(&format!("remote-{n}"), None, ProvenanceOrigin::Claimed)],
+                ),
+                EnqueueOutcome::CoveredByPending
+            );
+        }
+        assert_eq!(
+            enqueue_attributed(
+                &config,
+                MANUAL_INGEST_LABEL,
+                &base,
+                vec![who("rein-cli", None, ProvenanceOrigin::Local)],
+            ),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let full = only_pending_job(&config).provenance.unwrap();
+        assert_eq!(full.len(), MAX_JOB_CONTRIBUTORS);
+        assert_eq!(full[31], who("rein-cli", None, ProvenanceOrigin::Local));
+        assert_eq!(full[30].agent.as_deref(), Some("remote-29"));
+
+        assert_eq!(
+            enqueue_full_hook_event(&config, "codex", Some(OTHER_PROJECT), &extended),
+            EnqueueOutcome::Replaced
+        );
+        let list = only_pending_job(&config).provenance.unwrap();
+        assert_eq!(list.len(), MAX_JOB_CONTRIBUTORS);
+        // The author of the surviving text, then the two contributors of
+        // the replaced text, then the rest in the order they had.
+        assert_eq!(
+            list[..3],
+            [
+                who("codex", Some(OTHER_PROJECT), ProvenanceOrigin::Hook),
+                who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Claimed),
+                who("rein-cli", None, ProvenanceOrigin::Claimed),
+            ]
+        );
+        assert_eq!(list[3].agent.as_deref(), Some("remote-0"));
+        assert_eq!(list[31].agent.as_deref(), Some("remote-28"));
+
+        // A trusted entry that arrives now displaces the last `claimed`
+        // entry in list order, which is an unrelated one.
+        assert_eq!(
+            enqueue_attributed(
+                &config,
+                MANUAL_INGEST_LABEL,
+                &extended,
+                vec![who("rein-cli", Some(TEST_PROJECT), ProvenanceOrigin::Local)],
+            ),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let list = only_pending_job(&config).provenance.unwrap();
+        assert_eq!(list.len(), MAX_JOB_CONTRIBUTORS);
+        assert_eq!(
+            list[1..3],
+            [
+                who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Claimed),
+                who("rein-cli", None, ProvenanceOrigin::Claimed),
+            ]
+        );
+        assert_eq!(list[30].agent.as_deref(), Some("remote-27"));
+        assert_eq!(
+            list[31],
+            who("rein-cli", Some(TEST_PROJECT), ProvenanceOrigin::Local)
+        );
+    }
+
+    /// Values in the three v1.6.0 keys that rein 1.5.x would have skipped
+    /// without looking at them must not make the line unreadable now.
+    #[test]
+    fn a_line_stays_readable_whatever_the_new_keys_hold() {
+        let mut job = project_job(MemoryJobMode::Quick, Some(TEST_PROJECT));
+        job.text = PENDING_TEXT.to_string();
+        let line = serde_json::to_string(&job).unwrap();
+        let project = format!("\"project\":\"{TEST_PROJECT}\"");
+        let list = format!(
+            "\"provenance\":[{{\"agent\":\"codex\",\"project\":\"{TEST_PROJECT}\",\"origin\":\"hook\"}}]"
+        );
+        let flag = "\"hook_captured\":true";
+        for part in [project.as_str(), list.as_str(), flag] {
+            assert!(line.contains(part), "{part}");
+        }
+        // The list holds the project too; the key of the job comes first.
+        let with_project =
+            |value: &str| line.replacen(&project, &format!("\"project\":{value}"), 1);
+        let with_list = |value: &str| line.replace(&list, &format!("\"provenance\":{value}"));
+        let with_flag = |value: &str| line.replace(flag, &format!("\"hook_captured\":{value}"));
+        let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        let hook = vec![triple("codex", TEST_PROJECT, "hook")];
+        let claimed = vec![triple("codex", TEST_PROJECT, "claimed")];
+        let cases: Vec<(&str, String, Vec<(String, String, String)>)> = vec![
+            // Deep nesting.
+            ("deep list entry", with_list(&format!("[{deep}]")), vec![]),
+            (
+                "deep list",
+                with_list(&format!("{{\"a\":{deep}}}")),
+                claimed.clone(),
+            ),
+            ("deep project", with_project(&deep), hook.clone()),
+            ("deep flag", with_flag(&deep), claimed.clone()),
+            // A number no float can hold.
+            ("huge number flag", with_flag("1e999"), claimed.clone()),
+            ("huge number project", with_project("1e999"), hook.clone()),
+            ("huge number list", with_list("-1e999"), claimed.clone()),
+            (
+                "huge number in an entry",
+                line.replace(&list, &list.replace("{\"agent\"", "{\"n\":1e999,\"agent\"")),
+                hook.clone(),
+            ),
+            // A lone surrogate.
+            (
+                "lone surrogate project",
+                with_project("\"\\ud800\""),
+                hook.clone(),
+            ),
+            (
+                "lone surrogate entry",
+                with_list("[{\"agent\":\"\\udc00\",\"origin\":\"hook\"}]"),
+                vec![],
+            ),
+            // A key that occurs twice reads as absent.
+            (
+                "project twice",
+                with_project(&format!("\"{TEST_PROJECT}\",\"project\":\"other\"")),
+                hook.clone(),
+            ),
+            (
+                "list twice",
+                line.replace(&list, &format!("{list},{list}")),
+                claimed.clone(),
+            ),
+            (
+                "flag twice",
+                with_flag("true,\"hook_captured\":true"),
+                claimed.clone(),
+            ),
+        ];
+        let unreadable: Vec<&str> = cases
+            .iter()
+            .filter(|(_, odd, _)| serde_json::from_str::<MemoryJob>(odd).is_err())
+            .map(|(name, _, _)| *name)
+            .collect();
+        assert_eq!(unreadable, Vec::<&str>::new(), "lines that do not parse");
+        // rein 1.5.x did not know the three keys and read every one of
+        // these lines as a job.
+        for (name, odd, _) in &cases {
+            assert!(serde_json::from_str::<MemoryJobCore>(odd).is_ok(), "{name}");
+        }
+        for (name, odd, recorded) in &cases {
+            assert_ne!(odd, &line, "{name}");
+            assert_odd_line_is_still_a_job(name, odd, recorded);
+        }
+        // The project of such a line is gone with the odd value.
+        for name in [
+            "deep project",
+            "huge number project",
+            "lone surrogate project",
+            "project twice",
+        ] {
+            let odd = &cases.iter().find(|case| case.0 == name).unwrap().1;
+            assert_eq!(
+                serde_json::from_str::<MemoryJob>(odd).unwrap().project,
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    /// The most common outcome, a repeat of something already queued whose
+    /// sender is already listed, leaves the queue file alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_suppressed_duplicate_that_adds_nobody_does_not_touch_the_queue_file() {
+        use std::os::unix::fs::MetadataExt;
+        let (config, _tmp) = isolated_config();
+        let path = queue_path(&config);
+        enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT);
+        enqueue_event(
+            &config,
+            "codex",
+            Some(TEST_PROJECT),
+            "Rotating the database credentials takes two steps and a restart.",
+        );
+        assert_eq!(
+            enqueue_event(&config, "claude-code", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let before = std::fs::read(&path).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        for agent in ["codex", "claude-code", "Claude-Code@run2"] {
+            assert_eq!(
+                enqueue_event(&config, agent, Some(TEST_PROJECT), PENDING_TEXT),
+                EnqueueOutcome::SuppressedDuplicate
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            inode,
+            "the file was not replaced"
+        );
+        assert!(!path.with_extension("tmp-replace").exists());
+    }
+
+    /// Crediting looks at the text of each line only; a line that has the
+    /// event's text but is not a job is passed over for an older job.
+    #[test]
+    fn crediting_passes_over_a_line_with_matching_text_that_is_not_a_job() {
+        let (config, _tmp) = isolated_config();
+        enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT);
+        let path = queue_path(&config);
+        let good = std::fs::read_to_string(&path).unwrap();
+        let not_a_job = serde_json::json!({ "text": PENDING_TEXT, "id": 7 }).to_string();
+        std::fs::write(&path, format!("{good}{not_a_job}\n")).unwrap();
+        assert_eq!(
+            enqueue_event(&config, "claude-code", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let after = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = after.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], not_a_job);
+        let job: MemoryJob = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(
+            job_triples(&job),
+            vec![
+                triple("claude-code", TEST_PROJECT, "hook"),
+                triple("codex", TEST_PROJECT, "hook"),
+            ]
+        );
+    }
+
+    /// The drain writes a job it reschedules back through serde. For a line
+    /// with a list and no capture flag that writes `"hook_captured":null`,
+    /// which must still read as "no flag".
+    #[test]
+    fn a_rescheduled_line_without_a_capture_flag_still_has_no_flag() {
+        use crate::store::provenance::ProvenanceOrigin;
+        let (config, _tmp) = isolated_config();
+        let mut value =
+            serde_json::to_value(project_job(MemoryJobMode::Quick, Some(TEST_PROJECT))).unwrap();
+        value.as_object_mut().unwrap().remove("hook_captured");
+        let job: MemoryJob = serde_json::from_str(&value.to_string()).unwrap();
+        assert_eq!(
+            job.provenance,
+            Some(vec![who(
+                "codex",
+                Some(TEST_PROJECT),
+                ProvenanceOrigin::Hook
+            )])
+        );
+        let written = serde_json::to_string(&reschedule_job(&config, job)).unwrap();
+        assert!(written.contains("\"hook_captured\":null"), "{written}");
+        let job: MemoryJob = serde_json::from_str(&written).unwrap();
+        assert_eq!(job.attempts, 1);
+        assert_eq!(job.hook_captured, None);
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(
+            single_memory_rows(&config),
+            vec![triple("codex", TEST_PROJECT, "claimed")]
         );
     }
 
