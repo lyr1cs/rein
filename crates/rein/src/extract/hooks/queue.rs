@@ -949,27 +949,10 @@ fn try_replace_pending_extension(
 
 /// Replace the queue file with `lines`. Caller holds the queue advisory lock.
 fn rewrite_queue_lines(path: &std::path::Path, lines: &[String]) -> anyhow::Result<()> {
-    rewrite_queue_lines_with(path, lines, std::fs::File::sync_all)
-}
-
-/// [`rewrite_queue_lines`] with the step that flushes the temporary file to
-/// disk passed in.
-fn rewrite_queue_lines_with(
-    path: &std::path::Path,
-    lines: &[String],
-    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
-) -> anyhow::Result<()> {
-    // Atomic rewrite (tmp + rename), mirroring save_recent_events.
+    // Atomic rewrite (tmp + rename), mirroring save_recent_events. Not
+    // synced to disk, as before v1.6.0: this runs under the enqueue lock.
     let tmp = path.with_extension("tmp-replace");
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all((lines.join("\n") + "\n").as_bytes())?;
-        // Flushed before it takes the queue file's place when the platform
-        // allows. A flush that fails is not an error: the lines are written
-        // and the rename below is what replaces the queue.
-        let _ = sync(&file);
-    }
+    std::fs::write(&tmp, lines.join("\n") + "\n")?;
     // codex R13 P2: the rename replaces the destination INODE — carry the
     // existing queue file's permissions onto the tmp so a restrictive mode
     // (e.g. 0600 from a prior umask) is never silently loosened to the
@@ -4747,18 +4730,15 @@ mod tests {
         assert_eq!(all_contributors(&config), Vec::new());
     }
 
-    /// Flushing the rewritten queue file is best-effort: a failed flush
-    /// leaves the rewrite, and with it the enqueue, successful.
+    /// The rewrite replaces the queue file through a temporary file that is
+    /// gone afterwards.
     #[test]
-    fn a_failed_flush_does_not_fail_the_queue_rewrite() {
+    fn the_queue_rewrite_replaces_the_file_and_leaves_no_temporary_file() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let path = tmp.path().join("memory_queue");
         std::fs::write(&path, "old\n").unwrap();
         let lines = vec!["new-1".to_string(), "new-2".to_string()];
-        rewrite_queue_lines_with(&path, &lines, |_| {
-            Err(std::io::Error::other("flush refused"))
-        })
-        .expect("the rewrite succeeds without the flush");
+        rewrite_queue_lines(&path, &lines).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new-1\nnew-2\n");
         assert!(!path.with_extension("tmp-replace").exists());
     }
@@ -6357,10 +6337,10 @@ mod tests {
         assert!(!path.with_extension("tmp-replace").exists());
     }
 
-    /// Crediting looks at the text of each line only; a line that has the
-    /// event's text but is not a job is passed over for an older job.
+    /// A line whose text matches the event but which fails the full parse
+    /// is passed over, and the scan goes on to the next matching line.
     #[test]
-    fn crediting_passes_over_a_line_with_matching_text_that_is_not_a_job() {
+    fn crediting_passes_over_a_matching_line_that_fails_the_full_parse() {
         let (config, _tmp) = isolated_config();
         enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT);
         let path = queue_path(&config);

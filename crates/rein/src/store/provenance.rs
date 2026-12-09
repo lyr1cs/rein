@@ -251,7 +251,9 @@ impl SqliteStore {
 
     /// Rows for exactly this memory id, ordered by `first_seen`, then agent,
     /// project and origin.
-    pub fn provenance_for(&self, memory_id: &str) -> ReinResult<Vec<ProvenanceRow>> {
+    // Nothing outside tests reads the table yet (the hub upload will).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn provenance_for(&self, memory_id: &str) -> ReinResult<Vec<ProvenanceRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT agent, project, origin, first_seen, last_seen FROM memory_provenance
              WHERE memory_id = ?1 ORDER BY first_seen, agent, project, origin",
