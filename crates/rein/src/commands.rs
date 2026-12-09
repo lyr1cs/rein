@@ -492,6 +492,55 @@ pub fn handle_proxy_off() -> anyhow::Result<()> {
     Ok(())
 }
 
+// The `rein hub` handlers only print: what they do, and every line of
+// text, is in `rein::hub::admin`, where it is tested.
+
+pub fn handle_hub_enable(
+    store: &store::SqliteStore,
+    config: &ReinConfig,
+    opts: rein::hub::admin::EnableOptions,
+) -> anyhow::Result<()> {
+    let outcome = rein::hub::admin::enable(store, config, &opts)?;
+    print!("{}", outcome.render());
+    Ok(())
+}
+
+pub fn handle_hub_disable(store: &store::SqliteStore) -> anyhow::Result<()> {
+    rein::hub::admin::disable(store)?;
+    print!("{}", rein::hub::admin::DISABLED_TEXT);
+    Ok(())
+}
+
+pub fn handle_hub_status(
+    store: &store::SqliteStore,
+    config: &ReinConfig,
+    json: bool,
+) -> anyhow::Result<()> {
+    let status = rein::hub::admin::status(store, config)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        print!("{}", status.render());
+    }
+    Ok(())
+}
+
+/// Prints the report. Any result but `ok`, `busy` or `dry_run` is returned
+/// as an error, which makes the process exit with 1.
+pub fn handle_hub_push(
+    store: &store::SqliteStore,
+    config: &ReinConfig,
+    dry_run: bool,
+    limit: Option<usize>,
+) -> anyhow::Result<()> {
+    let report = rein::hub::admin::push_now(store, config, dry_run, limit)?;
+    print!("{}", rein::hub::admin::render_push(&report));
+    if !rein::hub::admin::push_succeeded(report.result) {
+        anyhow::bail!("hub push did not complete: {}", report.result);
+    }
+    Ok(())
+}
+
 pub async fn handle_providers_status(
     config: &ReinConfig,
     probe: bool,

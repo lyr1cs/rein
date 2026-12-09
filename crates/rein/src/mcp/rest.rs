@@ -1090,10 +1090,13 @@ fn api_providers_reveal(config: &ReinConfig, body: Option<&[u8]>) -> BoxedRespon
         return error_response(StatusCode::BAD_REQUEST, "missing credential id");
     };
     // The owner token and the proxy token authenticate callers to this
-    // server; they are never provider credentials. Even if a surface's
-    // `api_key_env` is pointed at one of them, this route does not hand
-    // them out.
-    if matches!(id, "env:REIN_HTTP_TOKEN" | "env:REIN_PROXY_TOKEN") {
+    // server, and the hub token authenticates this device to the hub; they
+    // are never provider credentials. Even if a surface's `api_key_env` is
+    // pointed at one of them, this route does not hand them out.
+    if matches!(
+        id,
+        "env:REIN_HTTP_TOKEN" | "env:REIN_PROXY_TOKEN" | "env:REIN_HUB_TOKEN"
+    ) {
         return error_response(StatusCode::NOT_FOUND, "unknown or absent credential");
     }
     let report = crate::ops::handlers::providers::collect(config, None);
@@ -2339,6 +2342,40 @@ mod tests {
             let response = api_providers_reveal(&config, Some(&body));
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{id}");
         }
+    }
+
+    // Nor the hub token: it authenticates this device to the hub.
+    #[test]
+    fn reveal_refuses_the_hub_token_like_the_owner_and_proxy_tokens() {
+        let mut config = ReinConfig::default();
+        config
+            .secrets
+            .insert("REIN_HUB_TOKEN".into(), "hubtok-TESTVALUE-0000-3f2a".into());
+        config
+            .secrets
+            .insert("REIN_HTTP_TOKEN".into(), "file-owner-secret".into());
+        // Listed, so only the refusal keeps it from being handed out.
+        assert!(crate::ops::handlers::providers::collect(&config, None)
+            .credentials
+            .iter()
+            .any(|c| c.id == "env:REIN_HUB_TOKEN" && c.present));
+        let reveal = |id: &str| {
+            let body = serde_json::to_vec(&json!({ "credential": id })).unwrap();
+            api_providers_reveal(&config, Some(&body))
+        };
+        let hub = reveal("env:REIN_HUB_TOKEN");
+        let owner = reveal("env:REIN_HTTP_TOKEN");
+        assert_eq!(hub.status(), StatusCode::NOT_FOUND);
+        assert_eq!(hub.status(), owner.status());
+        assert_eq!(
+            hub.headers().get(hyper::header::CONTENT_TYPE),
+            owner.headers().get(hyper::header::CONTENT_TYPE)
+        );
+        assert_eq!(
+            format!("{:?}", hub.headers()),
+            format!("{:?}", owner.headers()),
+            "the same response as for the owner token"
+        );
     }
 
     #[tokio::test]

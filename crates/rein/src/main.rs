@@ -173,6 +173,11 @@ enum Commands {
         #[command(subcommand)]
         action: KeysAction,
     },
+    /// Push long-term memories to a rein hub (off until `rein hub enable`)
+    Hub {
+        #[command(subcommand)]
+        action: HubAction,
+    },
     /// Provider wiring and API-key status (masked keys); `status` is the default action
     Providers {
         /// Call each provider once to verify its key (same as `providers status --probe`)
@@ -299,6 +304,38 @@ enum ProvidersAction {
     Vendors {
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubAction {
+    /// Switch hub sync on for this database and mark what has to be uploaded
+    Enable {
+        /// Base URL of the hub, e.g. https://hub.example
+        #[arg(long, value_name = "URL")]
+        hub: String,
+        /// Accept a plain http:// URL to a host that is not loopback
+        #[arg(long)]
+        allow_http: bool,
+        /// Do not push after `rein gc`; only `rein hub push` sends
+        #[arg(long)]
+        no_push_after_gc: bool,
+    },
+    /// Switch hub sync off; what the hub holds goes stale until the next enable
+    Disable,
+    /// Show the switch, the hub host, and what is pending or held
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send what is pending now (needs REIN_HUB_TOKEN; see `rein keys set`)
+    Push {
+        /// Count what would be sent; send and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Send at most this many items
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
     },
 }
 
@@ -582,6 +619,31 @@ async fn main() -> anyhow::Result<()> {
             // Set / Unset returned before the config load above.
             KeysAction::Set { .. } | KeysAction::Unset { .. } => unreachable!(),
         },
+        // After the config load: every hub command works on the opened
+        // database, and a push needs the token from the secrets.
+        Some(Commands::Hub { action }) => {
+            let store = config.open_store()?;
+            match action {
+                HubAction::Enable {
+                    hub,
+                    allow_http,
+                    no_push_after_gc,
+                } => commands::handle_hub_enable(
+                    &store,
+                    &config,
+                    rein::hub::admin::EnableOptions {
+                        hub_url: hub,
+                        allow_http,
+                        push_after_gc: !no_push_after_gc,
+                    },
+                )?,
+                HubAction::Disable => commands::handle_hub_disable(&store)?,
+                HubAction::Status { json } => commands::handle_hub_status(&store, &config, json)?,
+                HubAction::Push { dry_run, limit } => {
+                    commands::handle_hub_push(&store, &config, dry_run, limit)?
+                }
+            }
+        }
         Some(Commands::Gui { action }) => match action {
             ServiceAction::On => commands::handle_gui_on()?,
             ServiceAction::Off => commands::handle_gui_off()?,
@@ -643,6 +705,71 @@ fn augment_with_inventory(mut cmd: clap::Command) -> clap::Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cli_parses_hub_subcommands() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Some(Commands::Hub { action })) => action,
+            Ok(_) => panic!("{args:?} did not parse as a hub command"),
+            Err(e) => panic!("{args:?}: {e}"),
+        };
+        match parse(&["rein", "hub", "enable", "--hub", "https://hub.example"]) {
+            HubAction::Enable {
+                hub,
+                allow_http,
+                no_push_after_gc,
+            } => {
+                assert_eq!(hub, "https://hub.example");
+                assert!(!allow_http && !no_push_after_gc);
+            }
+            _ => panic!("expected enable"),
+        }
+        match parse(&[
+            "rein",
+            "hub",
+            "enable",
+            "--hub",
+            "http://10.0.0.2:8080",
+            "--allow-http",
+            "--no-push-after-gc",
+        ]) {
+            HubAction::Enable {
+                allow_http,
+                no_push_after_gc,
+                ..
+            } => assert!(allow_http && no_push_after_gc),
+            _ => panic!("expected enable"),
+        }
+        assert!(matches!(
+            parse(&["rein", "hub", "disable"]),
+            HubAction::Disable
+        ));
+        assert!(matches!(
+            parse(&["rein", "hub", "status"]),
+            HubAction::Status { json: false }
+        ));
+        assert!(matches!(
+            parse(&["rein", "hub", "status", "--json"]),
+            HubAction::Status { json: true }
+        ));
+        assert!(matches!(
+            parse(&["rein", "hub", "push"]),
+            HubAction::Push {
+                dry_run: false,
+                limit: None
+            }
+        ));
+        assert!(matches!(
+            parse(&["rein", "hub", "push", "--dry-run", "--limit", "25"]),
+            HubAction::Push {
+                dry_run: true,
+                limit: Some(25)
+            }
+        ));
+        // The hub URL is required, and `rein sync` stays what it was.
+        assert!(Cli::try_parse_from(["rein", "hub", "enable"]).is_err());
+        assert!(Cli::try_parse_from(["rein", "hub"]).is_err());
+    }
 
     #[test]
     fn test_cli_parses_doctor_flags() {

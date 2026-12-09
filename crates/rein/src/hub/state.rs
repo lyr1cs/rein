@@ -4,9 +4,11 @@
 //! Keys: `enabled` (`'1'` | `'0'`), `hub_url`, `allow_http`, `push_after_gc`,
 //! `db_path`, `rev`, `last_push_at`, `last_push_result`.
 //!
-//! Every function takes the caller's connection and opens no transaction, so
-//! it joins whatever transaction or savepoint the caller holds.
+//! Every function that reads or writes the table takes the caller's
+//! connection and opens no transaction, so it joins whatever transaction or
+//! savepoint the caller holds.
 
+use crate::store::SqliteStore;
 use crate::types::error::{ReinError, ReinResult};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -15,6 +17,7 @@ pub const KEY_REV: &str = "rev";
 pub const KEY_HUB_URL: &str = "hub_url";
 pub const KEY_ALLOW_HTTP: &str = "allow_http";
 pub const KEY_DB_PATH: &str = "db_path";
+pub const KEY_PUSH_AFTER_GC: &str = "push_after_gc";
 pub const KEY_LAST_PUSH_AT: &str = "last_push_at";
 pub const KEY_LAST_PUSH_RESULT: &str = "last_push_result";
 
@@ -43,6 +46,36 @@ pub fn set(conn: &Connection, key: &str, value: &str) -> ReinResult<()> {
 /// database that has no `hub_state` table.
 pub fn is_enabled(conn: &Connection) -> bool {
     matches!(get(conn, KEY_ENABLED), Ok(Some(value)) if value == "1")
+}
+
+/// Whether the store is an in-memory database: it has no path to record
+/// and takes no lock file.
+pub fn is_in_memory(store: &SqliteStore) -> bool {
+    store.db_path().to_str() == Some(":memory:")
+}
+
+/// The canonical path of the store's database file, as `db_path` records
+/// it. `None` when the path cannot be resolved or is not valid UTF-8.
+pub fn canonical_db_path(store: &SqliteStore) -> Option<String> {
+    std::fs::canonicalize(store.db_path())
+        .ok()?
+        .to_str()
+        .map(str::to_string)
+}
+
+/// Whether this database is the one hub sync was enabled for: its canonical
+/// path equals the recorded `db_path`. An in-memory database always is; a
+/// database with no recorded path, or whose path cannot be resolved, is not.
+pub fn is_enabled_database(store: &SqliteStore) -> ReinResult<bool> {
+    if is_in_memory(store) {
+        return Ok(true);
+    }
+    let recorded = get(store.conn(), KEY_DB_PATH)?;
+    let actual = std::fs::canonicalize(store.db_path()).ok();
+    Ok(match (recorded, actual) {
+        (Some(recorded), Some(actual)) => std::path::Path::new(&recorded) == actual,
+        _ => false,
+    })
 }
 
 /// The next value of the `rev` counter: 1 on first use, then 2, 3, …
@@ -74,7 +107,6 @@ pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::SqliteStore;
 
     #[test]
     fn get_and_set_round_trip_and_overwrite() {

@@ -80,7 +80,7 @@ pub fn endpoint(hub_url: &str, allow_http: bool) -> Result<reqwest::Url, PushErr
     Ok(url)
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     // The parsed host, never a prefix of the URL text: `127.0.0.1.evil.example`
     // is a domain name. An IPv6 host comes in brackets.
     let bare = host.trim_start_matches('[').trim_end_matches(']');

@@ -176,6 +176,7 @@ pub async fn run(config: &ReinConfig, options: DoctorOptions) -> DoctorReport {
                             checks.push(check_judge_calibration(&store, config));
                             checks.push(check_judge_call_ledger(&store, config));
                             checks.push(check_judge_cache_size(config));
+                            checks.push(check_hub_sync(&store, config));
                         }
                         Err(e) => checks.push(fail_in(
                             DoctorCategory::Storage,
@@ -3944,6 +3945,46 @@ fn format_judge_calibration_surface(
 }
 
 /// v0.27.1 — rolling 24h judge_call_ledger usage vs daily_call_cap.
+/// Hub sync: OK `disabled` while off; when on, the pending count and the
+/// last push, with a WARN for a missing token, plain http to a host that
+/// is not loopback, another database than the enabled one, or a last push
+/// that did not end `ok`. Names the hub by nothing at all.
+fn check_hub_sync(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
+    let diagnosis = match crate::hub::admin::diagnose(store, config) {
+        Ok(diagnosis) => diagnosis,
+        // The error text can quote the database path.
+        Err(_) => {
+            return warn_in(
+                DoctorCategory::Configuration,
+                "hub_sync",
+                "the hub tables could not be read",
+            )
+        }
+    };
+    let status = &diagnosis.status;
+    if !status.enabled {
+        return ok_in(DoctorCategory::Configuration, "hub_sync", "disabled");
+    }
+    let last = match (&status.last_push_result, &status.last_push_at) {
+        (Some(result), Some(at)) => match crate::hub::admin::age_of(at, chrono::Utc::now()) {
+            Some(age) => format!("last push {result} {age} ago"),
+            None => format!("last push {result}"),
+        },
+        (Some(result), None) => format!("last push {result}"),
+        (None, _) => "never pushed".to_string(),
+    };
+    let summary = format!("enabled: {} pending, {last}", status.pending);
+    if diagnosis.warnings.is_empty() {
+        ok_in(DoctorCategory::Configuration, "hub_sync", summary)
+    } else {
+        warn_in(
+            DoctorCategory::Configuration,
+            "hub_sync",
+            format!("{summary}; {}", diagnosis.warnings.join("; ")),
+        )
+    }
+}
+
 fn check_judge_call_ledger(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
     if !config.ars.llm_judge.enabled {
         return ok_in(
@@ -4147,6 +4188,125 @@ mod tests {
             updated_at: chrono::Utc::now(),
             last_accessed: chrono::Utc::now(),
         }
+    }
+
+    fn hub_check(setup: impl FnOnce(&crate::store::SqliteStore), token: bool) -> DoctorCheck {
+        let tempdir = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tempdir);
+        if token {
+            config
+                .secrets
+                .insert("REIN_HUB_TOKEN".into(), "hubtok-TESTVALUE-0000-3f2a".into());
+        }
+        let store = config.open_store().unwrap();
+        setup(&store);
+        check_hub_sync(&store, &config)
+    }
+
+    fn hub_enable(store: &crate::store::SqliteStore, url: &str, allow_http: bool) {
+        let opts = crate::hub::admin::EnableOptions {
+            hub_url: url.to_string(),
+            allow_http,
+            push_after_gc: true,
+        };
+        crate::hub::admin::enable(store, &ReinConfig::default(), &opts).unwrap();
+    }
+
+    fn hub_set(store: &crate::store::SqliteStore, key: &str, value: &str) {
+        crate::hub::state::set(store.conn(), key, value).unwrap();
+    }
+
+    #[test]
+    fn hub_sync_check_is_ok_and_disabled_while_off() {
+        let never = hub_check(|_| {}, false);
+        assert_eq!(never.name, "hub_sync");
+        assert_eq!(never.status, CheckStatus::Ok);
+        assert_eq!(never.message, "disabled");
+        let switched_off = hub_check(
+            |store| {
+                hub_enable(store, "https://hub.example", false);
+                hub_set(store, "last_push_result", "unauthorized");
+                crate::hub::admin::disable(store).unwrap();
+            },
+            false,
+        );
+        assert_eq!(switched_off.status, CheckStatus::Ok);
+        assert_eq!(switched_off.message, "disabled");
+    }
+
+    #[test]
+    fn hub_sync_check_reports_pending_and_the_last_push_when_healthy() {
+        let never_pushed = hub_check(
+            |store| {
+                store
+                    .store(test_memory("hub", "hub memory", "hub content"))
+                    .unwrap();
+                hub_enable(store, "https://hub.example/secret-base-path", false);
+            },
+            true,
+        );
+        assert_eq!(never_pushed.status, CheckStatus::Ok, "{never_pushed:?}");
+        assert!(never_pushed.message.starts_with("enabled: "));
+        assert!(never_pushed.message.contains("pending, never pushed"));
+
+        let pushed = hub_check(
+            |store| {
+                hub_enable(store, "https://hub.example/secret-base-path", false);
+                let at = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+                hub_set(store, "last_push_at", &at);
+                hub_set(store, "last_push_result", "ok");
+            },
+            true,
+        );
+        assert_eq!(pushed.status, CheckStatus::Ok, "{pushed:?}");
+        assert_eq!(pushed.message, "enabled: 0 pending, last push ok 3h ago");
+        for check in [&never_pushed, &pushed] {
+            for secret in ["TESTVALUE", "secret-base-path", "hub.example", "https"] {
+                assert!(!check.message.contains(secret), "{}", check.message);
+            }
+        }
+    }
+
+    #[test]
+    fn hub_sync_check_warns_about_each_thing_that_is_wrong() {
+        let no_token = hub_check(
+            |store| hub_enable(store, "https://hub.example", false),
+            false,
+        );
+        assert_eq!(no_token.status, CheckStatus::Warn);
+        assert!(no_token.message.contains("REIN_HUB_TOKEN is missing"));
+
+        let plain_http = hub_check(|store| hub_enable(store, "http://hub.example", true), true);
+        assert_eq!(plain_http.status, CheckStatus::Warn);
+        assert!(plain_http.message.contains("plain http"));
+
+        let loopback_http = hub_check(|store| hub_enable(store, "http://127.0.0.1:9", false), true);
+        assert_eq!(loopback_http.status, CheckStatus::Ok, "{loopback_http:?}");
+
+        let other_database = hub_check(
+            |store| {
+                hub_enable(store, "https://hub.example", false);
+                hub_set(store, "db_path", "/somewhere/else.db");
+            },
+            true,
+        );
+        assert_eq!(other_database.status, CheckStatus::Warn);
+        assert!(other_database.message.contains("not the database"));
+        assert!(!other_database.message.contains("else.db"));
+
+        let failed = hub_check(
+            |store| {
+                hub_enable(store, "https://hub.example", false);
+                hub_set(store, "last_push_at", &chrono::Utc::now().to_rfc3339());
+                hub_set(store, "last_push_result", "unreachable");
+            },
+            true,
+        );
+        assert_eq!(failed.status, CheckStatus::Warn);
+        assert!(failed.message.contains("last push unreachable"));
+        assert!(failed
+            .message
+            .contains("the last push ended with `unreachable`"));
     }
 
     fn temp_config(tempdir: &tempfile::TempDir) -> ReinConfig {
@@ -5260,6 +5420,14 @@ provider = "inherit"
             .find(|c| c.name == "proxy_auth")
             .unwrap();
         assert_eq!(proxy.status, CheckStatus::Fail);
+
+        let hub = report
+            .checks
+            .iter()
+            .find(|c| c.name == "hub_sync")
+            .expect("the hub_sync check is registered");
+        assert_eq!(hub.status, CheckStatus::Ok);
+        assert_eq!(hub.message, "disabled");
 
         let queues = report.checks.iter().find(|c| c.name == "queues").unwrap();
         assert_eq!(queues.status, CheckStatus::Warn);

@@ -440,6 +440,20 @@ pub fn collect(cfg: &ReinConfig, store: Option<&SqliteStore>) -> ProviderStatusR
             status: status.to_string(),
         });
     }
+    // The hub token is not a provider key and has no surface: it is listed
+    // so `rein keys list` shows whether it is set, masked like the others.
+    let hub = credential_for(cfg, crate::hub::push::HUB_TOKEN_SECRET, None);
+    if !credentials.iter().any(|c| c.id == hub.id) {
+        credentials.push(CredentialStatus {
+            id: hub.id,
+            kind: hub.kind,
+            present: hub.present,
+            masked: hub.masked,
+            used_by: vec!["hub".to_string()],
+            warning: hub.warning,
+            probe: None,
+        });
+    }
     let vector_index = store.map(|s| vector_index_status(cfg, s));
     ProviderStatusReport {
         surfaces,
@@ -997,6 +1011,45 @@ mod tests {
         assert!(gem.masked.is_none());
         assert!(gem.used_by.contains(&"embedding".to_string()));
         assert!(gem.used_by.contains(&"extract".to_string()));
+    }
+
+    #[test]
+    fn the_hub_token_is_listed_as_a_credential_used_by_hub() {
+        let hub_token = |cfg: &ReinConfig| {
+            collect(cfg, None)
+                .credentials
+                .into_iter()
+                .find(|c| c.id == "env:REIN_HUB_TOKEN")
+                .expect("the hub token is listed")
+        };
+        let mut cfg = ReinConfig::default();
+        let absent = hub_token(&cfg);
+        assert!(!absent.present);
+        assert_eq!(absent.kind, "env");
+        assert!(absent.masked.is_none());
+        assert_eq!(absent.used_by, ["hub"]);
+
+        cfg.secrets
+            .insert("REIN_HUB_TOKEN".into(), "hubtok-TESTVALUE-0000-3f2a".into());
+        let report = collect(&cfg, None);
+        let present = hub_token(&cfg);
+        assert!(present.present);
+        assert_eq!(present.kind, "secrets_file");
+        assert_eq!(present.masked.as_deref(), Some("hubt••••3f2a"));
+        assert_eq!(present.used_by, ["hub"]);
+        assert!(present.warning.is_none() && present.probe.is_none());
+        // Not a surface, and listed after the provider keys.
+        assert!(report.surfaces.iter().all(|s| s.surface != "hub"));
+        assert_eq!(
+            report.credentials.last().map(|c| c.id.as_str()),
+            Some("env:REIN_HUB_TOKEN")
+        );
+        for output in [
+            serde_json::to_string(&report).unwrap(),
+            render_human(&report),
+        ] {
+            assert!(!output.contains("TESTVALUE"), "plaintext leaked: {output}");
+        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ commands and inventory-backed operation commands.
 | `rein dashboard` | none | Print local service status. |
 | `rein gui on/off` | `on`, `off` | Manage the GUI service. |
 | `rein proxy on/off` | `on`, `off` | Manage the record-only proxy service. |
+| `rein hub enable/disable/status/push` | `enable --hub <url> [--allow-http] [--no-push-after-gc]`, `status [--json]`, `push [--dry-run] [--limit N]` | Push long-term memories to a rein hub. Off until enabled; the token is the secret `REIN_HUB_TOKEN`. |
 | `rein judge-calibrate-cron` | `--verbose` | Run the judge calibration cron over archived samples. |
 | `rein trust-measurement` | none | Show ARS release gate, eval gates, index consistency, background observability, and active-learning status. |
 

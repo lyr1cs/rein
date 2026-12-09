@@ -130,17 +130,9 @@ pub(crate) fn run_push_with(
         ..PushReport::new(result)
     };
 
-    let in_memory = store.db_path().to_str() == Some(":memory:");
-    if !in_memory {
-        let recorded = state::get(conn, state::KEY_DB_PATH)?;
-        let actual = std::fs::canonicalize(store.db_path()).ok();
-        let same = match (recorded, actual) {
-            (Some(recorded), Some(actual)) => std::path::Path::new(&recorded) == actual,
-            _ => false,
-        };
-        if !same {
-            return Ok(ended("wrong_database"));
-        }
+    let in_memory = state::is_in_memory(store);
+    if !state::is_enabled_database(store)? {
+        return Ok(ended("wrong_database"));
     }
 
     // The URL before the token: `HubClient` checks them in that order.

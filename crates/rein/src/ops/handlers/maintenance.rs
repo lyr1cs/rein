@@ -223,6 +223,11 @@ pub struct GcOutput {
     /// when the pipeline skipped because another pass held the lock).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<crate::ops::pipeline_run::PipelineRunRecord>,
+    /// Result word of the hub push that followed this gc. Present only for
+    /// a real run on the command line with hub sync enabled and
+    /// `push_after_gc` on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_push: Option<String>,
 }
 
 impl GcOutput {
@@ -294,6 +299,9 @@ impl IntoCliText for GcOutput {
                 s.push('\n');
                 s.push_str(&summary);
             }
+            if let Some(result) = &self.hub_push {
+                s.push_str(&format!("\nHub push: {result}"));
+            }
             s
         }
     }
@@ -317,10 +325,16 @@ impl OpsRuntime {
             .threshold
             .unwrap_or(self.config.decay.prune_threshold);
         let config = self.config.clone();
+        let on_cli = self.surface() == crate::ops::runtime::SurfaceKind::Cli;
 
         self.with_store(|store| {
             let outcome = crate::ops::run_gc_adaptive(store, &config, threshold, dry_run)?;
+            // After gc's own work, and never part of its result: a push
+            // that does not complete is logged there and left for the next.
+            let hub_push = crate::hub::admin::wants_push_after_gc(store, on_cli, dry_run)
+                .then(|| crate::hub::admin::push_after_gc(store, &config).to_string());
             Ok(GcOutput {
+                hub_push,
                 decayed: outcome.decayed,
                 pruned: outcome.pruned,
                 concepts: outcome.concepts,
@@ -1812,6 +1826,103 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         (OpsRuntime::for_cli(Arc::new(config)), tmp)
+    }
+
+    // ── gc and the hub push that follows it ─────────────────────────────
+
+    /// A file database with hub sync enabled for a hub URL the client
+    /// refuses, so a push ends as `config` before any request is made.
+    fn hub_enabled_config(push_after_gc: bool) -> (Arc<ReinConfig>, tempfile::TempDir) {
+        use crate::hub::state;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut config = ReinConfig::default();
+        config.database.path = tmp
+            .path()
+            .join("memories.db")
+            .to_string_lossy()
+            .into_owned();
+        config.embedding.provider = "none".to_string();
+        let store = config.open_store().expect("open store");
+        let conn = store.conn();
+        let canonical = state::canonical_db_path(&store).expect("canonical path");
+        state::set(conn, state::KEY_ENABLED, "1").unwrap();
+        state::set(conn, state::KEY_HUB_URL, "http://hub.invalid").unwrap();
+        state::set(conn, state::KEY_ALLOW_HTTP, "0").unwrap();
+        state::set(conn, state::KEY_DB_PATH, &canonical).unwrap();
+        state::set(
+            conn,
+            state::KEY_PUSH_AFTER_GC,
+            if push_after_gc { "1" } else { "0" },
+        )
+        .unwrap();
+        (Arc::new(config), tmp)
+    }
+
+    fn last_hub_push_result(config: &ReinConfig) -> Option<String> {
+        let store = config.open_store().expect("open store");
+        crate::hub::state::get(store.conn(), crate::hub::state::KEY_LAST_PUSH_RESULT).unwrap()
+    }
+
+    #[test]
+    fn gc_on_the_cli_is_followed_by_a_hub_push_whose_failure_does_not_fail_gc() {
+        let (config, _tmp) = hub_enabled_config(true);
+        let runtime = OpsRuntime::for_cli(Arc::clone(&config));
+        let out = runtime
+            .gc(GcParams::default())
+            .expect("gc succeeds whatever the push did");
+        assert_eq!(last_hub_push_result(&config).as_deref(), Some("config"));
+        assert_eq!(out.to_json()["hub_push"], "config");
+        assert!(out.to_cli_text().ends_with("\nHub push: config"));
+        assert_eq!(runtime.take_exit_code(), None);
+    }
+
+    #[test]
+    fn gc_pushes_nothing_off_the_cli_in_a_dry_run_or_when_not_asked_to() {
+        let dry = GcParams {
+            dry_run: true,
+            ..GcParams::default()
+        };
+        type Make = fn(Arc<ReinConfig>) -> OpsRuntime;
+        let cases: [(&str, bool, Make, GcParams); 4] = [
+            ("mcp", true, OpsRuntime::for_mcp, GcParams::default()),
+            ("rest", true, OpsRuntime::for_rest, GcParams::default()),
+            ("cli dry run", true, OpsRuntime::for_cli, dry),
+            (
+                "cli, push_after_gc off",
+                false,
+                OpsRuntime::for_cli,
+                GcParams::default(),
+            ),
+        ];
+        for (what, push_after_gc, make, params) in cases {
+            let (config, _tmp) = hub_enabled_config(push_after_gc);
+            let out = make(Arc::clone(&config)).gc(params).expect("gc");
+            assert_eq!(last_hub_push_result(&config), None, "{what}");
+            let json = out.to_json();
+            assert!(json.get("hub_push").is_none(), "{what}: {json}");
+            assert!(!out.to_cli_text().contains("Hub push"), "{what}");
+            assert!(!out.to_markdown().contains("Hub push"), "{what}");
+        }
+    }
+
+    #[test]
+    fn gc_with_hub_sync_never_enabled_has_the_output_it_always_had() {
+        let (runtime, _tmp) = runtime_for_cleanup_test();
+        let out = runtime.gc(GcParams::default()).expect("gc");
+        let json = out.to_json();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "pipeline")
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["concepts", "decayed", "dry_run", "pruned", "threshold"]
+        );
+        assert!(!out.to_cli_text().contains("Hub push"));
     }
 
     #[test]

@@ -550,6 +550,66 @@ While the stamp and the configuration disagree, vector writes are refused and
 new memories stay FTS-only; that is the existing safety behaviour, not a
 regression.
 
+## Hub Sync
+
+Hub sync uploads this device's long-term memories to a rein hub you run. It is
+off until you enable it, and it is unrelated to `rein sync` and `[sync]`, which
+are the Supermemory integration.
+
+```bash
+rein keys set REIN_HUB_TOKEN        # the device token the hub gave you
+rein hub enable --hub https://hub.example
+rein hub status
+rein hub push
+```
+
+- `rein hub enable --hub <url> [--allow-http] [--no-push-after-gc]` switches it
+  on for the current database, records the settings in the database (not in
+  `config.toml`), marks every long-term memory and everything the hub already
+  holds for another look, and prints how many items are pending. The URL must
+  be `https://`; `http://` is accepted only for a loopback host or with
+  `--allow-http`. Running it again is safe, and is how you change the options.
+- `rein hub disable` switches it off. Nothing is deleted locally and nothing is
+  sent; the hub's copy goes stale until the next `rein hub enable`.
+- `rein hub status [--json]` shows the switch, the hub's host name, whether the
+  token is set, how many items are pending, how many memories the hub holds,
+  how many were withdrawn, and the time and result of the last push. It never
+  prints the token or the rest of the URL.
+- `rein hub push [--dry-run] [--limit N]` sends what is pending and prints a
+  report. It exits with 1 unless the result is `ok`, `busy` (another push is
+  running) or `dry_run`. Other results: `unauthorized` (token missing or
+  refused), `unreachable`, `protocol`, `config` (unusable hub URL),
+  `wrong_database`, `lock_error`, `disabled`.
+
+Unless you pass `--no-push-after-gc`, every `rein gc` run from the command line
+is followed by a push of at most 500 items. A push that fails there is logged
+as a warning and does not change what `rein gc` reports or its exit code;
+whatever was not sent stays pending. `rein doctor` has a `hub_sync` check.
+
+**The token.** The hub identifies the device by the bearer token in
+`REIN_HUB_TOKEN`. Store it with `rein keys set REIN_HUB_TOKEN` (or set it in
+the process environment, which wins). `rein keys list` shows it masked, and
+the GUI cannot reveal it.
+
+**What is uploaded.** For each long-term memory, and for a memory that replaces
+one already uploaded: the memory text, topic, summary, keywords, importance,
+layer, source, and created/updated times; and for each contributor its agent
+label, its project identifier (derived from a git remote or a directory name),
+and its first-seen and last-seen times. Short-term memories that replace
+nothing, vectors and the internal `agent:` keywords are not uploaded. When you
+delete a memory the hub holds, the next push withdraws it there; when you
+forget one, the next push tells the hub to forget it.
+
+**Before you upgrade.** This version moves the database to schema version 6
+on first open, whether or not you enable hub sync. A database opened once by
+this version can no longer be opened by rein 1.5.x, so keep a copy of
+`~/.rein/memories.db` from before the upgrade if you may want to go back.
+After upgrading, restart every running rein process (`rein serve`, the GUI and
+proxy services, every agent's stdio MCP server, queue workers): an older
+process left running cannot open the upgraded database and drops fields from
+queue lines it rewrites. Hub sync is enabled per database file: a copy of the
+database at another path does not push until `rein hub enable` is run on it.
+
 ## Diagnostics
 
 Run a normal diagnostic:
@@ -698,3 +758,8 @@ misreading it, and the database downgrade guard behaves the same way for
 schema version 4. If you roll the binary back to v1.2.x, roll back the config
 file with it and keep a pre-upgrade database copy — the newer-stamped
 artifacts are intentionally not readable by older binaries.
+
+v1.6.0 moves the database to schema version 6 (version 5 adds the
+`memory_provenance` table, version 6 the hub outbox tables); the config schema
+version is unchanged. The same guard applies: rein 1.5.x refuses a version-6
+database. See [Hub Sync](#hub-sync).

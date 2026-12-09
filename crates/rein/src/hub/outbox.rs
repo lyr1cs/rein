@@ -255,7 +255,10 @@ pub fn note_forgotten(conn: &Connection, memory_id: &str) {
 
 /// Runs `body` as one transaction: its own when the connection has none
 /// open, a savepoint inside the caller's otherwise.
-fn in_transaction<T>(conn: &Connection, body: impl FnOnce() -> ReinResult<T>) -> ReinResult<T> {
+pub(crate) fn in_transaction<T>(
+    conn: &Connection,
+    body: impl FnOnce() -> ReinResult<T>,
+) -> ReinResult<T> {
     let (begin, commit, rollback) = if conn.is_autocommit() {
         ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK")
     } else {
