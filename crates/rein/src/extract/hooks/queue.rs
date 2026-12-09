@@ -38,10 +38,14 @@ pub struct MemoryJob {
     /// queued before v1.6.0 and on jobs with no known project.
     #[serde(default)]
     pub project: Option<String>,
-    /// Who the memories of this job are recorded for, when that is not the
-    /// hook runtime. Absent (hook jobs, and every job queued before this
-    /// field existed): `agent_label` and `project` with origin `hook`.
-    /// Present: exactly these entries, so an empty list records nobody.
+    /// Who the memories of this job are recorded for. Absent (a hook job
+    /// nothing was merged into, and every job queued before this field
+    /// existed): `agent_label` and `project` with origin `hook`. Present:
+    /// exactly these entries, so an empty list records nobody. A list is
+    /// written when the caller named the contributors (ingest, proxy) and
+    /// when a later event was dropped or merged in favour of this job while
+    /// it was pending: the job's own contributor first, then everyone whose
+    /// event it stood in for (`add_contributors`).
     /// `agent_label` stays the `agent:` search keyword either way.
     #[serde(default)]
     pub provenance: Option<Vec<crate::store::provenance::Provenance>>,
@@ -54,13 +58,27 @@ pub const MANUAL_INGEST_LABEL: &str = "manual-ingest";
 /// The contributor entries a job's memories are stored with; see
 /// [`MemoryJob::provenance`].
 fn job_contributors(job: &MemoryJob) -> Vec<crate::store::provenance::Provenance> {
-    match &job.provenance {
-        Some(entries) => entries.clone(),
+    event_contributors(
+        &job.agent_label,
+        job.project.as_deref(),
+        job.provenance.as_deref(),
+    )
+}
+
+/// The contributors of one queued event: its explicit list when it has one
+/// (an empty list is nobody), otherwise the hook runtime's label and project.
+fn event_contributors(
+    agent_label: &str,
+    project: Option<&str>,
+    provenance: Option<&[crate::store::provenance::Provenance]>,
+) -> Vec<crate::store::provenance::Provenance> {
+    match provenance {
+        Some(entries) => entries.to_vec(),
         None => {
-            let mut who = super::persist::hook_provenance(&job.agent_label, job.project.as_deref());
+            let mut who = super::persist::hook_provenance(agent_label, project);
             // An ingest job queued by an older build carries the fallback
             // label in `agent_label`; nobody goes by that name.
-            if job.agent_label == MANUAL_INGEST_LABEL {
+            if agent_label == MANUAL_INGEST_LABEL {
                 who.agent = None;
             }
             vec![who]
@@ -68,25 +86,36 @@ fn job_contributors(job: &MemoryJob) -> Vec<crate::store::provenance::Provenance
     }
 }
 
-/// Whether two queued events would be recorded for the same contributor:
-/// the same agent once the per-run suffix is dropped
-/// (`collapse_agent_label`, so two runs of one subagent type match), the
-/// same project (unknown matches unknown only) and the same explicit
-/// contributor list. One event may stand in for another — be suppressed as
-/// its duplicate, be covered by its pending job, replace it — only when
-/// this holds; otherwise the second contributor would never be recorded.
-fn same_attribution(
-    a_label: &str,
-    a_project: Option<&str>,
-    a_provenance: Option<&[crate::store::provenance::Provenance]>,
-    b_label: &str,
-    b_project: Option<&str>,
-    b_provenance: Option<&[crate::store::provenance::Provenance]>,
+/// Add the contributors of an event that `job` stands in for (the event was
+/// suppressed as its duplicate, covered by it, or replaced its text). A job
+/// without a list first gets its own contributor written out, so nothing it
+/// was already recorded for changes. Entries that are already present (same
+/// collapsed agent, project and origin) and entries that name nobody are
+/// skipped. Returns whether the job changed; the job's label, project and
+/// retry state are never touched.
+fn add_contributors(
+    job: &mut MemoryJob,
+    incoming: &[crate::store::provenance::Provenance],
 ) -> bool {
-    use crate::store::provenance::collapse_agent_label;
-    collapse_agent_label(a_label) == collapse_agent_label(b_label)
-        && a_project == b_project
-        && a_provenance == b_provenance
+    let mut list = job_contributors(job);
+    let mut changed = false;
+    for who in incoming {
+        if who.is_empty() {
+            continue;
+        }
+        let known = list
+            .iter()
+            .any(|have| have.origin == who.origin && have.normalized() == who.normalized());
+        if !known {
+            list.push(who.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        list.retain(|who| !who.is_empty());
+        job.provenance = Some(list);
+    }
+    changed
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,14 +198,14 @@ pub struct QueueGroupDiagnostics {
 struct RecentEventEntry {
     fingerprint: String,
     /// v0.37 hook-dup fix: sha256 of the FULL normalized event text (not the
-    /// 2000-char preview `fingerprint`). Used for the cross-run (same contributor) exact
+    /// 2000-char preview `fingerprint`). Used for the cross-agent-label exact
     /// duplicate check so a shared preamble with a differing tail cannot
     /// false-suppress a distinct event. `#[serde(default)]` → legacy cache
     /// rows deserialize to "" and never cross-match.
     #[serde(default)]
     full_fingerprint: String,
     /// v0.37 hook-dup fix: whether the event was queued as a Full extraction.
-    /// The exact-duplicate path must NOT let an incoming Full job
+    /// The cross-agent exact-duplicate path must NOT let an incoming Full job
     /// be suppressed by a stored Quick one (Full is higher fidelity), mirroring
     /// the pending-queue Full-over-Quick exception. `#[serde(default)]` → legacy
     /// rows default to `false` (Quick), which only ever loosens suppression.
@@ -200,14 +229,6 @@ struct RecentEventEntry {
     normalized_len: usize,
     preview: String,
     agent_label: String,
-    /// Project the event fired in. `#[serde(default)]` → cache rows written
-    /// before the project was recorded read as unknown.
-    #[serde(default)]
-    project: Option<String>,
-    /// The job's explicit contributor list ([`MemoryJob::provenance`]);
-    /// absent for hook events and for older cache rows.
-    #[serde(default)]
-    provenance: Option<Vec<crate::store::provenance::Provenance>>,
     created_at: DateTime<Utc>,
 }
 
@@ -405,18 +426,26 @@ fn _queue_memory_job(
     )?;
     let path = queue_path(config);
     with_advisory_lock(&lock_path(config), true, || {
+        // Who this event would be recorded for. Whenever it is dropped or
+        // merged in favour of a job that is still pending, these names go
+        // onto that job; who sent the text never decides whether it is
+        // extracted again.
+        let contributors =
+            event_contributors(&agent_label, project.as_deref(), provenance.as_deref());
         let verdict = suppress_duplicate_event(
             config,
             source,
             &agent_label,
-            project.as_deref(),
-            provenance.as_deref(),
             is_subagent,
             matches!(mode, MemoryJobMode::Full),
             source_query.as_deref(),
             &text,
         )?;
         if verdict == SuppressVerdict::Duplicate {
+            // The earlier capture may still be waiting in the queue; when
+            // it has already been drained the event is dropped as before
+            // and its contributor is not recorded.
+            credit_pending_duplicate(&path, source, source_query.as_deref(), &text, &contributors)?;
             let mut stats = load_worker_stats(config);
             stats.suppressed_duplicates += 1;
             let _ = save_worker_stats(config, &stats);
@@ -441,8 +470,7 @@ fn _queue_memory_job(
                 &mode,
                 &artifact_id,
                 &session_json,
-                project.as_deref(),
-                provenance.as_deref(),
+                &contributors,
             )? {
                 return Ok(replaced);
             }
@@ -455,22 +483,12 @@ fn _queue_memory_job(
             let preview: String = text.chars().take(500).collect();
             let is_full = matches!(mode, MemoryJobMode::Full);
             let queue_content = std::fs::read_to_string(&path).unwrap_or_default();
-            for line in queue_content.lines().rev().take(50) {
-                if let Ok(existing) = serde_json::from_str::<MemoryJob>(line) {
+            let mut lines: Vec<String> = queue_content.lines().map(str::to_string).collect();
+            let oldest_checked = lines.len().saturating_sub(50);
+            for idx in (oldest_checked..lines.len()).rev() {
+                if let Ok(mut existing) = serde_json::from_str::<MemoryJob>(&lines[idx]) {
                     // Don't suppress a Full job if existing is Quick.
                     if is_full && matches!(existing.mode, MemoryJobMode::Quick) {
-                        continue;
-                    }
-                    // A pending job stands in for this event only when it
-                    // would be attributed the same way.
-                    if !same_attribution(
-                        &existing.agent_label,
-                        existing.project.as_deref(),
-                        existing.provenance.as_deref(),
-                        &agent_label,
-                        project.as_deref(),
-                        provenance.as_deref(),
-                    ) {
                         continue;
                     }
                     if crate::extract::similarity(
@@ -481,6 +499,12 @@ fn _queue_memory_job(
                         // Already queued with same or higher fidelity — the
                         // content reaches extraction via the pending job
                         // (codex R8 P2: NOT a drop, but also not exact).
+                        // The pending job now also answers for this event's
+                        // contributors.
+                        if add_contributors(&mut existing, &contributors) {
+                            lines[idx] = serde_json::to_string(&existing)?;
+                            rewrite_queue_lines(&path, &lines)?;
+                        }
                         return Ok(EnqueueOutcome::CoveredByPending);
                     }
                 }
@@ -513,14 +537,14 @@ fn _queue_memory_job(
 }
 
 /// v1.2 audit F2: replace a still-pending job that the incoming text strictly
-/// extends (same source and same attribution, pending text is a byte prefix of
-/// the incoming text — the growing-transcript shape). Keeps the pending job's
-/// queue position, id and project but swaps in the longer text, the latest
-/// artifact id and session payload, and resets the retry counters (the
-/// content changed). A pending job from another project, or one whose
-/// project is unknown when the incoming one is known (and the reverse), is
-/// never replaced. Returns Ok(None) when nothing pending matches. Caller
-/// holds the queue advisory lock.
+/// extends (same agent once the per-run suffix is dropped + same source,
+/// pending text is a byte prefix of the incoming text — the growing-transcript
+/// shape). Keeps the pending job's queue position, id, agent label and
+/// project but swaps in the longer text, the latest artifact id and session
+/// payload, and resets the retry counters (the content changed). The
+/// project is not compared; `contributors` (who the incoming event would be
+/// recorded for) are added to the job. Returns Ok(None) when nothing pending
+/// matches. Caller holds the queue advisory lock.
 #[allow(clippy::too_many_arguments)]
 fn try_replace_pending_extension(
     path: &std::path::Path,
@@ -530,9 +554,9 @@ fn try_replace_pending_extension(
     mode: &MemoryJobMode,
     artifact_id: &Option<String>,
     session_json: &Option<String>,
-    project: Option<&str>,
-    provenance: Option<&[crate::store::provenance::Provenance]>,
+    contributors: &[crate::store::provenance::Provenance],
 ) -> anyhow::Result<Option<EnqueueOutcome>> {
+    use crate::store::provenance::collapse_agent_label;
     let queue_content = std::fs::read_to_string(path).unwrap_or_default();
     if queue_content.is_empty() {
         return Ok(None);
@@ -546,14 +570,7 @@ fn try_replace_pending_extension(
             continue;
         };
         if existing.source != source
-            || !same_attribution(
-                &existing.agent_label,
-                existing.project.as_deref(),
-                existing.provenance.as_deref(),
-                agent_label,
-                project,
-                provenance,
-            )
+            || collapse_agent_label(&existing.agent_label) != collapse_agent_label(agent_label)
         {
             continue;
         }
@@ -565,14 +582,21 @@ fn try_replace_pending_extension(
             updated.session_json = session_json.clone();
             updated.attempts = 0;
             updated.next_attempt_at = None;
+            add_contributors(&mut updated, contributors);
             lines[idx] = serde_json::to_string(&updated)?;
             replaced_at = Some(idx);
             break;
         }
     }
-    let Some(_) = replaced_at else {
+    if replaced_at.is_none() {
         return Ok(None);
-    };
+    }
+    rewrite_queue_lines(path, &lines)?;
+    Ok(Some(EnqueueOutcome::Replaced))
+}
+
+/// Replace the queue file with `lines`. Caller holds the queue advisory lock.
+fn rewrite_queue_lines(path: &std::path::Path, lines: &[String]) -> anyhow::Result<()> {
     // Atomic rewrite (tmp + rename), mirroring save_recent_events.
     let tmp = path.with_extension("tmp-replace");
     std::fs::write(&tmp, lines.join("\n") + "\n")?;
@@ -593,7 +617,70 @@ fn try_replace_pending_extension(
         let _ = std::fs::remove_file(path);
     }
     std::fs::rename(&tmp, path)?;
-    Ok(Some(EnqueueOutcome::Replaced))
+    Ok(())
+}
+
+/// An event was just suppressed as a duplicate of a recent one. When the
+/// capture it repeats is still pending, add the event's contributors to that
+/// job. The recent-events entry that matched carries no job id (and may have
+/// been written by another suppressed event), so the job is found by content:
+/// the newest pending job with the same text, else the newest whose text
+/// extends it (a later snapshot replaced the job's text), else — among the
+/// newest 50 jobs, the window the covered-by-pending check uses — the newest
+/// that passes the suppressor's own preview test. Does nothing when no
+/// pending job matches — the earlier capture was already drained. Caller
+/// holds the queue advisory lock.
+fn credit_pending_duplicate(
+    path: &std::path::Path,
+    source: &str,
+    source_query: Option<&str>,
+    text: &str,
+    contributors: &[crate::store::provenance::Provenance],
+) -> anyhow::Result<()> {
+    if contributors.iter().all(|who| who.is_empty()) {
+        return Ok(());
+    }
+    let queue_content = std::fs::read_to_string(path).unwrap_or_default();
+    if queue_content.is_empty() {
+        return Ok(());
+    }
+    let mut lines: Vec<String> = queue_content.lines().map(str::to_string).collect();
+    let jobs: Vec<Option<MemoryJob>> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let newest = |matches: &dyn Fn(&MemoryJob) -> bool, oldest_checked: usize| {
+        (oldest_checked..jobs.len())
+            .rev()
+            .find(|&idx| jobs[idx].as_ref().is_some_and(matches))
+    };
+    let preview_of = |source: &str, query: Option<&str>, text: &str| -> String {
+        normalized_event_text(source, query, text)
+            .chars()
+            .take(RECENT_EVENT_PREVIEW_CHARS)
+            .collect()
+    };
+    let found = newest(&|job| job.text == text, 0)
+        .or_else(|| newest(&|job| job.text.starts_with(text), 0))
+        .or_else(|| {
+            let preview = preview_of(source, source_query, text);
+            newest(
+                &|job| {
+                    let theirs = preview_of(&job.source, job.source_query.as_deref(), &job.text);
+                    theirs == preview || crate::extract::similarity(&theirs, &preview) > 0.94
+                },
+                jobs.len().saturating_sub(50),
+            )
+        });
+    let Some(idx) = found else {
+        return Ok(());
+    };
+    let mut job = jobs[idx].clone().expect("matched lines parsed");
+    if add_contributors(&mut job, contributors) {
+        lines[idx] = serde_json::to_string(&job)?;
+        rewrite_queue_lines(path, &lines)?;
+    }
+    Ok(())
 }
 
 /// Unconditional worker-process spawn — no env guard, no cooldown. Used by
@@ -2424,13 +2511,13 @@ fn append_raw_archive(
     append_jsonl(&path, &serde_json::to_string(&payload)?)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Chars of normalized event text the recent-events preview keeps.
+const RECENT_EVENT_PREVIEW_CHARS: usize = 2000;
+
 fn suppress_duplicate_event(
     config: &ReinConfig,
     source: &str,
     agent_label: &str,
-    project: Option<&str>,
-    provenance: Option<&[crate::store::provenance::Provenance]>,
     is_subagent: bool,
     is_full: bool,
     source_query: Option<&str>,
@@ -2447,7 +2534,7 @@ fn suppress_duplicate_event(
 
     let normalized = normalized_event_text(source, source_query, text);
     let normalized_len = normalized.chars().count();
-    const PREVIEW_CHARS: usize = 2000;
+    const PREVIEW_CHARS: usize = RECENT_EVENT_PREVIEW_CHARS;
     let preview: String = normalized.chars().take(PREVIEW_CHARS).collect();
     let fingerprint = sha256_hex(&preview);
     let tail: String = normalized
@@ -2469,8 +2556,10 @@ fn suppress_duplicate_event(
     //   - source-agnostic → the same buffered content re-queued by different
     //     hooks (mid-session `hook_post` flush vs `hook_stop` /
     //     `hook_stop_incremental`) hashes identically and IS caught.
-    // Byte-identical text from one contributor within the window can only be
-    // a double-capture, never two independent observations.
+    // Byte-identical text across agent labels within the window can only be a
+    // double-capture, never two independent observations. Who sent it is
+    // not compared here or below: the caller adds a suppressed event's
+    // contributors to the pending job it repeats (`credit_pending_duplicate`).
     let full_fingerprint = sha256_hex(text);
 
     let mut saw_duplicate = false;
@@ -2484,33 +2573,19 @@ fn suppress_duplicate_event(
         if is_full && !item.is_full {
             continue;
         }
-        // An earlier event makes this one a duplicate only when both would
-        // be recorded for the same contributor. The same text seen by
-        // another agent, or in another project, is extracted again so that
-        // its contributor reaches the memory. Applies to every path below.
-        if !same_attribution(
-            &item.agent_label,
-            item.project.as_deref(),
-            item.provenance.as_deref(),
-            agent_label,
-            project,
-            provenance,
-        ) {
-            continue;
-        }
-        // FULL-content exact match: catches the post-flush + stop re-queue of
-        // identical buffered content even when the two firings carry
-        // different hook sources or run ids of one agent. Hashing the full
-        // text (not the truncated preview) means a shared preamble with a
-        // differing tail cannot false-suppress a distinct event. Guarded on
-        // non-empty so legacy cache rows (no `full_fingerprint`) never match.
+        // FULL-content, cross-agent exact match: catches the post-flush + stop
+        // re-queue of identical buffered content even when the two firings
+        // carry different hook sources / agent labels. Hashing the full text
+        // (not the truncated preview) means a shared preamble with a differing
+        // tail cannot false-suppress a distinct event. Guarded on non-empty so
+        // legacy cache rows (no `full_fingerprint`) never cross-match.
         if !item.full_fingerprint.is_empty() && item.full_fingerprint == full_fingerprint {
             saw_duplicate = true;
             break;
         }
-        // Same-run path: truncated-preview fingerprint + fuzzy similarity,
-        // scoped to the exact agent label (run id included) so similar
-        // content from another run is not suppressed here.
+        // Within-agent path: truncated-preview fingerprint + fuzzy similarity,
+        // scoped to the same agent so genuinely distinct agents' similar
+        // content is not cross-suppressed.
         if item.agent_label != agent_label {
             continue;
         }
@@ -2573,8 +2648,6 @@ fn suppress_duplicate_event(
         normalized_len,
         preview,
         agent_label: agent_label.to_string(),
-        project: project.map(str::to_string),
-        provenance: provenance.map(<[_]>::to_vec),
         created_at: now,
     });
     if state.items.len() > config.async_memory.recent_event_cache_size {
@@ -2772,7 +2845,7 @@ mod tests {
         // v0.37 hook-dup safety: two events sharing the first 2000 normalized
         // chars but differing in the tail collide on the truncated preview
         // fingerprint yet must produce DIFFERENT RAW full fingerprints — so the
-        // exact-dup check (which keys off the raw full fingerprint)
+        // cross-agent exact-dup check (which keys off the raw full fingerprint)
         // can never false-suppress a distinct long event with a shared preamble.
         let shared = "x ".repeat(1500); // ~3000 chars >> the 2000-char preview cap
         let a = format!("{shared} alpha tail");
@@ -2801,7 +2874,7 @@ mod tests {
     fn raw_full_fingerprint_preserves_code_operators() {
         // The raw (unnormalized) hash must distinguish code-bearing events that
         // differ only in operators — `normalized_event_text` strips `==`/`!=`
-        // to the same text, so the exact-duplicate path MUST hash raw bytes.
+        // to the same text, so the cross-agent exact path MUST hash raw bytes.
         let a = "if x == y { merge() }";
         let b = "if x != y { merge() }";
         assert_eq!(
@@ -2848,49 +2921,19 @@ mod tests {
             second.len(),
             "equal length defeats the extension rule"
         );
-        let v1 = suppress_duplicate_event(
-            &config,
-            "hook_stop",
-            "main",
-            None,
-            None,
-            false,
-            true,
-            None,
-            &first,
-        )
-        .unwrap();
+        let v1 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &first)
+            .unwrap();
         assert_eq!(v1, SuppressVerdict::New);
-        let v2 = suppress_duplicate_event(
-            &config,
-            "hook_stop",
-            "main",
-            None,
-            None,
-            false,
-            true,
-            None,
-            &second,
-        )
-        .unwrap();
+        let v2 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &second)
+            .unwrap();
         assert_eq!(
             v2,
             SuppressVerdict::New,
             "a different conclusion is a different event"
         );
         // An exact re-send is still a duplicate.
-        let v3 = suppress_duplicate_event(
-            &config,
-            "hook_stop",
-            "main",
-            None,
-            None,
-            false,
-            true,
-            None,
-            &second,
-        )
-        .unwrap();
+        let v3 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &second)
+            .unwrap();
         assert_eq!(v3, SuppressVerdict::Duplicate);
     }
 
@@ -2902,50 +2945,21 @@ mod tests {
         let extended = format!("{base}Assistant: noted, migration plan saved.\n");
         let extended_more = format!("{extended}User: also pin MSRV at 1.86.\n");
 
-        let v1 = suppress_duplicate_event(
-            &config,
-            "hook_stop",
-            "main",
-            None,
-            None,
-            false,
-            true,
-            None,
-            &base,
-        )
-        .unwrap();
+        let v1 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &base)
+            .unwrap();
         assert_eq!(v1, SuppressVerdict::New);
 
-        let v2 = suppress_duplicate_event(
-            &config,
-            "hook_stop",
-            "main",
-            None,
-            None,
-            false,
-            true,
-            None,
-            &base,
-        )
-        .unwrap();
+        let v2 = suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &base)
+            .unwrap();
         assert_eq!(
             v2,
             SuppressVerdict::Duplicate,
             "identical re-send stays duplicate"
         );
 
-        let v3 = suppress_duplicate_event(
-            &config,
-            "hook_stop",
-            "main",
-            None,
-            None,
-            false,
-            true,
-            None,
-            &extended,
-        )
-        .unwrap();
+        let v3 =
+            suppress_duplicate_event(&config, "hook_stop", "main", false, true, None, &extended)
+                .unwrap();
         assert_eq!(
             v3,
             SuppressVerdict::Extension,
@@ -2956,8 +2970,6 @@ mod tests {
             &config,
             "hook_stop",
             "main",
-            None,
-            None,
             false,
             true,
             None,
@@ -2974,8 +2986,6 @@ mod tests {
             &config,
             "hook_stop",
             "main",
-            None,
-            None,
             false,
             true,
             None,
@@ -3028,8 +3038,7 @@ mod tests {
             &MemoryJobMode::Full,
             &Some("artifact-new".into()),
             &Some("{\"new\":true}".into()),
-            None,
-            None,
+            &[],
         )
         .unwrap();
         assert_eq!(outcome, Some(EnqueueOutcome::Replaced));
@@ -3057,8 +3066,7 @@ mod tests {
             &MemoryJobMode::Full,
             &None,
             &None,
-            None,
-            None,
+            &[],
         )
         .unwrap();
         assert_eq!(none, None);
@@ -3302,35 +3310,329 @@ mod tests {
         (outcome, pending_jobs(&config))
     }
 
+    /// `(agent, project, origin)` of everyone the job's memories would be
+    /// recorded for, sorted.
+    fn job_triples(job: &MemoryJob) -> Vec<(String, String, String)> {
+        let mut out: Vec<_> = job_contributors(job)
+            .iter()
+            .filter(|who| !who.is_empty())
+            .map(|who| {
+                let (agent, project) = who.normalized();
+                (agent, project, who.origin.as_str().to_string())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn sorted(mut triples: Vec<(String, String, String)>) -> Vec<(String, String, String)> {
+        triples.sort();
+        triples
+    }
+
+    fn only_pending_job(config: &ReinConfig) -> MemoryJob {
+        let mut jobs = pending_jobs(config);
+        assert_eq!(jobs.len(), 1, "exactly one job is pending");
+        jobs.remove(0)
+    }
+
+    /// Two runs of one subagent type have different exact labels, so the
+    /// recent-events check lets the second through and the pending-queue
+    /// check decides: one job, as before, now naming both projects.
     #[test]
-    fn similar_events_from_different_projects_are_both_queued() {
-        for (pending, incoming) in [
+    fn similar_event_from_another_project_joins_the_pending_job() {
+        assert!(crate::extract::similarity(PENDING_TEXT, SIMILAR_TEXT) > 0.85);
+        for (first, second) in [
             (Some(TEST_PROJECT), Some(OTHER_PROJECT)),
             (Some(TEST_PROJECT), None),
             (None, Some(OTHER_PROJECT)),
         ] {
-            let (outcome, jobs) =
-                enqueue_similar_to_pending(("codex", pending), ("codex", incoming));
-            assert_eq!(outcome, EnqueueOutcome::Enqueued);
-            assert_eq!(jobs.len(), 2);
-            assert_eq!(jobs[0].project.as_deref(), pending);
-            assert_eq!(jobs[0].text, PENDING_TEXT);
-            assert_eq!(jobs[1].project.as_deref(), incoming);
-            assert_eq!(jobs[1].text, SIMILAR_TEXT);
+            let (config, _tmp) = isolated_config();
+            assert_eq!(
+                enqueue_event(&config, "codex:worker@run1", first, PENDING_TEXT),
+                EnqueueOutcome::Enqueued
+            );
+            assert_eq!(
+                enqueue_event(&config, "codex:worker@run2", second, SIMILAR_TEXT),
+                EnqueueOutcome::CoveredByPending
+            );
+            let job = only_pending_job(&config);
+            // The surviving job keeps its own label, project and text.
+            assert_eq!(job.agent_label, "codex:worker@run1");
+            assert_eq!(job.project.as_deref(), first);
+            assert_eq!(job.text, PENDING_TEXT);
+            assert_eq!(
+                job_triples(&job),
+                sorted(vec![
+                    triple("codex:worker", first.unwrap_or(""), "hook"),
+                    triple("codex:worker", second.unwrap_or(""), "hook"),
+                ])
+            );
         }
     }
 
     #[test]
-    fn similar_events_from_different_agents_are_both_queued() {
-        let (outcome, jobs) = enqueue_similar_to_pending(
-            ("codex", Some(TEST_PROJECT)),
-            ("claude-code", Some(TEST_PROJECT)),
+    fn similar_event_from_another_agent_joins_the_pending_job() {
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::Enqueued
         );
+        assert_eq!(
+            enqueue_event(&config, "claude-code", Some(TEST_PROJECT), SIMILAR_TEXT),
+            EnqueueOutcome::CoveredByPending
+        );
+        let job = only_pending_job(&config);
+        assert_eq!(job.agent_label, "codex");
+        assert_eq!(job.project.as_deref(), Some(TEST_PROJECT));
+        assert_eq!(
+            job_triples(&job),
+            vec![
+                triple("claude-code", TEST_PROJECT, "hook"),
+                triple("codex", TEST_PROJECT, "hook"),
+            ]
+        );
+    }
+
+    /// A caller-attributed event (the ingest op) that a pending hook job
+    /// covers adds the names it came with to the hook job's own contributor.
+    #[test]
+    fn ingest_covered_by_a_pending_hook_job_adds_its_contributors() {
+        use crate::store::provenance::{Provenance, ProvenanceOrigin};
+        let (config, _tmp) = isolated_config();
+        let outcome = queue_memory_job(
+            &config,
+            MemoryJobMode::Full,
+            "hook_stop",
+            "source:main-agent",
+            "codex".to_string(),
+            false,
+            95,
+            None,
+            PENDING_TEXT.to_string(),
+            Some(TEST_PROJECT.to_string()),
+        )
+        .unwrap();
         assert_eq!(outcome, EnqueueOutcome::Enqueued);
-        assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[0].agent_label, "codex");
-        assert_eq!(jobs[1].agent_label, "claude-code");
-        assert_eq!(jobs[1].project.as_deref(), Some(TEST_PROJECT));
+        assert_eq!(only_pending_job(&config).provenance, None);
+        let outcome = queue_memory_job_attributed(
+            &config,
+            MemoryJobMode::Full,
+            "ingest_session",
+            "mcp",
+            MANUAL_INGEST_LABEL.to_string(),
+            false,
+            95,
+            None,
+            SIMILAR_TEXT.to_string(),
+            None,
+            None,
+            vec![
+                Provenance {
+                    agent: Some("claude-desktop".to_string()),
+                    project: None,
+                    origin: ProvenanceOrigin::Client,
+                },
+                Provenance {
+                    agent: Some("codex".to_string()),
+                    project: None,
+                    origin: ProvenanceOrigin::Claimed,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(outcome, EnqueueOutcome::CoveredByPending);
+        let job = only_pending_job(&config);
+        assert_eq!(job.source, "hook_stop");
+        assert_eq!(job.agent_label, "codex");
+        assert_eq!(
+            job_triples(&job),
+            vec![
+                triple("claude-desktop", "", "client"),
+                triple("codex", "", "claimed"),
+                triple("codex", TEST_PROJECT, "hook"),
+            ]
+        );
+    }
+
+    /// The proxy names nobody. Whichever of the two captures of one turn
+    /// arrives first, there is one job and it names the hook contributor only.
+    #[test]
+    fn proxy_and_hook_captures_of_one_turn_share_a_job() {
+        let dropped = |outcome: EnqueueOutcome| {
+            matches!(
+                outcome,
+                EnqueueOutcome::CoveredByPending | EnqueueOutcome::SuppressedDuplicate
+            )
+        };
+        // Hook first, proxy second.
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(TEST_PROJECT), SIMILAR_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        let outcome =
+            crate::proxy::extract::queue_proxy_response(&config, None, PENDING_TEXT.to_string())
+                .unwrap();
+        assert!(dropped(outcome), "got {outcome:?}");
+        let job = only_pending_job(&config);
+        assert_eq!(job.source, "hook_post");
+        assert_eq!(
+            job_triples(&job),
+            vec![triple("codex", TEST_PROJECT, "hook")]
+        );
+
+        // Proxy first, hook second.
+        let (config, _tmp) = isolated_config();
+        let outcome =
+            crate::proxy::extract::queue_proxy_response(&config, None, SIMILAR_TEXT.to_string())
+                .unwrap();
+        assert_eq!(outcome, EnqueueOutcome::Enqueued);
+        let outcome = enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT);
+        assert!(dropped(outcome), "got {outcome:?}");
+        let job = only_pending_job(&config);
+        assert_eq!(job.source, "proxy_response");
+        assert_eq!(job.project, None);
+        assert_eq!(
+            job.provenance,
+            Some(vec![super::super::persist::hook_provenance(
+                "codex",
+                Some(TEST_PROJECT)
+            )])
+        );
+    }
+
+    /// A contributor who is already on the pending job is not listed again,
+    /// through either the recent-events check or the pending-queue check.
+    #[test]
+    fn the_same_contributor_is_listed_once() {
+        let (config, _tmp) = isolated_config();
+        let project = Some(TEST_PROJECT);
+        assert_eq!(
+            enqueue_event(&config, "codex", project, PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                enqueue_event(&config, "claude-code", project, PENDING_TEXT),
+                EnqueueOutcome::SuppressedDuplicate
+            );
+        }
+        assert_eq!(
+            enqueue_event(&config, "gemini", project, SIMILAR_TEXT),
+            EnqueueOutcome::CoveredByPending
+        );
+        assert_eq!(
+            enqueue_event(&config, "gemini", project, SIMILAR_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        // The pending job's own contributor arriving again adds nothing.
+        assert_eq!(
+            enqueue_event(&config, "codex", project, PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let job = only_pending_job(&config);
+        assert_eq!(job.provenance.as_ref().map(Vec::len), Some(3));
+        assert_eq!(
+            job_triples(&job),
+            vec![
+                triple("claude-code", TEST_PROJECT, "hook"),
+                triple("codex", TEST_PROJECT, "hook"),
+                triple("gemini", TEST_PROJECT, "hook"),
+            ]
+        );
+    }
+
+    /// The worker records every contributor a merged job lists.
+    #[test]
+    fn persisting_a_merged_job_records_every_contributor() {
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            enqueue_event(&config, "claude-code", Some(OTHER_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let job = only_pending_job(&config);
+        assert_eq!(
+            persist_quick_job(&config, &job, vec![docker_item()]).unwrap(),
+            1
+        );
+        let store = config.open_store().unwrap();
+        let id: String = store
+            .conn()
+            .query_row("SELECT id FROM memories", [], |r| r.get(0))
+            .unwrap();
+        let rows: Vec<_> = store
+            .provenance_for(&id)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.agent, row.project, row.origin))
+            .collect();
+        assert_eq!(
+            sorted(rows),
+            vec![
+                triple("claude-code", OTHER_PROJECT, "hook"),
+                triple("codex", TEST_PROJECT, "hook"),
+            ]
+        );
+    }
+
+    /// Writing a hook job's own contributor out as a list changes nothing
+    /// about what is recorded for it.
+    #[test]
+    fn a_materialised_hook_list_records_the_same_rows_as_none() {
+        let rows_for = |materialise: bool| {
+            let (config, _tmp) = isolated_config();
+            let mut job = project_job(MemoryJobMode::Quick, Some(TEST_PROJECT));
+            job.agent_label = "Codex:Worker@run1".to_string();
+            if materialise {
+                job.provenance = Some(job_contributors(&job));
+            }
+            persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+            all_contributors(&config)
+        };
+        assert_eq!(
+            rows_for(false),
+            vec![triple("codex:worker", TEST_PROJECT, "hook")]
+        );
+        assert_eq!(rows_for(true), rows_for(false));
+    }
+
+    /// Accepted limit: once the earlier job has left the queue file, a
+    /// repeat inside the fingerprint window is dropped as before and its
+    /// contributor is not recorded anywhere.
+    #[test]
+    fn identical_event_after_the_first_job_left_the_queue_is_suppressed() {
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        std::fs::remove_file(queue_path(&config)).unwrap();
+        assert_eq!(
+            enqueue_event(&config, "claude-code", Some(OTHER_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        assert!(pending_jobs(&config).is_empty());
+        // The same with a queue that holds only an unrelated job.
+        assert_eq!(
+            enqueue_event(
+                &config,
+                "codex",
+                Some(TEST_PROJECT),
+                "Rotating the database credentials takes two steps and a restart."
+            ),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            enqueue_event(&config, "gemini", Some(OTHER_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let job = only_pending_job(&config);
+        assert_eq!(job.provenance, None);
     }
 
     #[test]
@@ -3341,11 +3643,12 @@ mod tests {
             assert_eq!(outcome, EnqueueOutcome::CoveredByPending);
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].text, PENDING_TEXT);
+            assert_eq!(jobs[0].provenance, None);
         }
     }
 
     #[test]
-    fn extension_does_not_replace_a_job_from_another_project() {
+    fn extension_from_another_project_replaces_the_pending_job_and_keeps_both() {
         let (config, _tmp) = isolated_config();
         let base =
             "User: we decided to use postgres for billing because sqlite locks.\n".repeat(40);
@@ -3366,39 +3669,45 @@ mod tests {
             .unwrap()
         };
         assert_eq!(enqueue(&base, TEST_PROJECT), EnqueueOutcome::Enqueued);
-        // Same agent and source, a strict extension of the pending text, but
-        // fired in another project: it is its own job.
-        assert_eq!(enqueue(&extended, OTHER_PROJECT), EnqueueOutcome::Enqueued);
+        let first_id = only_pending_job(&config).id;
+        // Same agent and source, a strict extension of the pending text,
+        // fired in another project: still the one growing document.
+        assert_eq!(enqueue(&extended, OTHER_PROJECT), EnqueueOutcome::Replaced);
 
-        let jobs = pending_jobs(&config);
-        assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[0].project.as_deref(), Some(TEST_PROJECT));
-        assert_eq!(jobs[0].text, base);
-        assert_eq!(jobs[1].project.as_deref(), Some(OTHER_PROJECT));
-        assert_eq!(jobs[1].text, extended);
+        let job = only_pending_job(&config);
+        assert_eq!(job.id, first_id);
+        assert_eq!(job.text, extended);
+        // The pending job's own project stays; the other one is a contributor.
+        assert_eq!(job.project.as_deref(), Some(TEST_PROJECT));
+        assert_eq!(
+            job_triples(&job),
+            vec![
+                triple("codex", OTHER_PROJECT, "hook"),
+                triple("codex", TEST_PROJECT, "hook"),
+            ]
+        );
 
-        // The same extension from the pending job's own project still
-        // replaces that job in place.
-        let extended_more = format!("{base}Assistant: noted.\nUser: also pin the MSRV.\n");
+        // A further extension from the first project adds nobody new.
+        let extended_more = format!("{extended}User: also pin the MSRV.\n");
         assert_eq!(
             enqueue(&extended_more, TEST_PROJECT),
             EnqueueOutcome::Replaced
         );
-        let jobs = pending_jobs(&config);
-        assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[0].project.as_deref(), Some(TEST_PROJECT));
-        assert_eq!(jobs[0].text, extended_more);
-        assert_eq!(jobs[1].text, extended);
+        let job = only_pending_job(&config);
+        assert_eq!(job.text, extended_more);
+        assert_eq!(job.provenance.as_ref().map(Vec::len), Some(2));
     }
 
     #[test]
-    fn pending_extension_replaces_only_a_job_with_the_same_project() {
+    fn pending_extension_replaces_whatever_the_project_and_keeps_the_pending_one() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let path = tmp.path().join("memory_queue");
-        // Returns the outcome and the project the pending job ends up with.
+        // Returns the outcome, the project the pending job ends up with and
+        // who it names.
         let replace = |pending: Option<&str>, incoming: Option<&str>| {
             let mut job = project_job(MemoryJobMode::Full, pending);
             job.text = "session transcript v1".into();
+            job.attempts = 2;
             std::fs::write(&path, serde_json::to_string(&job).unwrap() + "\n").unwrap();
             let outcome = try_replace_pending_extension(
                 &path,
@@ -3408,32 +3717,35 @@ mod tests {
                 &MemoryJobMode::Full,
                 &None,
                 &None,
-                incoming,
-                None,
+                &[super::super::persist::hook_provenance("codex", incoming)],
             )
             .unwrap();
+            assert_eq!(outcome, Some(EnqueueOutcome::Replaced));
             let content = std::fs::read_to_string(&path).unwrap();
             assert_eq!(content.lines().count(), 1);
             let job: MemoryJob = serde_json::from_str(content.lines().next().unwrap()).unwrap();
-            assert_eq!(
-                job.text == "session transcript v1 plus a new turn",
-                outcome.is_some()
-            );
-            (outcome, job.project)
+            assert_eq!(job.text, "session transcript v1 plus a new turn");
+            assert_eq!(job.project.as_deref(), pending);
+            assert_eq!(job.attempts, 0);
+            job_triples(&job)
         };
-        let replaced = Some(EnqueueOutcome::Replaced);
-        let project = Some(TEST_PROJECT.to_string());
+        let hook = |project: &str| triple("codex", project, "hook");
         assert_eq!(
             replace(Some(TEST_PROJECT), Some(TEST_PROJECT)),
-            (replaced, project.clone())
+            vec![hook(TEST_PROJECT)]
         );
-        assert_eq!(replace(None, None), (replaced, None));
-        // Unknown equals only unknown; a different project never matches.
-        assert_eq!(replace(None, Some(TEST_PROJECT)), (None, None));
-        assert_eq!(replace(Some(TEST_PROJECT), None), (None, project.clone()));
+        assert_eq!(replace(None, None), vec![hook("")]);
+        assert_eq!(
+            replace(None, Some(TEST_PROJECT)),
+            vec![hook(""), hook(TEST_PROJECT)]
+        );
+        assert_eq!(
+            replace(Some(TEST_PROJECT), None),
+            vec![hook(""), hook(TEST_PROJECT)]
+        );
         assert_eq!(
             replace(Some(TEST_PROJECT), Some(OTHER_PROJECT)),
-            (None, project)
+            vec![hook(OTHER_PROJECT), hook(TEST_PROJECT)]
         );
     }
 
@@ -3748,24 +4060,14 @@ mod tests {
         .unwrap()
     }
 
-    /// `(agent_label, project)` of every pending job, in queue order.
-    fn pending_attribution(config: &ReinConfig) -> Vec<(String, Option<String>)> {
-        pending_jobs(config)
-            .into_iter()
-            .map(|job| (job.agent_label, job.project))
-            .collect()
-    }
-
     #[test]
-    fn identical_event_from_another_project_is_queued_again() {
-        let (config, _tmp) = isolated_config();
+    fn identical_event_from_another_project_is_suppressed_and_credited() {
         for (first, second) in [
             (Some(TEST_PROJECT), Some(OTHER_PROJECT)),
             (Some(TEST_PROJECT), None),
             (None, Some(OTHER_PROJECT)),
         ] {
-            let _ = std::fs::remove_file(queue_path(&config));
-            let _ = std::fs::remove_file(recent_events_path(&config));
+            let (config, _tmp) = isolated_config();
             assert_eq!(
                 enqueue_event(&config, "codex", first, PENDING_TEXT),
                 EnqueueOutcome::Enqueued
@@ -3773,20 +4075,22 @@ mod tests {
             // Byte-identical text: the full-fingerprint path.
             assert_eq!(
                 enqueue_event(&config, "codex", second, PENDING_TEXT),
-                EnqueueOutcome::Enqueued
+                EnqueueOutcome::SuppressedDuplicate
             );
+            let job = only_pending_job(&config);
+            assert_eq!(job.project.as_deref(), first);
             assert_eq!(
-                pending_attribution(&config),
-                vec![
-                    ("codex".to_string(), first.map(str::to_string)),
-                    ("codex".to_string(), second.map(str::to_string)),
-                ]
+                job_triples(&job),
+                sorted(vec![
+                    triple("codex", first.unwrap_or(""), "hook"),
+                    triple("codex", second.unwrap_or(""), "hook"),
+                ])
             );
         }
     }
 
     #[test]
-    fn identical_event_from_another_agent_is_queued_again() {
+    fn identical_event_from_another_agent_is_suppressed_and_credited() {
         let (config, _tmp) = isolated_config();
         assert_eq!(
             enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
@@ -3794,13 +4098,15 @@ mod tests {
         );
         assert_eq!(
             enqueue_event(&config, "claude-code", Some(TEST_PROJECT), PENDING_TEXT),
-            EnqueueOutcome::Enqueued
+            EnqueueOutcome::SuppressedDuplicate
         );
+        let job = only_pending_job(&config);
+        assert_eq!(job.agent_label, "codex");
         assert_eq!(
-            pending_attribution(&config),
+            job_triples(&job),
             vec![
-                ("codex".to_string(), Some(TEST_PROJECT.to_string())),
-                ("claude-code".to_string(), Some(TEST_PROJECT.to_string())),
+                triple("claude-code", TEST_PROJECT, "hook"),
+                triple("codex", TEST_PROJECT, "hook"),
             ]
         );
     }
@@ -3831,10 +4137,11 @@ mod tests {
         );
     }
 
-    /// The preview-similarity path of the recent-events check (same agent,
-    /// near-identical text) must not swallow an event from another project.
+    /// The preview-similarity path of the recent-events check (same exact
+    /// label, near-identical text) drops the event whatever its project and
+    /// credits the pending job it resembles.
     #[test]
-    fn similar_event_from_another_project_is_queued_through_the_real_path() {
+    fn similar_event_from_the_same_agent_in_another_project_is_suppressed_and_credited() {
         assert!(crate::extract::similarity(PENDING_TEXT, SIMILAR_TEXT) > 0.94);
         let (config, _tmp) = isolated_config();
         // The longer text goes first: the shorter one after it is not a
@@ -3845,27 +4152,23 @@ mod tests {
         );
         assert_eq!(
             enqueue_event(&config, "codex", Some(OTHER_PROJECT), PENDING_TEXT),
-            EnqueueOutcome::Enqueued
-        );
-        // The same shorter text from the first project is not byte-identical
-        // to anything that project sent, only similar: still suppressed.
-        assert_eq!(
-            enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
             EnqueueOutcome::SuppressedDuplicate
         );
+        let job = only_pending_job(&config);
+        assert_eq!(job.text, SIMILAR_TEXT);
+        assert_eq!(job.project.as_deref(), Some(TEST_PROJECT));
         assert_eq!(
-            pending_attribution(&config),
+            job_triples(&job),
             vec![
-                ("codex".to_string(), Some(TEST_PROJECT.to_string())),
-                ("codex".to_string(), Some(OTHER_PROJECT.to_string())),
+                triple("codex", OTHER_PROJECT, "hook"),
+                triple("codex", TEST_PROJECT, "hook"),
             ]
         );
     }
 
-    /// Jobs whose contributors were named by the caller (ingest op, proxy)
-    /// stand in for each other only when those contributors are the same.
+    /// Identical text submitted by two callers is one job that names both.
     #[test]
-    fn identical_ingest_from_another_caller_is_queued_again() {
+    fn identical_ingest_from_another_caller_is_suppressed_and_credited() {
         use crate::store::provenance::{Provenance, ProvenanceOrigin};
         let (config, _tmp) = isolated_config();
         let client = |name: &str| {
@@ -3893,12 +4196,14 @@ mod tests {
             .unwrap()
         };
         assert_eq!(enqueue(client("claude-desktop")), EnqueueOutcome::Enqueued);
-        assert_eq!(enqueue(client("cursor")), EnqueueOutcome::Enqueued);
-        assert_eq!(
-            enqueue(client("cursor")),
-            EnqueueOutcome::SuppressedDuplicate
-        );
-        // A hook event with the same text and label is not covered by them.
+        for _ in 0..2 {
+            assert_eq!(
+                enqueue(client("cursor")),
+                EnqueueOutcome::SuppressedDuplicate
+            );
+        }
+        // A job queued under the fallback label by an older build names
+        // nobody, so it adds nobody.
         assert_eq!(
             queue_memory_job(
                 &config,
@@ -3913,40 +4218,61 @@ mod tests {
                 None,
             )
             .unwrap(),
-            EnqueueOutcome::Enqueued
+            EnqueueOutcome::SuppressedDuplicate
         );
-        assert_eq!(pending_jobs(&config).len(), 3);
+        let job = only_pending_job(&config);
+        assert_eq!(job.provenance.as_ref().map(Vec::len), Some(2));
+        assert_eq!(
+            job_triples(&job),
+            vec![
+                triple("claude-desktop", "", "client"),
+                triple("cursor", "", "client"),
+            ]
+        );
     }
 
     #[test]
-    fn recent_event_entry_without_a_project_still_deserializes() {
-        // A cache line as written before the project was recorded.
+    fn recent_event_entry_from_an_earlier_build_still_deserializes() {
+        // Cache lines as written by 1.5.x, and by builds of this branch that
+        // also stored the project and the contributor list.
         let old = r#"{"items":[{"fingerprint":"f","full_fingerprint":"g","is_full":false,
             "tail_fingerprint":"t","normalized_len":3,"preview":"p","agent_label":"codex",
+            "created_at":"2026-12-09T00:00:00Z"},
+            {"fingerprint":"f","full_fingerprint":"g","is_full":false,
+            "tail_fingerprint":"t","normalized_len":3,"preview":"p","agent_label":"codex",
+            "project":"github.com/acme/widgets","provenance":[],
             "created_at":"2026-12-09T00:00:00Z"}]}"#;
         let state: RecentEventState = serde_json::from_str(old).unwrap();
-        assert_eq!(state.items.len(), 1);
-        assert_eq!(state.items[0].project, None);
-        assert_eq!(state.items[0].provenance, None);
+        assert_eq!(state.items.len(), 2);
+        assert_eq!(state.items[1].agent_label, "codex");
     }
 
-    /// The pending-queue check compares collapsed labels: a second run of
-    /// the same subagent type is covered by the first run's pending job.
+    /// The pending-queue check never looked at the agent label: similar
+    /// text is covered whoever sent it, and the sender is added to the job.
     #[test]
-    fn pending_job_of_the_same_subagent_type_covers_another_run() {
+    fn pending_job_covers_similar_text_whatever_the_agent_label() {
         let (outcome, jobs) = enqueue_similar_to_pending(
             ("claude-code:Explore@a5521bf0", Some(TEST_PROJECT)),
             ("claude-code:Explore@0c9d3e11", Some(TEST_PROJECT)),
         );
         assert_eq!(outcome, EnqueueOutcome::CoveredByPending);
         assert_eq!(jobs.len(), 1);
-        // A different subagent type is another contributor.
+        // Another run of the same subagent type is the same contributor.
+        assert_eq!(jobs[0].provenance, None);
         let (outcome, jobs) = enqueue_similar_to_pending(
             ("claude-code:Explore@a5521bf0", Some(TEST_PROJECT)),
             ("claude-code:Plan@0c9d3e11", Some(TEST_PROJECT)),
         );
-        assert_eq!(outcome, EnqueueOutcome::Enqueued);
-        assert_eq!(jobs.len(), 2);
+        assert_eq!(outcome, EnqueueOutcome::CoveredByPending);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].agent_label, "claude-code:Explore@a5521bf0");
+        assert_eq!(
+            job_triples(&jobs[0]),
+            vec![
+                triple("claude-code:explore", TEST_PROJECT, "hook"),
+                triple("claude-code:plan", TEST_PROJECT, "hook"),
+            ]
+        );
     }
 
     /// The same through two real enqueue calls.
@@ -3991,8 +4317,7 @@ mod tests {
                 &MemoryJobMode::Full,
                 &None,
                 &None,
-                None,
-                None,
+                &[],
             )
             .unwrap()
         };
