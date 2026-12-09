@@ -329,6 +329,7 @@ pub fn store_extracted_report(
     let who = crate::store::provenance::Provenance {
         agent: Some(agent_label.to_string()),
         project: project.map(str::to_string),
+        origin: crate::store::provenance::ProvenanceOrigin::Hook,
     };
 
     let mut stats = StoreExtractedStats::default();
@@ -919,6 +920,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].agent, "codex");
         assert_eq!(rows[0].project, "github.com/acme/widgets");
+        assert_eq!(rows[0].origin, "hook");
 
         // Without a project the agent alone is recorded.
         let other = extracted_memory(
@@ -945,6 +947,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].agent, "claude-code");
         assert_eq!(rows[0].project, "");
+        assert_eq!(rows[0].origin, "hook");
     }
 
     #[test]
@@ -968,6 +971,7 @@ mod tests {
         let rows = store.provenance_for(&ids[0]).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].project, "github.com/acme/widgets");
+        assert_eq!(rows[0].origin, "hook");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Which agent and which project contributed to a memory.
 //!
 //! Rows live in `memory_provenance` (schema v5) and are written only by
-//! server code. Keywords are never read as provenance at runtime; the one
+//! server code. Each row says how it was established ([`ProvenanceOrigin`]). Keywords are never read as provenance at runtime; the one
 //! exception is the v5 migration backfill, which reads historical
 //! `agent:<label>` keywords once.
 
@@ -64,11 +64,64 @@ pub(crate) fn collapse_agent_label_sql(expr: &str) -> String {
     )
 }
 
+/// How a provenance row was established, which is how far a reader can
+/// trust its agent and project.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceOrigin {
+    /// Determined by rein's own hook runtime on this machine.
+    Hook,
+    /// A manual store, update or ingest by a local process (CLI or stdio
+    /// MCP); the label is that process's runtime label.
+    Local,
+    /// The name the MCP client reported about itself (`clientInfo.name`).
+    Client,
+    /// A label supplied as a request parameter or carried inside submitted
+    /// data. The default, so a constructor that forgets the origin can only
+    /// produce the least trusted kind of row.
+    #[default]
+    Claimed,
+    /// Derived from historical `agent:` keywords by the v5 migration.
+    Backfill,
+}
+
+impl ProvenanceOrigin {
+    /// The value stored in `memory_provenance.origin`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hook => "hook",
+            Self::Local => "local",
+            Self::Client => "client",
+            Self::Claimed => "claimed",
+            Self::Backfill => "backfill",
+        }
+    }
+
+    /// The origin a stored value names; `None` for anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "hook" => Some(Self::Hook),
+            "local" => Some(Self::Local),
+            "client" => Some(Self::Client),
+            "claimed" => Some(Self::Claimed),
+            "backfill" => Some(Self::Backfill),
+            _ => None,
+        }
+    }
+}
+
 /// The contributor of one write, as known to the server.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Provenance {
+    #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
     pub project: Option<String>,
+    /// How `agent` and `project` were established.
+    #[serde(default)]
+    pub origin: ProvenanceOrigin,
 }
 
 /// One stored contributor of a memory.
@@ -78,6 +131,8 @@ pub struct ProvenanceRow {
     pub agent: String,
     /// Project id; `""` = unknown.
     pub project: String,
+    /// How the row was established: a [`ProvenanceOrigin::as_str`] value.
+    pub origin: String,
     pub first_seen: String,
     pub last_seen: String,
 }
@@ -108,8 +163,8 @@ impl Provenance {
 
 impl SqliteStore {
     /// Upsert one contributor for `memory_id`. A second call with the same
-    /// (agent, project) only moves `last_seen`. Does nothing when both are
-    /// unknown.
+    /// (agent, project, origin) only moves `last_seen`. Does nothing when
+    /// both the agent and the project are unknown.
     ///
     /// Uses the store's own connection and opens no transaction, so it joins
     /// whatever transaction or savepoint the caller holds.
@@ -124,11 +179,12 @@ impl SqliteStore {
             return Ok(());
         }
         self.conn.execute(
-            "INSERT INTO memory_provenance (memory_id, agent, project, first_seen, last_seen)
-             VALUES (?1, ?2, ?3, ?4, ?4)
-             ON CONFLICT(memory_id, agent, project) DO UPDATE SET
+            "INSERT INTO memory_provenance
+                 (memory_id, agent, project, origin, first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(memory_id, agent, project, origin) DO UPDATE SET
                  last_seen = MAX(last_seen, excluded.last_seen)",
-            rusqlite::params![memory_id, agent, project, now],
+            rusqlite::params![memory_id, agent, project, who.origin.as_str(), now],
         )?;
         Ok(())
     }
@@ -155,8 +211,8 @@ impl SqliteStore {
     }
 
     /// Copy every row of `from` onto `to` (keeping the earlier `first_seen`
-    /// and the later `last_seen` where a row already exists). `from` keeps
-    /// its rows. Joins the caller's transaction like `record_provenance`.
+    /// and the later `last_seen` where a row already exists). A copied row
+    /// keeps its origin. `from` keeps its rows. Joins the caller's transaction like `record_provenance`.
     pub fn copy_provenance(&self, from: &str, to: &str) -> ReinResult<()> {
         if from == to {
             return Ok(());
@@ -164,10 +220,11 @@ impl SqliteStore {
         // `WHERE true` keeps the parser from reading ON CONFLICT as a join
         // constraint of the SELECT.
         self.conn.execute(
-            "INSERT INTO memory_provenance (memory_id, agent, project, first_seen, last_seen)
-             SELECT ?2, agent, project, first_seen, last_seen
+            "INSERT INTO memory_provenance
+                 (memory_id, agent, project, origin, first_seen, last_seen)
+             SELECT ?2, agent, project, origin, first_seen, last_seen
                FROM memory_provenance WHERE memory_id = ?1 AND true
-             ON CONFLICT(memory_id, agent, project) DO UPDATE SET
+             ON CONFLICT(memory_id, agent, project, origin) DO UPDATE SET
                  first_seen = MIN(first_seen, excluded.first_seen),
                  last_seen = MAX(last_seen, excluded.last_seen)",
             rusqlite::params![from, to],
@@ -175,20 +232,21 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Rows for exactly this memory id, ordered by `first_seen` then agent
-    /// then project.
+    /// Rows for exactly this memory id, ordered by `first_seen`, then agent,
+    /// project and origin.
     pub fn provenance_for(&self, memory_id: &str) -> ReinResult<Vec<ProvenanceRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT agent, project, first_seen, last_seen FROM memory_provenance
-             WHERE memory_id = ?1 ORDER BY first_seen, agent, project",
+            "SELECT agent, project, origin, first_seen, last_seen FROM memory_provenance
+             WHERE memory_id = ?1 ORDER BY first_seen, agent, project, origin",
         )?;
         let rows = stmt
             .query_map(rusqlite::params![memory_id], |row| {
                 Ok(ProvenanceRow {
                     agent: row.get(0)?,
                     project: row.get(1)?,
-                    first_seen: row.get(2)?,
-                    last_seen: row.get(3)?,
+                    origin: row.get(2)?,
+                    first_seen: row.get(3)?,
+                    last_seen: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -205,20 +263,125 @@ mod tests {
     const T2: &str = "2026-02-01T00:00:00+00:00";
     const T3: &str = "2026-03-01T00:00:00+00:00";
 
+    /// A contributor established by the hook runtime.
     fn who(agent: Option<&str>, project: Option<&str>) -> Provenance {
+        who_from(agent, project, ProvenanceOrigin::Hook)
+    }
+
+    fn who_from(
+        agent: Option<&str>,
+        project: Option<&str>,
+        origin: ProvenanceOrigin,
+    ) -> Provenance {
         Provenance {
             agent: agent.map(str::to_string),
             project: project.map(str::to_string),
+            origin,
         }
     }
 
+    /// A stored row with origin `hook`.
     fn row(agent: &str, project: &str, first_seen: &str, last_seen: &str) -> ProvenanceRow {
+        row_from(agent, project, "hook", first_seen, last_seen)
+    }
+
+    fn row_from(
+        agent: &str,
+        project: &str,
+        origin: &str,
+        first_seen: &str,
+        last_seen: &str,
+    ) -> ProvenanceRow {
         ProvenanceRow {
             agent: agent.to_string(),
             project: project.to_string(),
+            origin: origin.to_string(),
             first_seen: first_seen.to_string(),
             last_seen: last_seen.to_string(),
         }
+    }
+
+    #[test]
+    fn origin_round_trips_through_its_stored_value() {
+        use ProvenanceOrigin::*;
+        for origin in [Hook, Local, Client, Claimed, Backfill] {
+            assert_eq!(ProvenanceOrigin::parse(origin.as_str()), Some(origin));
+            assert_eq!(
+                serde_json::to_value(origin).unwrap(),
+                serde_json::Value::String(origin.as_str().to_string())
+            );
+        }
+        assert_eq!(ProvenanceOrigin::parse(""), None);
+        assert_eq!(ProvenanceOrigin::parse("Hook"), None);
+        // A constructor that forgets the origin gets the least trusted one.
+        assert_eq!(Provenance::default().origin, Claimed);
+        let parsed: Provenance = serde_json::from_str(r#"{"agent":"codex"}"#).unwrap();
+        assert_eq!(parsed, who_from(Some("codex"), None, Claimed));
+    }
+
+    #[test]
+    fn the_same_label_under_two_origins_gives_two_rows() {
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .record_provenance_at(
+                "m1",
+                &who_from(Some("codex"), Some("app"), ProvenanceOrigin::Claimed),
+                T1,
+            )
+            .unwrap();
+        store
+            .record_provenance_at(
+                "m1",
+                &who_from(Some("codex"), Some("app"), ProvenanceOrigin::Hook),
+                T2,
+            )
+            .unwrap();
+        // The same pair again moves only its own row.
+        store
+            .record_provenance_at(
+                "m1",
+                &who_from(Some("codex"), Some("app"), ProvenanceOrigin::Claimed),
+                T3,
+            )
+            .unwrap();
+        assert_eq!(
+            store.provenance_for("m1").unwrap(),
+            vec![
+                row_from("codex", "app", "claimed", T1, T3),
+                row_from("codex", "app", "hook", T2, T2),
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_keeps_each_row_origin() {
+        let store = SqliteStore::in_memory().unwrap();
+        for (origin, at) in [
+            (ProvenanceOrigin::Client, T1),
+            (ProvenanceOrigin::Claimed, T2),
+            (ProvenanceOrigin::Local, T3),
+        ] {
+            store
+                .record_provenance_at("old", &who_from(Some("codex"), None, origin), at)
+                .unwrap();
+        }
+        // The target already holds the claimed row, earlier.
+        store
+            .record_provenance_at(
+                "new",
+                &who_from(Some("codex"), None, ProvenanceOrigin::Claimed),
+                T1,
+            )
+            .unwrap();
+        store.copy_provenance("old", "new").unwrap();
+        assert_eq!(
+            store.provenance_for("new").unwrap(),
+            vec![
+                row_from("codex", "", "claimed", T1, T2),
+                row_from("codex", "", "client", T1, T1),
+                row_from("codex", "", "local", T3, T3),
+            ]
+        );
     }
 
     fn test_memory(id: &str) -> Memory {
@@ -276,6 +439,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].agent, "claude-code");
         assert_eq!(rows[0].project, "");
+        assert_eq!(rows[0].origin, "hook");
         assert_eq!(rows[0].first_seen, rows[0].last_seen);
         assert!(chrono::DateTime::parse_from_rfc3339(&rows[0].first_seen).is_ok());
     }

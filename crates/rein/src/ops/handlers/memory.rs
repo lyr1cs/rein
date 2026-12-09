@@ -30,25 +30,35 @@ pub const RECALL_DEFAULT_LIMIT: usize = 10;
 /// label of the process environment. The project is the caller's checkout,
 /// under the same condition. Over REST or the HTTP MCP server the process
 /// environment and working directory describe the server, not the caller.
-/// Keywords are never consulted.
+/// The origin is `client` when the agent is the MCP client's name and `local`
+/// otherwise. Keywords are never consulted.
 fn manual_provenance(
     client_label: Option<&str>,
     local_process: bool,
     runtime_label: &str,
     detected_project: Option<String>,
 ) -> crate::store::provenance::Provenance {
-    let agent = client_label
+    use crate::store::provenance::ProvenanceOrigin;
+    let client = client_label
         .map(str::trim)
-        .filter(|label| !label.is_empty())
-        .or_else(|| local_process.then_some(runtime_label))
-        .map(str::to_string);
+        .filter(|label| !label.is_empty());
+    // A name the client reported about itself is `client`; everything this
+    // process knows from its own environment and checkout is `local`.
+    let (agent, origin) = match client {
+        Some(label) => (Some(label), ProvenanceOrigin::Client),
+        None => (
+            local_process.then_some(runtime_label),
+            ProvenanceOrigin::Local,
+        ),
+    };
     crate::store::provenance::Provenance {
-        agent,
+        agent: agent.map(str::to_string),
         project: if local_process {
             detected_project
         } else {
             None
         },
+        origin,
     }
 }
 
@@ -1305,14 +1315,18 @@ mod tests {
         store.get(id).expect("memory exists").keywords
     }
 
-    /// `(agent, project)` pairs recorded for a memory.
+    /// `(agent, project)` pairs recorded for a memory. Every row in these
+    /// tests comes from an MCP client name, so its origin must be `client`.
     fn contributors(runtime: &OpsRuntime, id: &str) -> Vec<(String, String)> {
         let store = runtime.config().open_store().expect("open store");
         store
             .provenance_for(id)
             .expect("provenance rows")
             .into_iter()
-            .map(|row| (row.agent, row.project))
+            .map(|row| {
+                assert_eq!(row.origin, "client");
+                (row.agent, row.project)
+            })
             .collect()
     }
 
@@ -1478,21 +1492,32 @@ mod tests {
 
     #[test]
     fn manual_provenance_prefers_the_client_and_trusts_the_environment_only_locally() {
+        use crate::store::provenance::ProvenanceOrigin;
         let project = || Some("github.com/acme/app".to_string());
         let got = manual_provenance(Some("claude-desktop"), true, "codex", project());
         assert_eq!(got.agent.as_deref(), Some("claude-desktop"));
         assert_eq!(got.project, project());
+        assert_eq!(got.origin, ProvenanceOrigin::Client);
         let got = manual_provenance(Some("  "), true, "codex", None);
         assert_eq!(got.agent.as_deref(), Some("codex"));
         assert_eq!(got.project, None);
+        assert_eq!(got.origin, ProvenanceOrigin::Local);
         // Not a local process: neither the environment label nor a project.
         let got = manual_provenance(None, false, "codex", project());
         assert!(got.is_empty());
         let got = manual_provenance(Some("claude-desktop"), false, "codex", project());
         assert_eq!(got.agent.as_deref(), Some("claude-desktop"));
         assert_eq!(got.project, None);
+        assert_eq!(got.origin, ProvenanceOrigin::Client);
         // An unidentified local process records nobody.
         assert!(manual_provenance(None, true, "unknown-agent", None).is_empty());
+        // A local process known only by its checkout is still local.
+        let got = manual_provenance(None, true, "unknown-agent", project());
+        assert_eq!(
+            got.normalized(),
+            (String::new(), "github.com/acme/app".to_string())
+        );
+        assert_eq!(got.origin, ProvenanceOrigin::Local);
     }
 
     #[test]

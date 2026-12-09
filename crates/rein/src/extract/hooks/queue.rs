@@ -2919,6 +2919,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].agent, "codex");
         assert_eq!(rows[0].project, project.unwrap_or(""));
+        assert_eq!(rows[0].origin, "hook");
     }
 
     #[test]

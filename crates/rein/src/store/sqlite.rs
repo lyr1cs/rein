@@ -5304,16 +5304,21 @@ enabled = true
         crate::store::provenance::Provenance {
             agent: Some(agent.to_string()),
             project: project.map(str::to_string),
+            origin: crate::store::provenance::ProvenanceOrigin::Hook,
         }
     }
 
-    /// `(agent, project)` pairs recorded for a memory, sorted.
+    /// `(agent, project)` pairs recorded for a memory, sorted. Every row
+    /// must carry the origin the `who` helper writes.
     fn contributors(store: &SqliteStore, id: &str) -> Vec<(String, String)> {
         let mut pairs: Vec<(String, String)> = store
             .provenance_for(id)
             .unwrap()
             .into_iter()
-            .map(|row| (row.agent, row.project))
+            .map(|row| {
+                assert_eq!(row.origin, "hook", "origin of a row written by `who`");
+                (row.agent, row.project)
+            })
             .collect();
         pairs.sort();
         pairs

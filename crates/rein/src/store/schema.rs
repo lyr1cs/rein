@@ -356,8 +356,8 @@ fn create_a12_input_epoch(conn: &Connection) -> ReinResult<()> {
 ///
 /// Backfill: before this table the agent label existed only as an
 /// `agent:<label>` keyword on memories and on their evidence rows. Each such
-/// keyword becomes one row (project unknown), with the label collapsed by the
-/// SQL twin of `collapse_agent_label`. Evidence rows count for the canonical
+/// keyword becomes one row (project unknown, origin `backfill`), with the
+/// label collapsed by the SQL twin of `collapse_agent_label`. Evidence rows count for the canonical
 /// they hang off. Keyword columns that are not a JSON array of strings are
 /// skipped rather than failing the open. `INSERT OR IGNORE` makes a re-run
 /// leave existing rows untouched. A memory superseded before this migration
@@ -372,9 +372,10 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
             memory_id  TEXT NOT NULL,
             agent      TEXT NOT NULL DEFAULT '',
             project    TEXT NOT NULL DEFAULT '',
+            origin     TEXT NOT NULL DEFAULT '',
             first_seen TEXT NOT NULL,
             last_seen  TEXT NOT NULL,
-            PRIMARY KEY (memory_id, agent, project)
+            PRIMARY KEY (memory_id, agent, project, origin)
         );
         CREATE TRIGGER IF NOT EXISTS memory_provenance_memories_ad AFTER DELETE ON memories BEGIN
             DELETE FROM memory_provenance WHERE memory_id = old.id;
@@ -395,10 +396,11 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
     let agent = crate::store::provenance::collapse_agent_label_sql("substr(j.value, 7)");
     let memory_keywords = keyword_array("m.keywords");
     let evidence_keywords = keyword_array("e.keywords");
+    let backfill = crate::store::provenance::ProvenanceOrigin::Backfill.as_str();
     conn.execute_batch(&format!(
         "INSERT OR IGNORE INTO memory_provenance
-             (memory_id, agent, project, first_seen, last_seen)
-         SELECT memory_id, agent, '', MIN(seen), MAX(seen) FROM (
+             (memory_id, agent, project, origin, first_seen, last_seen)
+         SELECT memory_id, agent, '', '{backfill}', MIN(seen), MAX(seen) FROM (
              SELECT m.id AS memory_id, {agent} AS agent, m.created_at AS seen
                FROM memories m, json_each({memory_keywords}) j
               WHERE j.type = 'text' AND substr(j.value, 1, 6) = 'agent:'
@@ -423,16 +425,18 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
     // already in the table, so the loop ends, pointer cycles included, and a
     // re-run finds nothing to do.
     while conn.execute(
-        "INSERT INTO memory_provenance (memory_id, agent, project, first_seen, last_seen)
-         SELECT s.canonical_id, p.agent, p.project, MIN(p.first_seen), MAX(p.last_seen)
+        "INSERT INTO memory_provenance
+             (memory_id, agent, project, origin, first_seen, last_seen)
+         SELECT s.canonical_id, p.agent, p.project, p.origin,
+                MIN(p.first_seen), MAX(p.last_seen)
            FROM memory_canonical_state s
            JOIN memory_provenance p ON p.memory_id = s.memory_id
           WHERE s.canonical_id IS NOT NULL
             AND s.canonical_id <> s.memory_id
             AND EXISTS (SELECT 1 FROM memories WHERE id = s.memory_id)
             AND EXISTS (SELECT 1 FROM memories WHERE id = s.canonical_id)
-          GROUP BY s.canonical_id, p.agent, p.project
-         ON CONFLICT(memory_id, agent, project) DO UPDATE SET
+          GROUP BY s.canonical_id, p.agent, p.project, p.origin
+         ON CONFLICT(memory_id, agent, project, origin) DO UPDATE SET
              first_seen = MIN(first_seen, excluded.first_seen),
              last_seen = MAX(last_seen, excluded.last_seen)
           WHERE excluded.first_seen < first_seen OR excluded.last_seen > last_seen",
@@ -3931,7 +3935,7 @@ memoirs: created_at, description, id, name, updated_at
 memories: access_count, archival_claim_token, archival_summary, archival_summary_at, archival_summary_version, cluster_id, concept_ids, content, created_at, decay_lambda, id, importance, in_progress_archival_summary_at, in_progress_resummerize_at, keywords, last_accessed, last_resummarized_at, last_too_large_at, layer, needs_archival_summary, needs_resummerize, needs_vec_dedup, related_ids, source, status, strength, summary, superseded_by, tier, topic, updated_at
 memory_canonical_state: canonical_id, contradiction_score, dedup_confidence, last_merged_at, memory_id, merge_count, source_diversity, support_count
 memory_evidence: canonical_id, content, created_at, id, imported_at, keywords, memory_id, source, source_topic, summary
-memory_provenance: agent, first_seen, last_seen, memory_id, project
+memory_provenance: agent, first_seen, last_seen, memory_id, origin, project
 memory_triple_meta: content_hash, extracted_at, extractor_version, memory_id
 memory_triples: confidence, created_at, memory_id, object, predicate, subject
 metadata: key, value
@@ -4206,13 +4210,18 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         assert_eq!(table, 1, "v2→v3 upgrade must create memory_triple_meta");
     }
 
+    /// `(memory_id, agent, project, first_seen, last_seen)` of every row.
+    /// Everything these tests read was written by the backfill, so each row
+    /// must say so.
     fn provenance_rows(conn: &Connection) -> Vec<(String, String, String, String, String)> {
         conn.prepare(
-            "SELECT memory_id, agent, project, first_seen, last_seen \
+            "SELECT memory_id, agent, project, first_seen, last_seen, origin \
              FROM memory_provenance ORDER BY memory_id, agent, project",
         )
         .unwrap()
         .query_map([], |r| {
+            let origin: String = r.get(5)?;
+            assert_eq!(origin, "backfill");
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .unwrap()
