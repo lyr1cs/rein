@@ -94,19 +94,12 @@ fn split_scheme_remote<'a>(scheme: &str, rest: &'a str) -> Option<(&'a str, &'a 
     }
     // Everything up to the last `@` is user info and is dropped before the
     // host and path are told apart, so no part of a password can end up in
-    // either. A prefix holding `/` only counts as user info when it has the
-    // `user:password` shape; otherwise the `@` sits in the path. Digits
-    // alone between the `:` and the `/` are a `host:port/`, not a password.
+    // either. A real URL percent-encodes `/` in credentials, so an unencoded
+    // `/` before the `@` means the `@` sits in the path: refused.
     let rest = match rest.rsplit_once('@') {
         Some((userinfo, rest)) => {
-            if userinfo.contains('%') {
+            if userinfo.contains(['%', '/']) {
                 return None;
-            }
-            if let Some((before_slash, _)) = userinfo.split_once('/') {
-                let (_, after_colon) = before_slash.split_once(':')?;
-                if after_colon.chars().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
             }
             rest
         }
@@ -486,11 +479,15 @@ mod tests {
     }
 
     #[test]
-    fn credentials_with_a_slash_never_survive() {
-        assert_eq!(
-            normalize_remote_url("https://user:pa/ss@github.com/acme/widgets.git").as_deref(),
-            Some("github.com/acme/widgets")
-        );
+    fn a_slash_before_the_at_sign_is_refused() {
+        for url in [
+            "https://user:pa/ss@github.com/acme/widgets.git",
+            "https://user:pass@host:8443/acme/@scope/repo",
+            "https://host:8443/acme/@scope/repo",
+            "https://gitlab.com/group/@scope/repo",
+        ] {
+            assert_eq!(normalize_remote_url(url), None, "case {url}");
+        }
     }
 
     #[test]
