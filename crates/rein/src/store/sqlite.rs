@@ -3176,9 +3176,13 @@ impl SqliteStore {
                 rusqlite::params![canonical_id, old_id],
             )?;
             // Whoever contributed to the superseded row contributed to the
-            // memory that now stands for it. The old row keeps its own rows
-            // until it is deleted.
+            // memory that now stands for it, and to `new_id` itself when
+            // that row is already superseded and another one stands for
+            // both. The old row keeps its own rows until it is deleted.
             self.copy_provenance(old_id, &canonical_id)?;
+            if new_id != canonical_id {
+                self.copy_provenance(old_id, new_id)?;
+            }
             Ok(())
         })();
         match result {
@@ -5414,6 +5418,38 @@ enabled = true
         store.record_provenance(&d, &who("cursor", None)).unwrap();
         store.mark_superseded(&d, &a).unwrap();
         assert!(contributors(&store, &c).contains(&pair("cursor", "")));
+    }
+
+    /// `new` can itself be superseded already. The old row's text was
+    /// replaced by `new`, so `new` is a contributor record of its own, not
+    /// only the live tip that stands for both.
+    #[test]
+    fn supersede_into_a_superseded_row_records_on_that_row_and_on_the_tip() {
+        let store = SqliteStore::in_memory().unwrap();
+        let mid = store
+            .store(test_memory("k", "revision mid", Importance::High))
+            .unwrap();
+        let tip = store
+            .store(test_memory("k", "revision tip", Importance::High))
+            .unwrap();
+        let old = store
+            .store(test_memory("k", "revision old", Importance::High))
+            .unwrap();
+        store.mark_superseded(&mid, &tip).unwrap();
+        store
+            .record_provenance(&old, &who("cursor", Some("app")))
+            .unwrap();
+
+        store.mark_superseded(&old, &mid).unwrap();
+
+        assert_eq!(store.canonical_id_for(&old).unwrap(), tip);
+        assert_eq!(contributors(&store, &tip), vec![pair("cursor", "app")]);
+        assert_eq!(contributors(&store, &mid), vec![pair("cursor", "app")]);
+        assert_eq!(contributors(&store, &old), vec![pair("cursor", "app")]);
+
+        // Pruning the tip-less middle row or the old row loses nobody.
+        store.delete(&old).unwrap();
+        assert_eq!(contributors(&store, &mid), vec![pair("cursor", "app")]);
     }
 
     #[test]

@@ -432,7 +432,8 @@ impl SqliteStore {
 
     /// Memory Evolution: new memory can refine or supersede similar old memories.
     /// - sim > 0.8 → supersede (mark old as superseded_by new_id)
-    /// - 0.5 < sim <= 0.8 → refine (append new content to old memory)
+    /// - 0.5 < sim <= 0.8 → refine (append new content to old memory; the
+    ///   new memory's provenance rows are copied onto it)
     /// Returns number of evolved memories.
     pub fn apply_evolution(
         &self,
@@ -609,6 +610,15 @@ impl SqliteStore {
                         "DELETE FROM cold_archive WHERE memory_id = ?1",
                         rusqlite::params![old.id],
                     )?;
+                    // The new memory's text now lives in `old` as well, so
+                    // its contributors are contributors of `old` and of the
+                    // live row that stands for `old`. Same savepoint as the
+                    // content write: a rollback takes the rows with it.
+                    self.copy_provenance(new_id, &old.id)?;
+                    let tip = self.canonical_id_for(&old.id)?;
+                    if tip != old.id {
+                        self.copy_provenance(new_id, &tip)?;
+                    }
                     refined_records.push(RefinedRecord {
                         id: old.id.clone(),
                         topic: old.topic.clone(),
@@ -1590,6 +1600,167 @@ mod tests {
             refined.content.contains("shared content alpha beta gamma"),
             "original content must be preserved (got: {:?})",
             refined.content
+        );
+    }
+
+    fn who(agent: &str, project: &str) -> crate::store::provenance::Provenance {
+        crate::store::provenance::Provenance {
+            agent: Some(agent.to_string()),
+            project: Some(project.to_string()),
+            origin: crate::store::provenance::ProvenanceOrigin::Hook,
+        }
+    }
+
+    /// `(agent, project, origin)` of every row of a memory, sorted.
+    fn contributors(store: &SqliteStore, id: &str) -> Vec<(String, String, String)> {
+        let mut rows: Vec<_> = store
+            .provenance_for(id)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.agent, row.project, row.origin))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn hook_row(agent: &str, project: &str) -> (String, String, String) {
+        (agent.to_string(), project.to_string(), "hook".to_string())
+    }
+
+    /// The refine branch moves the new memory's text into an older memory,
+    /// so whoever wrote the new memory becomes a contributor of the older
+    /// one. (FTS candidates are collapsed to canonicals, so the refined row
+    /// is its own live tip here; the copy onto a different tip cannot be
+    /// reached through `apply_evolution` with a consistent canonical state.)
+    #[test]
+    fn apply_evolution_refine_carries_the_new_contributor_to_the_refined_memory() {
+        let store = SqliteStore::in_memory().unwrap();
+        // Same refine-band setup as
+        // `apply_evolution_refine_writes_db_and_promotes_status`.
+        let old_id = store
+            .store(test_memory(
+                "old-id",
+                "topic-a",
+                "very long summary mentioning shared evolution content here for fts",
+                "shared content alpha beta gamma",
+            ))
+            .unwrap();
+        let new_id = "new-evolution-id";
+        let new_content = "shared evolution content";
+        store
+            .store(test_memory(new_id, "topic-a", "new summary", new_content))
+            .unwrap();
+        store
+            .record_provenance(&old_id, &who("codex", "github.com/acme/app"))
+            .unwrap();
+        let mut claimed = who("grok-build", "");
+        claimed.origin = crate::store::provenance::ProvenanceOrigin::Claimed;
+        store
+            .record_provenance(new_id, &who("claude-code", "github.com/acme/lib"))
+            .unwrap();
+        store.record_provenance(new_id, &claimed).unwrap();
+
+        let evolved = store.apply_evolution(new_id, new_content, None).unwrap();
+        assert_eq!(evolved, 1);
+        assert!(store.get(&old_id).unwrap().content.contains("[refined]"));
+
+        let from_new = vec![
+            hook_row("claude-code", "github.com/acme/lib"),
+            (
+                "grok-build".to_string(),
+                String::new(),
+                "claimed".to_string(),
+            ),
+        ];
+        let mut expected_old = from_new.clone();
+        expected_old.push(hook_row("codex", "github.com/acme/app"));
+        expected_old.sort();
+        assert_eq!(contributors(&store, &old_id), expected_old);
+        // The new memory keeps its own rows.
+        assert_eq!(contributors(&store, new_id), from_new);
+    }
+
+    /// A refinement that did not fit moved no text, so it moves nobody.
+    #[test]
+    fn apply_evolution_refine_that_does_not_fit_copies_no_contributor() {
+        use crate::store::sqlite::MERGE_CONTENT_CAP;
+        let store = SqliteStore::in_memory().unwrap();
+        let filler = (0..1500)
+            .map(|i| format!("filler{i:04}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut old_content = format!("shared content alpha beta gamma {filler}");
+        old_content.truncate(MERGE_CONTENT_CAP);
+        let old_id = store
+            .store(test_memory(
+                "old-id",
+                "topic-a",
+                "very long summary mentioning shared evolution content here for fts",
+                &old_content,
+            ))
+            .unwrap();
+        let new_id = "new-evolution-id";
+        let new_content = "shared evolution content";
+        store
+            .store(test_memory(new_id, "topic-a", "new summary", new_content))
+            .unwrap();
+        store
+            .record_provenance(new_id, &who("claude-code", "github.com/acme/lib"))
+            .unwrap();
+
+        store.apply_evolution(new_id, new_content, None).unwrap();
+
+        assert_eq!(store.get(&old_id).unwrap().content, old_content);
+        assert!(contributors(&store, &old_id).is_empty());
+    }
+
+    /// The supersede branch goes through `mark_superseded`: the old
+    /// memory's contributors reach the memory that replaced it.
+    #[test]
+    fn apply_evolution_supersede_carries_the_old_contributor_to_the_new_memory() {
+        let store = SqliteStore::in_memory().unwrap();
+        let old_id = store
+            .store(test_memory(
+                "old-id",
+                "topic-a",
+                "legacy summary",
+                "shared evolution content",
+            ))
+            .unwrap();
+        let new_id = store
+            .store(test_memory(
+                "new-id",
+                "topic-a",
+                "new summary",
+                "shared evolution content",
+            ))
+            .unwrap();
+        store
+            .record_provenance(&old_id, &who("codex", "github.com/acme/app"))
+            .unwrap();
+        store
+            .record_provenance(&new_id, &who("claude-code", "github.com/acme/lib"))
+            .unwrap();
+
+        let evolved = store
+            .apply_evolution(&new_id, "shared evolution content", None)
+            .unwrap();
+        assert_eq!(evolved, 1);
+        assert_eq!(
+            store.get(&old_id).unwrap().superseded_by.as_deref(),
+            Some(new_id.as_str())
+        );
+
+        assert_eq!(
+            contributors(&store, &new_id),
+            vec![
+                hook_row("claude-code", "github.com/acme/lib"),
+                hook_row("codex", "github.com/acme/app"),
+            ]
+        );
+        assert_eq!(
+            contributors(&store, &old_id),
+            vec![hook_row("codex", "github.com/acme/app")]
         );
     }
 

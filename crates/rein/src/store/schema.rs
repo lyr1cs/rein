@@ -361,7 +361,9 @@ fn create_a12_input_epoch(conn: &Connection) -> ReinResult<()> {
 /// they hang off. Keyword columns that are not a JSON array of strings are
 /// skipped rather than failing the open. `INSERT OR IGNORE` makes a re-run
 /// leave existing rows untouched. A memory superseded before this migration
-/// then hands its rows on to its canonical (second statement below).
+/// then hands its rows on to its canonical, found through
+/// `memory_canonical_state` or else `memories.superseded_by` (second
+/// statement below).
 ///
 /// Runs inside `apply_migrations`' `BEGIN IMMEDIATE` per the `Migration`
 /// CONTRACT (no own transaction, no pragma toggles). It only reads `memories`
@@ -417,8 +419,11 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
     // Rows superseded before this table existed: the step above put their
     // labels on the superseded row itself, and the canonical that replaced
     // it never received them. Copy each such row's contributors onto its
-    // canonical, as `mark_superseded` does for live writes. One pass moves
-    // rows one hop, and chains written before supersede chains were
+    // canonical, as `mark_superseded` does for live writes. The canonical
+    // is the `memory_canonical_state` pointer; where a row has no state
+    // row, or one that is NULL or names the row itself, the link is
+    // `memories.superseded_by` (older releases wrote only that). One pass
+    // moves rows one hop, and chains written before supersede chains were
     // flattened point one hop at a time, so repeat until a pass changes
     // nothing. The conflict arm only fires when a timestamp actually moves:
     // every change either adds a row or widens an interval towards a value
@@ -427,15 +432,17 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
     while conn.execute(
         "INSERT INTO memory_provenance
              (memory_id, agent, project, origin, first_seen, last_seen)
-         SELECT s.canonical_id, p.agent, p.project, p.origin,
+         SELECT t.target, p.agent, p.project, p.origin,
                 MIN(p.first_seen), MAX(p.last_seen)
-           FROM memory_canonical_state s
-           JOIN memory_provenance p ON p.memory_id = s.memory_id
-          WHERE s.canonical_id IS NOT NULL
-            AND s.canonical_id <> s.memory_id
-            AND EXISTS (SELECT 1 FROM memories WHERE id = s.memory_id)
-            AND EXISTS (SELECT 1 FROM memories WHERE id = s.canonical_id)
-          GROUP BY s.canonical_id, p.agent, p.project, p.origin
+           FROM (SELECT m.id AS source,
+                        COALESCE(NULLIF(s.canonical_id, m.id), m.superseded_by) AS target
+                   FROM memories m
+                   LEFT JOIN memory_canonical_state s ON s.memory_id = m.id) t
+           JOIN memory_provenance p ON p.memory_id = t.source
+          WHERE t.target IS NOT NULL
+            AND t.target <> t.source
+            AND EXISTS (SELECT 1 FROM memories WHERE id = t.target)
+          GROUP BY t.target, p.agent, p.project, p.origin
          ON CONFLICT(memory_id, agent, project, origin) DO UPDATE SET
              first_seen = MIN(first_seen, excluded.first_seen),
              last_seen = MAX(last_seen, excluded.last_seen)
@@ -4413,6 +4420,108 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
             row("y", "codex", t1, t1),
             row("y", "cursor", t2, t2),
             row("z", "codex", t1, t3),
+            row("z", "cursor", t2, t2),
+        ];
+        assert_eq!(provenance_rows(&conn), expected);
+
+        create_memory_provenance(&conn).expect("second run of the migration body");
+        assert_eq!(provenance_rows(&conn), expected);
+        set_schema_user_version(&conn, 4).unwrap();
+        init_schema(&conn, 4).expect("re-apply v5");
+        assert_eq!(provenance_rows(&conn), expected);
+    }
+
+    fn set_superseded_by(conn: &Connection, memory_id: &str, superseded_by: &str) {
+        let rows = conn
+            .execute(
+                "UPDATE memories SET superseded_by = ?2 WHERE id = ?1",
+                rusqlite::params![memory_id, superseded_by],
+            )
+            .expect("set superseded_by");
+        assert_eq!(rows, 1);
+    }
+
+    /// Not every superseded row has a canonical-state pointer: older
+    /// releases wrote only `memories.superseded_by`, or left the state row
+    /// NULL or pointing at itself. The backfill must follow that link too.
+    #[test]
+    fn provenance_backfill_follows_superseded_by_without_a_canonical_pointer() {
+        init_sqlite_vec();
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema_with_migrations(&conn, 4, &MIGRATIONS[..3]).expect("initialize through v4");
+        assert_eq!(schema_user_version(&conn).unwrap(), 4);
+
+        let t1 = "2026-01-01T00:00:00+00:00";
+        let t2 = "2026-02-01T00:00:00+00:00";
+        let t3 = "2026-03-01T00:00:00+00:00";
+        // The only link is `superseded_by`: no state row at all.
+        insert_memory_with_keywords(&conn, "a", t1, r#"["agent:codex"]"#);
+        insert_memory_with_keywords(&conn, "b", t2, r#"["agent:claude-code"]"#);
+        set_superseded_by(&conn, "a", "b");
+        // State row present but NULL.
+        insert_memory_with_keywords(&conn, "c", t1, r#"["agent:cursor"]"#);
+        insert_memory_with_keywords(&conn, "d", t2, "[]");
+        set_superseded_by(&conn, "c", "d");
+        insert_canonical_pointer(&conn, "c", None);
+        // State row pointing at the row itself.
+        insert_memory_with_keywords(&conn, "e", t1, r#"["agent:grok-build"]"#);
+        insert_memory_with_keywords(&conn, "f", t2, "[]");
+        set_superseded_by(&conn, "e", "f");
+        insert_canonical_pointer(&conn, "e", Some("e"));
+        // A real canonical pointer wins over `superseded_by`.
+        insert_memory_with_keywords(&conn, "g", t1, r#"["agent:codex"]"#);
+        insert_memory_with_keywords(&conn, "h", t2, "[]");
+        insert_memory_with_keywords(&conn, "i", t3, "[]");
+        set_superseded_by(&conn, "g", "h");
+        insert_canonical_pointer(&conn, "g", Some("i"));
+        // A chain held together by `superseded_by` alone: x -> y -> z.
+        insert_memory_with_keywords(&conn, "x", t1, r#"["agent:codex"]"#);
+        insert_memory_with_keywords(&conn, "y", t2, r#"["agent:cursor"]"#);
+        insert_memory_with_keywords(&conn, "z", t3, "[]");
+        set_superseded_by(&conn, "x", "y");
+        set_superseded_by(&conn, "y", "z");
+        // A `superseded_by` cycle, a self link and a dangling link must not
+        // hang or fail the migration.
+        insert_memory_with_keywords(&conn, "p", t1, r#"["agent:codex"]"#);
+        insert_memory_with_keywords(&conn, "q", t2, r#"["agent:cursor"]"#);
+        set_superseded_by(&conn, "p", "q");
+        set_superseded_by(&conn, "q", "p");
+        insert_memory_with_keywords(&conn, "self", t1, r#"["agent:codex"]"#);
+        set_superseded_by(&conn, "self", "self");
+        insert_memory_with_keywords(&conn, "dangling", t1, r#"["agent:codex"]"#);
+        set_superseded_by(&conn, "dangling", "no-such-memory");
+
+        init_schema(&conn, 4).expect("apply v5");
+
+        let row = |id: &str, agent: &str, first: &str, last: &str| {
+            (
+                id.to_string(),
+                agent.to_string(),
+                String::new(),
+                first.to_string(),
+                last.to_string(),
+            )
+        };
+        let expected = vec![
+            row("a", "codex", t1, t1),
+            row("b", "claude-code", t2, t2),
+            row("b", "codex", t1, t1),
+            row("c", "cursor", t1, t1),
+            row("d", "cursor", t1, t1),
+            row("dangling", "codex", t1, t1),
+            row("e", "grok-build", t1, t1),
+            row("f", "grok-build", t1, t1),
+            row("g", "codex", t1, t1),
+            row("i", "codex", t1, t1),
+            row("p", "codex", t1, t1),
+            row("p", "cursor", t2, t2),
+            row("q", "codex", t1, t1),
+            row("q", "cursor", t2, t2),
+            row("self", "codex", t1, t1),
+            row("x", "codex", t1, t1),
+            row("y", "codex", t1, t1),
+            row("y", "cursor", t2, t2),
+            row("z", "codex", t1, t1),
             row("z", "cursor", t2, t2),
         ];
         assert_eq!(provenance_rows(&conn), expected);
