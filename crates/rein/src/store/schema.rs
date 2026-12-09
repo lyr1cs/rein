@@ -155,6 +155,15 @@ const MIGRATIONS: &[Migration] = &[
         // an already-advanced epoch.
         idempotent: true,
     },
+    Migration {
+        version: 5,
+        name: "create_memory_provenance",
+        up: create_memory_provenance,
+        // CREATE TABLE / CREATE TRIGGER IF NOT EXISTS plus an
+        // INSERT OR IGNORE backfill: a replay adds nothing and overwrites
+        // nothing.
+        idempotent: true,
+    },
 ];
 
 /// v2 forward migration: durable `(subject, predicate, object)` fact table for
@@ -331,6 +340,75 @@ fn create_a12_input_epoch(conn: &Connection) -> ReinResult<()> {
              BEGIN {BUMP} END;
          CREATE TRIGGER IF NOT EXISTS a12_input_epoch_metadata_ad
              AFTER DELETE ON metadata WHEN {relevant_old} BEGIN {BUMP} END;"
+    ))?;
+    Ok(())
+}
+
+/// v5 forward migration: `memory_provenance`, the record of which agent and
+/// which project contributed to each memory (`store/provenance.rs`).
+///
+/// No foreign key: rows are removed by the `memory_provenance_memories_ad`
+/// trigger instead, so cleanup does not depend on `PRAGMA foreign_keys`. That
+/// trigger hangs off `memories`; like the v4 `a12_input_epoch_*` triggers it
+/// is NOT part of `MEMORIES_TRIGGERS_SQL` (baseline bring-up runs that block
+/// before this table exists), so a future migration that rebuilds `memories`
+/// must recreate it.
+///
+/// Backfill: before this table the agent label existed only as an
+/// `agent:<label>` keyword on memories and on their evidence rows. Each such
+/// keyword becomes one row (project unknown), with the label collapsed by the
+/// SQL twin of `collapse_agent_label`. Evidence rows count for the canonical
+/// they hang off. Keyword columns that are not a JSON array of strings are
+/// skipped rather than failing the open. `INSERT OR IGNORE` makes a re-run
+/// leave existing rows untouched.
+///
+/// Runs inside `apply_migrations`' `BEGIN IMMEDIATE` per the `Migration`
+/// CONTRACT (no own transaction, no pragma toggles). It only reads `memories`
+/// and `memory_evidence`, so no `a12_input_epoch` trigger fires.
+fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memory_provenance (
+            memory_id  TEXT NOT NULL,
+            agent      TEXT NOT NULL DEFAULT '',
+            project    TEXT NOT NULL DEFAULT '',
+            first_seen TEXT NOT NULL,
+            last_seen  TEXT NOT NULL,
+            PRIMARY KEY (memory_id, agent, project)
+        );
+        CREATE TRIGGER IF NOT EXISTS memory_provenance_memories_ad AFTER DELETE ON memories BEGIN
+            DELETE FROM memory_provenance WHERE memory_id = old.id;
+        END;",
+    )?;
+
+    // `json_each` raises on malformed JSON and SQL does not promise the order
+    // in which sibling WHERE terms run, so the guard sits in the argument
+    // itself: anything that is not a JSON array reads as an empty one. CASE
+    // is evaluated lazily, which keeps `json_type` away from invalid text.
+    fn keyword_array(column: &str) -> String {
+        format!(
+            "CASE WHEN typeof({column}) = 'text' AND json_valid({column}) \
+             THEN CASE WHEN json_type({column}) = 'array' THEN {column} ELSE '[]' END \
+             ELSE '[]' END"
+        )
+    }
+    let agent = crate::store::provenance::collapse_agent_label_sql("substr(j.value, 7)");
+    let memory_keywords = keyword_array("m.keywords");
+    let evidence_keywords = keyword_array("e.keywords");
+    conn.execute_batch(&format!(
+        "INSERT OR IGNORE INTO memory_provenance
+             (memory_id, agent, project, first_seen, last_seen)
+         SELECT memory_id, agent, '', MIN(seen), MAX(seen) FROM (
+             SELECT m.id AS memory_id, {agent} AS agent, m.created_at AS seen
+               FROM memories m, json_each({memory_keywords}) j
+              WHERE j.type = 'text' AND substr(j.value, 1, 6) = 'agent:'
+             UNION ALL
+             SELECT e.canonical_id AS memory_id, {agent} AS agent, e.created_at AS seen
+               FROM memory_evidence e, json_each({evidence_keywords}) j
+              WHERE j.type = 'text' AND substr(j.value, 1, 6) = 'agent:'
+                AND EXISTS (SELECT 1 FROM memories WHERE id = e.canonical_id)
+         )
+         WHERE agent IS NOT NULL AND seen IS NOT NULL
+         GROUP BY memory_id, agent;"
     ))?;
     Ok(())
 }
@@ -2654,7 +2732,10 @@ mod migration_tests {
         let conn = Connection::open_in_memory().expect("open memory db");
 
         init_schema(&conn, 4).expect("first schema init");
-        assert_eq!(schema_user_version(&conn).unwrap(), 4);
+        assert_eq!(
+            schema_user_version(&conn).unwrap(),
+            max_known_schema_version(MIGRATIONS)
+        );
         assert_eq!(a12_input_epoch(&conn), Some(0));
 
         init_schema(&conn, 4).expect("second schema init");
@@ -3821,6 +3902,7 @@ memoirs: created_at, description, id, name, updated_at
 memories: access_count, archival_claim_token, archival_summary, archival_summary_at, archival_summary_version, cluster_id, concept_ids, content, created_at, decay_lambda, id, importance, in_progress_archival_summary_at, in_progress_resummerize_at, keywords, last_accessed, last_resummarized_at, last_too_large_at, layer, needs_archival_summary, needs_resummerize, needs_vec_dedup, related_ids, source, status, strength, summary, superseded_by, tier, topic, updated_at
 memory_canonical_state: canonical_id, contradiction_score, dedup_confidence, last_merged_at, memory_id, merge_count, source_diversity, support_count
 memory_evidence: canonical_id, content, created_at, id, imported_at, keywords, memory_id, source, source_topic, summary
+memory_provenance: agent, first_seen, last_seen, memory_id, project
 memory_triple_meta: content_hash, extracted_at, extractor_version, memory_id
 memory_triples: confidence, created_at, memory_id, object, predicate, subject
 metadata: key, value
@@ -4093,5 +4175,128 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
             )
             .unwrap();
         assert_eq!(table, 1, "v2→v3 upgrade must create memory_triple_meta");
+    }
+
+    fn provenance_rows(conn: &Connection) -> Vec<(String, String, String, String, String)> {
+        conn.prepare(
+            "SELECT memory_id, agent, project, first_seen, last_seen \
+             FROM memory_provenance ORDER BY memory_id, agent, project",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    fn insert_memory_with_keywords(conn: &Connection, id: &str, created_at: &str, keywords: &str) {
+        conn.execute(
+            "INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, \
+             source, decay_lambda, created_at, updated_at, last_accessed) \
+             VALUES (?1, 'LTM', 't', 's', 'c', ?2, 'medium', 'manual', 0.02, ?3, ?3, ?3)",
+            rusqlite::params![id, keywords, created_at],
+        )
+        .expect("insert memory");
+    }
+
+    fn insert_evidence_with_keywords(
+        conn: &Connection,
+        id: &str,
+        canonical_id: &str,
+        created_at: &str,
+        keywords: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO memory_evidence (id, canonical_id, source_topic, summary, content, \
+             keywords, source, created_at, imported_at) \
+             VALUES (?1, ?2, 't', 's', 'c', ?3, 'hook', ?4, ?4)",
+            rusqlite::params![id, canonical_id, keywords, created_at],
+        )
+        .expect("insert evidence");
+    }
+
+    /// A v4 database (rein 1.5.x) carries agent labels only as `agent:<label>`
+    /// keywords. The v5 migration must turn them into provenance rows, survive
+    /// keyword columns that are not a JSON array, and leave existing rows
+    /// alone when it runs again.
+    #[test]
+    fn provenance_backfill_reads_agent_keywords_from_memories_and_evidence() {
+        init_sqlite_vec();
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema_with_migrations(&conn, 4, &MIGRATIONS[..3]).expect("initialize through v4");
+        assert_eq!(schema_user_version(&conn).unwrap(), 4);
+
+        let t1 = "2026-01-01T00:00:00+00:00";
+        let t2 = "2026-02-01T00:00:00+00:00";
+        insert_memory_with_keywords(
+            &conn,
+            "m1",
+            t1,
+            r#"["rust","agent:codex","agent:claude-code:Explore@a5521bf0"]"#,
+        );
+        insert_evidence_with_keywords(&conn, "e1", "m1", t2, r#"["agent:grok-build"]"#);
+        // The same label again on a later evidence row widens last_seen only.
+        insert_evidence_with_keywords(&conn, "e2", "m1", t2, r#"["agent:Codex@run7"]"#);
+        // Rows the backfill must skip without failing the migration.
+        insert_memory_with_keywords(&conn, "bad-json", t1, "agent:codex, not json");
+        insert_memory_with_keywords(&conn, "object", t1, r#"{"k":"agent:codex"}"#);
+        insert_memory_with_keywords(&conn, "scalar", t1, r#""agent:codex""#);
+        insert_memory_with_keywords(
+            &conn,
+            "odd-elements",
+            t1,
+            r#"[7, null, ["agent:nested"], "agent:", "agent:unknown-agent", "Agent:upper", "xagent:codex"]"#,
+        );
+        insert_evidence_with_keywords(&conn, "e3", "m1", t2, "{broken");
+
+        init_schema(&conn, 4).expect("apply v5");
+        assert_eq!(
+            schema_user_version(&conn).unwrap(),
+            max_known_schema_version(MIGRATIONS)
+        );
+        let row = |agent: &str, first: &str, last: &str| {
+            (
+                "m1".to_string(),
+                agent.to_string(),
+                String::new(),
+                first.to_string(),
+                last.to_string(),
+            )
+        };
+        let expected = vec![
+            row("claude-code:explore", t1, t1),
+            row("codex", t1, t2),
+            row("grok-build", t2, t2),
+        ];
+        assert_eq!(provenance_rows(&conn), expected);
+
+        // Running the migration body again changes nothing, including a row
+        // a live write has moved since.
+        conn.execute(
+            "UPDATE memory_provenance SET last_seen = '2026-03-01T00:00:00+00:00' \
+             WHERE memory_id = 'm1' AND agent = 'grok-build'",
+            [],
+        )
+        .unwrap();
+        create_memory_provenance(&conn).expect("second run of the migration body");
+        let mut expected_after = expected.clone();
+        expected_after[2].4 = "2026-03-01T00:00:00+00:00".to_string();
+        assert_eq!(provenance_rows(&conn), expected_after);
+
+        // Same through the open path with the version wound back to 4.
+        set_schema_user_version(&conn, 4).unwrap();
+        init_schema(&conn, 4).expect("re-apply v5");
+        assert_eq!(provenance_rows(&conn), expected_after);
+        let triggers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'trigger' AND name = 'memory_provenance_memories_ad'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 1);
     }
 }
