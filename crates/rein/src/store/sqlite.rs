@@ -3183,6 +3183,9 @@ impl SqliteStore {
             if new_id != canonical_id {
                 self.copy_provenance(old_id, new_id)?;
             }
+            // Hub outbox: the live memory now stands for `old_id` at the
+            // hub too. Never fails and does not depend on the hub switch.
+            crate::hub::outbox::note_superseded(&self.conn, old_id, &canonical_id);
             Ok(())
         })();
         match result {
@@ -3300,6 +3303,23 @@ pub(super) fn clean_memory_refs(conn: &Connection, memory_id: &str) -> ReinResul
             |r| r.get(0),
         )
         .unwrap_or(None);
+    if victim_successor.is_none() {
+        // Hub outbox: each predecessor that comes back to life stands for
+        // the victim at the hub. Noted while the victim's row still exists;
+        // never fails and does not depend on the hub switch. A splice (the
+        // other branch) resurrects nothing.
+        let resurrected: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM memories WHERE superseded_by = ?1")?;
+            let rows = stmt
+                .query_map(rusqlite::params![memory_id], |r| r.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+        for predecessor in &resurrected {
+            crate::hub::outbox::note_resurrected(conn, memory_id, predecessor);
+        }
+    }
     conn.execute(
         "UPDATE memories SET superseded_by = ?2 WHERE superseded_by = ?1",
         rusqlite::params![memory_id, victim_successor],

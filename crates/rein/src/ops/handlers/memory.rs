@@ -1283,6 +1283,9 @@ impl OpsRuntime {
     pub fn forget(&self, params: ForgetParams) -> ReinResult<ForgetOutput> {
         let id = params.id.clone();
         self.with_store(|store| {
+            // Hub outbox: flag the id before the row is gone, so the push
+            // sends `forget` and not a plain withdraw. Never fails.
+            crate::hub::outbox::note_forgotten(store.conn(), &id);
             store.delete(&id)?;
             Ok(ForgetOutput {
                 id: id.clone(),
@@ -1800,5 +1803,99 @@ mod tests {
         let after = store.get(&legacy_id).expect("legacy memory exists");
         assert_eq!(after.importance, crate::types::Importance::High);
         assert_eq!(after.content, legacy_content);
+    }
+
+    /// The forget op flags a memory the hub holds before deleting it, so the
+    /// push sends `forget`; one the hub never had is only marked by the
+    /// delete trigger; and a delete that fails leaves a live row that the
+    /// push treats like any other.
+    #[test]
+    fn forget_flags_a_memory_the_hub_holds_before_deleting_it() {
+        use crate::hub::outbox::{pending, resolve, settle, Resolution};
+        use crate::hub::protocol::PushStatus;
+        use crate::hub::state;
+
+        let (runtime, _tmp) = runtime_with_empty_db();
+        let store = runtime.config().open_store().expect("open store");
+        state::set(store.conn(), state::KEY_ENABLED, "1").expect("enable");
+        let mut ids = Vec::new();
+        for text in ["held", "never sent", "delete refused"] {
+            let memory = crate::ops::build_memory(
+                runtime.config(),
+                "hub".to_string(),
+                text.to_string(),
+                crate::types::Importance::Medium,
+                vec![],
+                crate::types::Source::Manual,
+            );
+            let id = store.store(memory).expect("store");
+            store
+                .conn()
+                .execute(
+                    "UPDATE memories SET layer = 'LTM' WHERE id = ?1",
+                    rusqlite::params![id],
+                )
+                .expect("promote");
+            ids.push(id);
+        }
+        let (held, unsent, refused) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+        // The hub accepts the first and the third.
+        for p in pending(&store, 10).expect("pending") {
+            if p.memory_id == unsent {
+                continue;
+            }
+            let r = resolve(&store, &p, true).expect("resolve");
+            assert!(matches!(r, Resolution::Upsert { .. }));
+            settle(&store, &p, &r, Some(PushStatus::Stored)).expect("settle");
+        }
+        let entry = |id: &str| {
+            pending(&store, 10)
+                .expect("pending")
+                .into_iter()
+                .find(|p| p.memory_id == id)
+        };
+
+        runtime
+            .forget(ForgetParams { id: held.clone() })
+            .expect("forget a held memory");
+        let p = entry(&held).expect("outbox row for the forgotten memory");
+        assert!(p.forgotten);
+        assert!(matches!(
+            resolve(&store, &p, false).expect("resolve"),
+            Resolution::Forget { .. }
+        ));
+
+        runtime
+            .forget(ForgetParams { id: unsent.clone() })
+            .expect("forget a memory the hub never had");
+        let p = entry(&unsent).expect("marked by the delete trigger");
+        assert!(!p.forgotten);
+        assert!(matches!(
+            resolve(&store, &p, false).expect("resolve"),
+            Resolution::Nothing
+        ));
+
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_delete BEFORE DELETE ON memories
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("trigger");
+        runtime
+            .forget(ForgetParams {
+                id: refused.clone(),
+            })
+            .expect_err("the delete is refused");
+        assert!(store.get(&refused).is_ok(), "the row is still there");
+        let p = entry(&refused).expect("the note was written before the delete");
+        assert!(p.forgotten);
+        assert!(
+            matches!(
+                resolve(&store, &p, false).expect("resolve"),
+                Resolution::Nothing
+            ),
+            "live and unchanged: nothing is sent, and no forget"
+        );
     }
 }

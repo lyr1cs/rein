@@ -1,0 +1,1836 @@
+//! The hub outbox: facts recorded from code, and what to send for each
+//! pending entry.
+//!
+//! The triggers of schema version 6 only mark a memory id as dirty. Three
+//! facts cannot be reconstructed later from the tables, so the code paths
+//! that create them record them here: which ids a surviving memory replaces
+//! ([`note_superseded`], [`note_resurrected`]) and that the user forgot a
+//! memory ([`note_forgotten`]). These notes are not gated on the switch: a
+//! later `rein hub enable` could not recover them.
+//!
+//! Everything else is decided when a push runs: [`resolve`] compares a
+//! pending entry with the memory's current state and with `hub_sent` (what
+//! the hub holds from this device), and [`settle`] records the outcome once
+//! the hub has answered.
+
+use crate::hub::protocol::{PushItem, PushStatus, WireContributor};
+use crate::hub::state;
+use crate::store::SqliteStore;
+use crate::types::error::ReinResult;
+use rusqlite::{Connection, OptionalExtension};
+
+/// One `hub_outbox` row as read by [`pending`].
+pub struct Pending {
+    pub memory_id: String,
+    pub seq: i64,
+    pub forgotten: bool,
+    pub supersedes: Vec<String>,
+}
+
+/// What a push does for one pending entry.
+pub enum Resolution {
+    /// Send the memory. `hash` is what `hub_sent` holds afterwards;
+    /// `replaced` are the ids listed in the item's `supersedes`.
+    Upsert {
+        item: Box<PushItem>,
+        hash: String,
+        replaced: Vec<String>,
+    },
+    /// Tell the hub the memory is no longer offered by this device.
+    Withdraw { rev: u64 },
+    /// Tell the hub the user forgot the memory.
+    Forget { rev: u64 },
+    /// Send nothing; the entry is done.
+    Nothing,
+    /// Send nothing and leave the entry: a pending successor's upsert names
+    /// this id and removes it at the hub.
+    Defer,
+}
+
+/// What `hub_sent` says about one id.
+enum Sent {
+    Held(String),
+    Tombstone,
+    Unknown,
+}
+
+impl Sent {
+    fn is_held(&self) -> bool {
+        matches!(self, Sent::Held(_))
+    }
+}
+
+/// The columns of one `memories` row that decisions and items are built
+/// from, as stored.
+struct Row {
+    topic: String,
+    summary: String,
+    content: String,
+    keywords: String,
+    importance: String,
+    layer: String,
+    source: String,
+    superseded_by: Option<String>,
+    status: String,
+    created_at: String,
+    updated_at: String,
+}
+
+impl Row {
+    fn is_live(&self) -> bool {
+        self.superseded_by.is_none() && self.status != "deprecated"
+    }
+}
+
+/// Ids in a stored JSON array of strings; anything else reads as empty, so
+/// one odd row cannot block the queue.
+fn parse_ids(json: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(json).unwrap_or_default()
+}
+
+/// Mark dirty: insert the row when missing, then give it a fresh `seq`.
+/// Never clears `forgotten` or `supersedes`.
+fn mark_dirty(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+         SELECT ?1, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE NOT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = ?1)",
+        rusqlite::params![memory_id],
+    )?;
+    conn.execute(
+        "UPDATE hub_outbox
+            SET seq = COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1
+          WHERE memory_id = ?1",
+        rusqlite::params![memory_id],
+    )?;
+    Ok(())
+}
+
+fn sent_state(conn: &Connection, memory_id: &str) -> rusqlite::Result<Sent> {
+    let hash: Option<String> = conn
+        .query_row(
+            "SELECT content_hash FROM hub_sent WHERE memory_id = ?1",
+            rusqlite::params![memory_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match hash {
+        Some(hash) if hash.is_empty() => Sent::Tombstone,
+        Some(hash) => Sent::Held(hash),
+        None => Sent::Unknown,
+    })
+}
+
+/// The `supersedes` list on `memory_id`'s own outbox row; empty without one.
+fn listed_on(conn: &Connection, memory_id: &str) -> rusqlite::Result<Vec<String>> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT supersedes FROM hub_outbox WHERE memory_id = ?1",
+            rusqlite::params![memory_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(json.as_deref().map(parse_ids).unwrap_or_default())
+}
+
+/// Carries(id): the hub holds it, or its outbox row says it replaces
+/// something, or it is a long-term memory.
+fn carries(conn: &Connection, memory_id: &str) -> rusqlite::Result<bool> {
+    if sent_state(conn, memory_id)?.is_held() || !listed_on(conn, memory_id)?.is_empty() {
+        return Ok(true);
+    }
+    let layer: Option<String> = conn
+        .query_row(
+            "SELECT layer FROM memories WHERE id = ?1",
+            rusqlite::params![memory_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(layer.as_deref() == Some("LTM"))
+}
+
+/// Add `ids` to the `supersedes` list of `target`'s outbox row, creating the
+/// row, and give it a fresh `seq` in every case: without one, a push that
+/// read the row earlier would delete it on settling and lose the addition.
+fn append_supersedes(conn: &Connection, target: &str, ids: &[String]) -> rusqlite::Result<()> {
+    let mut list = listed_on(conn, target)?;
+    for id in ids {
+        if id != target && !list.contains(id) {
+            list.push(id.clone());
+        }
+    }
+    let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+    mark_dirty(conn, target)?;
+    conn.execute(
+        "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+        rusqlite::params![target, json],
+    )?;
+    Ok(())
+}
+
+/// A note must never fail the write it rides on. The error names no memory.
+fn note_failed(what: &'static str, error: &rusqlite::Error) {
+    tracing::debug!(note = what, error = %error, "hub outbox note skipped");
+}
+
+/// `old` was superseded and `survivor` is the live memory that now stands
+/// for it. When `old` carries something the hub should hear about, record on
+/// `survivor`'s outbox row that it replaces `old` and whatever `old` itself
+/// replaced.
+///
+/// Runs on the caller's connection inside the caller's transaction or
+/// savepoint and opens none of its own. Not gated on the switch. Never
+/// fails: any error, including missing hub tables, leaves the caller's write
+/// as it was.
+pub fn note_superseded(conn: &Connection, old: &str, survivor: &str) {
+    if old == survivor {
+        return;
+    }
+    let noted = (|| -> rusqlite::Result<()> {
+        if !carries(conn, old)? {
+            return Ok(());
+        }
+        let mut ids = vec![old.to_string()];
+        ids.extend(listed_on(conn, old)?);
+        append_supersedes(conn, survivor, &ids)
+    })();
+    if let Err(error) = noted {
+        note_failed("superseded", &error);
+    }
+}
+
+/// `victim` is about to be deleted and `predecessor`, which it had
+/// superseded, becomes live again. When `victim` carries something, record
+/// on `predecessor`'s outbox row that it replaces `victim`, so the
+/// resurrected memory is sent whatever its layer. Call while the victim's
+/// row still exists.
+///
+/// Same contract as [`note_superseded`].
+pub fn note_resurrected(conn: &Connection, victim: &str, predecessor: &str) {
+    if victim == predecessor {
+        return;
+    }
+    let noted = (|| -> rusqlite::Result<()> {
+        if !carries(conn, victim)? {
+            return Ok(());
+        }
+        append_supersedes(conn, predecessor, &[victim.to_string()])
+    })();
+    if let Err(error) = noted {
+        note_failed("resurrected", &error);
+    }
+}
+
+/// The user is forgetting `memory_id`. When the hub holds it, or held it
+/// before it was withdrawn, flag its outbox row so the push sends `forget`.
+/// Call before the delete, on the same connection.
+///
+/// Same contract as [`note_superseded`].
+pub fn note_forgotten(conn: &Connection, memory_id: &str) {
+    let noted = (|| -> rusqlite::Result<()> {
+        if matches!(sent_state(conn, memory_id)?, Sent::Unknown) {
+            return Ok(());
+        }
+        mark_dirty(conn, memory_id)?;
+        conn.execute(
+            "UPDATE hub_outbox SET forgotten = 1 WHERE memory_id = ?1",
+            rusqlite::params![memory_id],
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = noted {
+        note_failed("forgotten", &error);
+    }
+}
+
+/// Runs `body` as one transaction: its own when the connection has none
+/// open, a savepoint inside the caller's otherwise.
+fn in_transaction<T>(conn: &Connection, body: impl FnOnce() -> ReinResult<T>) -> ReinResult<T> {
+    let (begin, commit, rollback) = if conn.is_autocommit() {
+        ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK")
+    } else {
+        (
+            "SAVEPOINT hub_outbox",
+            "RELEASE hub_outbox",
+            "ROLLBACK TO hub_outbox; RELEASE hub_outbox",
+        )
+    };
+    conn.execute_batch(begin)?;
+    let result = body().and_then(|value| {
+        conn.execute_batch(commit)?;
+        Ok(value)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch(rollback);
+    }
+    result
+}
+
+/// Marks what `rein hub enable` must look at again: every live long-term
+/// memory and every id in `hub_sent`, held or tombstone. The second set
+/// catches deletes, supersedes and edits made while the switch was off, and
+/// a restored backup whose `hub_sent` is stale. Returns how many ids were
+/// marked. Safe to repeat.
+pub fn mark_for_reconciliation(store: &SqliteStore) -> ReinResult<usize> {
+    let conn = store.conn();
+    in_transaction(conn, || {
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM memories
+                  WHERE layer = 'LTM' AND superseded_by IS NULL AND status != 'deprecated'
+                 UNION
+                 SELECT memory_id FROM hub_sent
+                 ORDER BY 1",
+            )?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            rows
+        };
+        for id in &ids {
+            mark_dirty(conn, id)?;
+        }
+        Ok(ids.len())
+    })
+}
+
+/// Up to `limit` outbox rows in `seq, memory_id` order.
+pub fn pending(store: &SqliteStore, limit: usize) -> ReinResult<Vec<Pending>> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = store.conn().prepare(
+        "SELECT memory_id, seq, forgotten, supersedes FROM hub_outbox
+         ORDER BY seq, memory_id LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![limit], |row| {
+            Ok(Pending {
+                memory_id: row.get(0)?,
+                seq: row.get(1)?,
+                forgotten: row.get::<_, i64>(2)? != 0,
+                supersedes: parse_ids(&row.get::<_, String>(3)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn load_row(conn: &Connection, memory_id: &str) -> rusqlite::Result<Option<Row>> {
+    conn.query_row(
+        "SELECT topic, summary, content, keywords, importance, layer, source,
+                superseded_by, status, created_at, updated_at
+           FROM memories WHERE id = ?1",
+        rusqlite::params![memory_id],
+        |row| {
+            Ok(Row {
+                topic: row.get(0)?,
+                summary: row.get(1)?,
+                content: row.get(2)?,
+                keywords: row.get(3)?,
+                importance: row.get(4)?,
+                layer: row.get(5)?,
+                source: row.get(6)?,
+                superseded_by: row.get(7)?,
+                status: row.get(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Whether an outbox row other than `memory_id`'s own lists it in
+/// `supersedes`. Exact ids, read from the JSON array.
+fn listed_elsewhere(conn: &Connection, memory_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM hub_outbox o
+             WHERE o.memory_id != ?1
+               AND json_valid(o.supersedes)
+               AND json_type(o.supersedes) = 'array'
+               AND EXISTS (SELECT 1 FROM json_each(o.supersedes) j WHERE j.value = ?1))",
+        rusqlite::params![memory_id],
+        |row| row.get(0),
+    )
+}
+
+/// The text the hub should hold. A row the cold strip cut down to its
+/// summary still stands for the full text kept in `cold_archive`.
+fn effective_content(conn: &Connection, memory_id: &str, row: &Row) -> rusqlite::Result<String> {
+    if row.content == row.summary {
+        let archived: Option<String> = conn
+            .query_row(
+                "SELECT content FROM cold_archive WHERE memory_id = ?1",
+                rusqlite::params![memory_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(full) = archived {
+            return Ok(full);
+        }
+    }
+    Ok(row.content.clone())
+}
+
+fn draw(conn: &Connection, draw_rev: bool) -> ReinResult<u64> {
+    if draw_rev {
+        state::next_rev(conn)
+    } else {
+        Ok(0)
+    }
+}
+
+/// The decision table for one pending entry. Reads only, except that with
+/// `draw_rev` an item to be sent takes the next value of the `rev` counter
+/// (one statement of its own; do not call inside a transaction that may roll
+/// back). Without `draw_rev` the counter is untouched and `rev` is 0, for a
+/// dry run.
+pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<Resolution> {
+    let conn = store.conn();
+    let id = p.memory_id.as_str();
+    let sent = sent_state(conn, id)?;
+    let row = load_row(conn, id)?;
+    let live = row.as_ref().is_some_and(Row::is_live);
+
+    if !live && sent.is_held() && listed_elsewhere(conn, id)? {
+        return Ok(Resolution::Defer);
+    }
+    let Some(row) = row else {
+        return Ok(match (&sent, p.forgotten) {
+            (Sent::Held(_) | Sent::Tombstone, true) => Resolution::Forget {
+                rev: draw(conn, draw_rev)?,
+            },
+            (Sent::Held(_), false) => Resolution::Withdraw {
+                rev: draw(conn, draw_rev)?,
+            },
+            _ => Resolution::Nothing,
+        });
+    };
+    if !live {
+        return Ok(if sent.is_held() {
+            Resolution::Withdraw {
+                rev: draw(conn, draw_rev)?,
+            }
+        } else {
+            Resolution::Nothing
+        });
+    }
+    let eligible = row.layer == "LTM" || sent.is_held() || !p.supersedes.is_empty();
+    if !eligible {
+        return Ok(Resolution::Nothing);
+    }
+
+    let content = effective_content(conn, id, &row)?;
+    let keywords = wire_keywords(&row.keywords);
+    let mut contributors: Vec<WireContributor> = store
+        .provenance_for(id)?
+        .into_iter()
+        .map(|c| WireContributor {
+            agent: c.agent,
+            project: c.project,
+            origin: c.origin,
+            first_seen: c.first_seen,
+            last_seen: c.last_seen,
+        })
+        .collect();
+    contributors
+        .sort_by(|a, b| (&a.agent, &a.project, &a.origin).cmp(&(&b.agent, &b.project, &b.origin)));
+    let hash = item_hash(&row, &content, &keywords, &contributors);
+    if matches!(&sent, Sent::Held(held) if *held == hash) {
+        return Ok(Resolution::Nothing);
+    }
+
+    let mut replaced: Vec<String> = Vec::new();
+    for listed in &p.supersedes {
+        if listed != id && !replaced.contains(listed) && sent_state(conn, listed)?.is_held() {
+            replaced.push(listed.clone());
+        }
+    }
+    let item = PushItem::Upsert {
+        origin_id: p.memory_id.clone(),
+        rev: draw(conn, draw_rev)?,
+        content_hash: hash.clone(),
+        supersedes: replaced.clone(),
+        topic: row.topic,
+        summary: row.summary,
+        content,
+        keywords,
+        importance: row.importance,
+        layer: row.layer,
+        source: row.source,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        contributors,
+    };
+    Ok(Resolution::Upsert {
+        item: Box::new(item),
+        hash,
+        replaced,
+    })
+}
+
+/// After the hub took an id out: keep a tombstone while the memory row
+/// exists (a later forget must still reach the hub), drop the `hub_sent` row
+/// once it does not.
+fn mark_removed(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
+        rusqlite::params![memory_id],
+        |row| row.get(0),
+    )?;
+    if exists {
+        conn.execute(
+            "UPDATE hub_sent
+                SET content_hash = '', sent_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE memory_id = ?1",
+            rusqlite::params![memory_id],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM hub_sent WHERE memory_id = ?1",
+            rusqlite::params![memory_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Records the outcome of one entry in one transaction.
+///
+/// For an entry that was sent, `answer` is the hub's status for it: `None`
+/// (missing from the response) and `Rejected` leave everything as it is;
+/// any other status applies the outcome. `Nothing` is applied whatever
+/// `answer` is, `Defer` never. The outbox row is deleted only while it still
+/// has the `seq` that was read, so an entry marked again meanwhile stays.
+pub fn settle(
+    store: &SqliteStore,
+    p: &Pending,
+    r: &Resolution,
+    answer: Option<PushStatus>,
+) -> ReinResult<()> {
+    let accepted = matches!(
+        answer,
+        Some(PushStatus::Stored | PushStatus::Unchanged | PushStatus::Removed | PushStatus::Stale)
+    );
+    match r {
+        Resolution::Defer => return Ok(()),
+        Resolution::Nothing => {}
+        Resolution::Upsert { .. } | Resolution::Withdraw { .. } | Resolution::Forget { .. } => {
+            if !accepted {
+                return Ok(());
+            }
+        }
+    }
+    let conn = store.conn();
+    let id = p.memory_id.as_str();
+    in_transaction(conn, || {
+        match r {
+            Resolution::Upsert { hash, replaced, .. } => {
+                conn.execute(
+                    "INSERT INTO hub_sent (memory_id, content_hash, sent_at)
+                     VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                     ON CONFLICT(memory_id) DO UPDATE SET
+                         content_hash = excluded.content_hash, sent_at = excluded.sent_at",
+                    rusqlite::params![id, hash],
+                )?;
+                for old in replaced {
+                    mark_removed(conn, old)?;
+                }
+            }
+            Resolution::Withdraw { .. } => mark_removed(conn, id)?,
+            Resolution::Forget { .. } => {
+                conn.execute(
+                    "DELETE FROM hub_sent WHERE memory_id = ?1",
+                    rusqlite::params![id],
+                )?;
+            }
+            Resolution::Nothing => {
+                // A tombstone has no use once its memory row is gone.
+                conn.execute(
+                    "DELETE FROM hub_sent
+                      WHERE memory_id = ?1 AND content_hash = ''
+                        AND NOT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
+                    rusqlite::params![id],
+                )?;
+            }
+            Resolution::Defer => {}
+        }
+        conn.execute(
+            "DELETE FROM hub_outbox WHERE memory_id = ?1 AND seq = ?2",
+            rusqlite::params![id, p.seq],
+        )?;
+        Ok(())
+    })
+}
+
+/// Moves a rejected entry to the tail: a fresh `seq`, if it still has the
+/// one that was read.
+pub fn reseq(store: &SqliteStore, p: &Pending) -> ReinResult<()> {
+    store.conn().execute(
+        "UPDATE hub_outbox
+            SET seq = COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1
+          WHERE memory_id = ?1 AND seq = ?2",
+        rusqlite::params![p.memory_id, p.seq],
+    )?;
+    Ok(())
+}
+
+/// Keywords as sent and hashed: sorted, without the `agent:` ones (the
+/// contributors carry that information).
+fn wire_keywords(stored: &str) -> Vec<String> {
+    let mut keywords = parse_ids(stored);
+    keywords.retain(|keyword| !keyword.starts_with("agent:"));
+    keywords.sort();
+    keywords
+}
+
+/// SHA-256 hex over the canonical JSON array `[topic, summary, content,
+/// keywords, importance, layer, contributors as [agent, project, origin]]`.
+/// The caller passes keywords and contributors already sorted.
+fn item_hash(
+    row: &Row,
+    content: &str,
+    keywords: &[String],
+    contributors: &[WireContributor],
+) -> String {
+    let people: Vec<[&str; 3]> = contributors
+        .iter()
+        .map(|c| [c.agent.as_str(), c.project.as_str(), c.origin.as_str()])
+        .collect();
+    let canonical = serde_json::json!([
+        row.topic,
+        row.summary,
+        content,
+        keywords,
+        row.importance,
+        row.layer,
+        people
+    ]);
+    crate::extract::triples::content_hash_hex(&canonical.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::tests::{memory, who};
+    use crate::store::provenance::{Provenance, ProvenanceOrigin};
+    use crate::types::traits::MemoryStore;
+    use crate::types::*;
+    use serde_json::{json, Value};
+
+    fn enabled_store() -> SqliteStore {
+        let store = SqliteStore::in_memory().unwrap();
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        store
+    }
+
+    fn ltm(store: &SqliteStore, text: &str) -> String {
+        store.store(memory("t", text, MemoryLayer::LTM)).unwrap()
+    }
+
+    fn stm(store: &SqliteStore, text: &str) -> String {
+        store.store(memory("t", text, MemoryLayer::STM)).unwrap()
+    }
+
+    /// `hub_sent.content_hash` for an id: `None` = unknown, `Some("")` =
+    /// tombstone.
+    fn sent(store: &SqliteStore, id: &str) -> Option<String> {
+        store
+            .conn()
+            .query_row(
+                "SELECT content_hash FROM hub_sent WHERE memory_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn sent_rows(store: &SqliteStore) -> i64 {
+        store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM hub_sent", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn set_sent(store: &SqliteStore, id: &str, hash: &str) {
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES (?1, ?2, 't')
+                 ON CONFLICT(memory_id) DO UPDATE SET content_hash = excluded.content_hash",
+                rusqlite::params![id, hash],
+            )
+            .unwrap();
+    }
+
+    /// `(memory_id, forgotten, supersedes)` of every outbox row, by id.
+    fn outbox(store: &SqliteStore) -> Vec<(String, bool, Vec<String>)> {
+        let mut rows: Vec<_> = pending(store, 10_000)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.memory_id, p.forgotten, p.supersedes))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn outbox_len(store: &SqliteStore) -> i64 {
+        store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM hub_outbox", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn seq_of(store: &SqliteStore, id: &str) -> Option<i64> {
+        store
+            .conn()
+            .query_row(
+                "SELECT seq FROM hub_outbox WHERE memory_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    /// Put a row straight into the outbox, replacing any there.
+    fn queue(store: &SqliteStore, id: &str, forgotten: bool, supersedes: &[&str]) -> Pending {
+        let conn = store.conn();
+        conn.execute(
+            "DELETE FROM hub_outbox WHERE memory_id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hub_outbox (memory_id, seq, forgotten, supersedes, enqueued_at)
+             VALUES (?1, COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1, ?2, ?3, 't')",
+            rusqlite::params![id, forgotten, serde_json::to_string(supersedes).unwrap()],
+        )
+        .unwrap();
+        entry(store, id)
+    }
+
+    fn entry(store: &SqliteStore, id: &str) -> Pending {
+        pending(store, 10_000)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.memory_id == id)
+            .unwrap_or_else(|| panic!("no outbox row for {id}"))
+    }
+
+    /// The item a resolution sends, as JSON; `None` when it sends nothing.
+    fn item_json(id: &str, r: &Resolution) -> Option<Value> {
+        match r {
+            Resolution::Upsert { item, .. } => Some(serde_json::to_value(&**item).unwrap()),
+            Resolution::Withdraw { rev } => {
+                Some(json!({"op": "withdraw", "origin_id": id, "rev": rev}))
+            }
+            Resolution::Forget { rev } => {
+                Some(json!({"op": "forget", "origin_id": id, "rev": rev}))
+            }
+            Resolution::Nothing | Resolution::Defer => None,
+        }
+    }
+
+    fn kind(r: &Resolution) -> &'static str {
+        match r {
+            Resolution::Upsert { .. } => "upsert",
+            Resolution::Withdraw { .. } => "withdraw",
+            Resolution::Forget { .. } => "forget",
+            Resolution::Nothing => "nothing",
+            Resolution::Defer => "defer",
+        }
+    }
+
+    /// One push pass the way the push loop runs it: resolve everything that
+    /// is pending, then settle each as if the hub accepted it.
+    fn pass(store: &SqliteStore) -> Vec<Value> {
+        let entries = pending(store, 10_000).unwrap();
+        let resolved: Vec<Resolution> = entries
+            .iter()
+            .map(|p| resolve(store, p, true).unwrap())
+            .collect();
+        let mut items = Vec::new();
+        for (p, r) in entries.iter().zip(&resolved) {
+            let answer = match r {
+                Resolution::Upsert { .. } => Some(PushStatus::Stored),
+                Resolution::Withdraw { .. } | Resolution::Forget { .. } => {
+                    Some(PushStatus::Removed)
+                }
+                Resolution::Nothing | Resolution::Defer => None,
+            };
+            items.extend(item_json(&p.memory_id, r));
+            settle(store, p, r, answer).unwrap();
+        }
+        items
+    }
+
+    /// Push passes until the outbox is empty. A row that never leaves fails
+    /// the test instead of hanging it.
+    fn drain(store: &SqliteStore) -> Vec<Value> {
+        let mut items = Vec::new();
+        for _ in 0..6 {
+            if outbox_len(store) == 0 {
+                return items;
+            }
+            items.extend(pass(store));
+        }
+        assert_eq!(outbox_len(store), 0, "outbox did not drain: {items:?}");
+        items
+    }
+
+    fn op(item: &Value) -> &str {
+        item["op"].as_str().unwrap()
+    }
+
+    fn ids(item: &Value, field: &str) -> Vec<String> {
+        item[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn set_content(store: &SqliteStore, id: &str, text: &str) {
+        let mut m = store.get(id).unwrap();
+        m.content = text.to_string();
+        store.update(&m).unwrap();
+    }
+
+    /// The state the adaptive pipeline's cold strip leaves: the full text in
+    /// `cold_archive`, `memories.content` cut down to the summary.
+    fn cold_strip(store: &SqliteStore, id: &str) {
+        let conn = store.conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO cold_archive (memory_id, content, archived_at)
+             SELECT id, content, strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM memories WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE memories SET content = summary WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
+
+    const LONG: &str = "a long body that is well past the fifty characters kept as the summary";
+
+    // ── decision table, one test per row ────────────────────────────────
+
+    #[test]
+    fn row_not_live_held_and_listed_by_another_entry_defers() {
+        let store = enabled_store();
+        let old = ltm(&store, "old");
+        let new = stm(&store, "new");
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET superseded_by = ?2 WHERE id = ?1",
+                rusqlite::params![old, new],
+            )
+            .unwrap();
+        set_sent(&store, &old, "h");
+        queue(&store, &new, false, &[&old]);
+        let p = queue(&store, &old, false, &[]);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "defer");
+        settle(&store, &p, &r, None).unwrap();
+        assert_eq!(sent(&store, &old).as_deref(), Some("h"));
+        assert_eq!(seq_of(&store, &old), Some(p.seq), "a deferred row stays");
+        assert_eq!(state::get(store.conn(), state::KEY_REV).unwrap(), None);
+
+        // A missing memory is not live either.
+        set_sent(&store, "gone", "h");
+        queue(&store, &new, false, &["gone"]);
+        let p = queue(&store, "gone", true, &[]);
+        assert_eq!(kind(&resolve(&store, &p, true).unwrap()), "defer");
+
+        // Its own list does not count, nor does an id that merely contains it.
+        set_sent(&store, "id-1", "h");
+        queue(&store, &new, false, &["id-10", "xid-1"]);
+        let p = queue(&store, "id-1", false, &["id-1"]);
+        assert_eq!(kind(&resolve(&store, &p, true).unwrap()), "withdraw");
+        // A list that is not JSON lists nothing.
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = 'id-1' WHERE memory_id = ?1",
+                rusqlite::params![new],
+            )
+            .unwrap();
+        assert_eq!(kind(&resolve(&store, &p, true).unwrap()), "withdraw");
+    }
+
+    #[test]
+    fn row_missing_held_and_forgotten_sends_forget() {
+        let store = enabled_store();
+        set_sent(&store, "gone", "h");
+        let p = queue(&store, "gone", true, &[]);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(
+            item_json("gone", &r).unwrap(),
+            json!({"op": "forget", "origin_id": "gone", "rev": 1})
+        );
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+    }
+
+    #[test]
+    fn row_missing_tombstone_and_forgotten_sends_forget() {
+        let store = enabled_store();
+        set_sent(&store, "gone", "");
+        let p = queue(&store, "gone", true, &[]);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "forget");
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+    }
+
+    #[test]
+    fn row_missing_and_held_sends_withdraw() {
+        let store = enabled_store();
+        set_sent(&store, "gone", "h");
+        let p = queue(&store, "gone", false, &[]);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(
+            item_json("gone", &r).unwrap(),
+            json!({"op": "withdraw", "origin_id": "gone", "rev": 1})
+        );
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+    }
+
+    #[test]
+    fn row_missing_tombstone_not_forgotten_sends_nothing_and_drops_the_tombstone() {
+        let store = enabled_store();
+        set_sent(&store, "gone", "");
+        let p = queue(&store, "gone", false, &[]);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "nothing");
+        settle(&store, &p, &r, None).unwrap();
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+        assert_eq!(state::get(store.conn(), state::KEY_REV).unwrap(), None);
+    }
+
+    #[test]
+    fn row_missing_and_unknown_sends_nothing() {
+        let store = enabled_store();
+        // Forgotten or not: the hub never had it.
+        for forgotten in [false, true] {
+            let p = queue(&store, "gone", forgotten, &[]);
+            let r = resolve(&store, &p, true).unwrap();
+            assert_eq!(kind(&r), "nothing");
+            settle(&store, &p, &r, None).unwrap();
+            assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+        }
+    }
+
+    #[test]
+    fn row_not_live_and_held_sends_withdraw_and_leaves_a_tombstone() {
+        for sql in [
+            "UPDATE memories SET superseded_by = 'other' WHERE id = ?1",
+            "UPDATE memories SET status = 'deprecated' WHERE id = ?1",
+        ] {
+            let store = enabled_store();
+            let id = ltm(&store, "text");
+            store.conn().execute(sql, rusqlite::params![id]).unwrap();
+            set_sent(&store, &id, "h");
+            // Forgotten is only acted on once the row is gone.
+            let p = queue(&store, &id, true, &[]);
+            let r = resolve(&store, &p, true).unwrap();
+            assert_eq!(kind(&r), "withdraw", "{sql}");
+            settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+            assert_eq!(sent(&store, &id).as_deref(), Some(""));
+            assert_eq!(outbox_len(&store), 0);
+        }
+    }
+
+    #[test]
+    fn row_not_live_tombstone_or_unknown_sends_nothing() {
+        for held in [Some(""), None] {
+            let store = enabled_store();
+            let id = ltm(&store, "text");
+            store
+                .conn()
+                .execute(
+                    "UPDATE memories SET superseded_by = 'other' WHERE id = ?1",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            if let Some(hash) = held {
+                set_sent(&store, &id, hash);
+            }
+            let p = queue(&store, &id, false, &["x"]);
+            let r = resolve(&store, &p, true).unwrap();
+            assert_eq!(kind(&r), "nothing");
+            settle(&store, &p, &r, None).unwrap();
+            assert_eq!(sent(&store, &id).as_deref(), held, "hub_sent is left alone");
+            assert_eq!(outbox_len(&store), 0);
+        }
+    }
+
+    #[test]
+    fn row_eligible_and_new_or_changed_sends_upsert_with_the_held_listed_ids() {
+        let store = enabled_store();
+        let id = stm(&store, "text");
+        let held_here = ltm(&store, "replaced, row still here");
+        let never_sent = stm(&store, "replaced, never sent");
+        set_sent(&store, &held_here, "h1");
+        set_sent(&store, "held-gone", "h2");
+        set_sent(&store, "tomb-gone", "");
+        let listed = [
+            held_here.as_str(),
+            "held-gone",
+            never_sent.as_str(),
+            "tomb-gone",
+            id.as_str(),
+        ];
+        // Not held, short-term: eligible only through its list.
+        let p = queue(&store, &id, false, &listed);
+        let r = resolve(&store, &p, true).unwrap();
+        let item = item_json(&id, &r).unwrap();
+        assert_eq!(op(&item), "upsert");
+        assert_eq!(item["origin_id"], json!(id));
+        assert_eq!(item["rev"], json!(1));
+        assert_eq!(
+            ids(&item, "supersedes"),
+            vec![held_here.clone(), "held-gone".to_string()]
+        );
+        assert_eq!(item["layer"], json!("STM"));
+        assert_eq!(item["importance"], json!("medium"));
+        assert_eq!(item["source"], json!("manual"));
+        assert_eq!(item["content"], json!("text"));
+        let hash = item["content_hash"].as_str().unwrap().to_string();
+        assert_eq!(hash.len(), 64);
+        let Resolution::Upsert {
+            hash: kept,
+            replaced,
+            ..
+        } = &r
+        else {
+            panic!("upsert expected");
+        };
+        assert_eq!(kept, &hash);
+        assert_eq!(replaced, &ids(&item, "supersedes"));
+
+        settle(&store, &p, &r, Some(PushStatus::Stored)).unwrap();
+        assert_eq!(sent(&store, &id), Some(hash));
+        assert_eq!(sent(&store, &held_here).as_deref(), Some(""), "row exists");
+        assert_eq!(sent(&store, "held-gone"), None, "row missing");
+        assert_eq!(sent(&store, &never_sent), None, "never sent stays unknown");
+        assert_eq!(sent(&store, "tomb-gone").as_deref(), Some(""));
+        assert_eq!(seq_of(&store, &id), None);
+
+        // Held with another hash: sent again.
+        set_sent(&store, &id, "stale");
+        let p = queue(&store, &id, false, &[]);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "upsert");
+        // A tombstoned long-term memory that is live again: sent again.
+        let back = ltm(&store, "back");
+        set_sent(&store, &back, "");
+        let p = queue(&store, &back, false, &[]);
+        assert_eq!(kind(&resolve(&store, &p, true).unwrap()), "upsert");
+    }
+
+    #[test]
+    fn row_eligible_with_the_held_hash_sends_nothing() {
+        let store = enabled_store();
+        let id = ltm(&store, "text");
+        assert_eq!(drain(&store).len(), 1);
+        let hash = sent(&store, &id).unwrap();
+        // Marked again without a hashed change (a first `update()` moves
+        // `status` from active to updated).
+        let m = store.get(&id).unwrap();
+        store.update(&m).unwrap();
+        let p = entry(&store, &id);
+        let rev_before = state::get(store.conn(), state::KEY_REV).unwrap();
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "nothing");
+        settle(&store, &p, &r, None).unwrap();
+        assert_eq!(sent(&store, &id), Some(hash));
+        assert_eq!(outbox_len(&store), 0);
+        assert_eq!(
+            state::get(store.conn(), state::KEY_REV).unwrap(),
+            rev_before
+        );
+    }
+
+    #[test]
+    fn row_live_but_not_eligible_sends_nothing() {
+        for held in [Some(""), None] {
+            let store = enabled_store();
+            let id = stm(&store, "text");
+            if let Some(hash) = held {
+                set_sent(&store, &id, hash);
+            }
+            let p = entry(&store, &id);
+            let r = resolve(&store, &p, true).unwrap();
+            assert_eq!(kind(&r), "nothing");
+            settle(&store, &p, &r, None).unwrap();
+            assert_eq!(sent(&store, &id).as_deref(), held);
+            assert_eq!(outbox_len(&store), 0);
+        }
+    }
+
+    #[test]
+    fn an_unanswered_or_rejected_item_is_left_and_reseq_moves_it_to_the_tail() {
+        let store = enabled_store();
+        let first = ltm(&store, "first");
+        let second = ltm(&store, "second");
+        let p = entry(&store, &first);
+        let r = resolve(&store, &p, true).unwrap();
+        for answer in [None, Some(PushStatus::Rejected)] {
+            settle(&store, &p, &r, answer).unwrap();
+            assert_eq!(sent_rows(&store), 0);
+            assert_eq!(seq_of(&store, &first), Some(p.seq));
+        }
+        let order: Vec<String> = pending(&store, 10)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.memory_id)
+            .collect();
+        assert_eq!(order, vec![first.clone(), second.clone()]);
+        reseq(&store, &p).unwrap();
+        let order: Vec<String> = pending(&store, 10)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.memory_id)
+            .collect();
+        assert_eq!(order, vec![second, first.clone()]);
+        // Only the row that was read moves.
+        let moved = seq_of(&store, &first);
+        reseq(&store, &p).unwrap();
+        assert_eq!(seq_of(&store, &first), moved);
+        assert_eq!(pending(&store, 1).unwrap().len(), 1, "limit applies");
+        // `stale` and `unchanged` settle like `stored`.
+        for answer in [PushStatus::Stale, PushStatus::Unchanged] {
+            let p = entry(&store, &first);
+            let r = resolve(&store, &p, true).unwrap();
+            settle(&store, &p, &r, Some(answer)).unwrap();
+            assert!(sent(&store, &first).is_some_and(|h| !h.is_empty()));
+            assert_eq!(seq_of(&store, &first), None);
+            set_content(&store, &first, "first, edited");
+        }
+    }
+
+    // ── notes ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_provenance_copy_that_adds_no_row_does_not_mark_the_target() {
+        let store = enabled_store();
+        let from = ltm(&store, "from");
+        let to = ltm(&store, "to");
+        store.record_provenance(&from, &who("codex")).unwrap();
+        store.record_provenance(&to, &who("codex")).unwrap();
+        store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
+        store.copy_provenance(&from, &to).unwrap();
+        assert_eq!(outbox_len(&store), 0, "conflict arm: no insert trigger");
+        store.record_provenance(&from, &who("claude-code")).unwrap();
+        store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
+        store.copy_provenance(&from, &to).unwrap();
+        assert_eq!(outbox(&store), vec![(to, false, vec![])]);
+    }
+
+    #[test]
+    fn notes_run_with_the_switch_off_and_always_take_a_fresh_seq() {
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        let old = ltm(&store, "old");
+        let new = stm(&store, "new");
+        let other = ltm(&store, "other");
+        assert_eq!(outbox_len(&store), 0, "switch off: triggers mark nothing");
+
+        note_superseded(conn, &old, &new);
+        assert_eq!(
+            outbox(&store),
+            vec![(new.clone(), false, vec![old.clone()])]
+        );
+        let first = seq_of(&store, &new).unwrap();
+        // Again: the list does not grow, the row still moves.
+        note_superseded(conn, &old, &new);
+        assert_eq!(
+            outbox(&store),
+            vec![(new.clone(), false, vec![old.clone()])]
+        );
+        let second = seq_of(&store, &new).unwrap();
+        assert!(second > first);
+        note_superseded(conn, &other, &new);
+        assert_eq!(
+            outbox(&store),
+            vec![(new.clone(), false, vec![old.clone(), other.clone()])]
+        );
+        // Nothing to carry, or nothing to say.
+        let plain = stm(&store, "plain");
+        note_superseded(conn, &plain, &other);
+        note_superseded(conn, &old, &old);
+        note_resurrected(conn, &plain, &other);
+        note_forgotten(conn, &plain);
+        assert_eq!(outbox(&store).len(), 1);
+
+        // A list is carried along with its holder.
+        let newest = stm(&store, "newest");
+        note_superseded(conn, &new, &newest);
+        assert_eq!(
+            entry(&store, &newest).supersedes,
+            vec![new.clone(), old.clone(), other.clone()]
+        );
+        note_resurrected(conn, &newest, &plain);
+        assert_eq!(entry(&store, &plain).supersedes, vec![newest.clone()]);
+
+        // Forgetting flags a held or tombstoned id and moves its row.
+        set_sent(&store, &old, "h");
+        set_sent(&store, &other, "");
+        note_forgotten(conn, &old);
+        note_forgotten(conn, &other);
+        assert!(entry(&store, &old).forgotten && entry(&store, &other).forgotten);
+        let before = seq_of(&store, &old).unwrap();
+        note_forgotten(conn, &old);
+        assert!(seq_of(&store, &old).unwrap() > before);
+        // The flag and the list survive later marks.
+        note_superseded(conn, &plain, &old);
+        assert!(entry(&store, &old).forgotten);
+    }
+
+    // ── lifecycles ──────────────────────────────────────────────────────
+
+    #[test]
+    fn lifecycle_01_short_term_then_promoted_then_edited() {
+        let store = enabled_store();
+        let id = stm(&store, "text");
+        assert!(drain(&store).is_empty());
+        assert_eq!(sent_rows(&store), 0);
+
+        let mut m = store.get(&id).unwrap();
+        m.layer = MemoryLayer::LTM;
+        store.update(&m).unwrap();
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(op(&items[0]), "upsert");
+        assert_eq!(items[0]["layer"], json!("LTM"));
+        let first = sent(&store, &id).unwrap();
+        assert_eq!(items[0]["content_hash"], json!(first));
+
+        set_content(&store, &id, "text, edited");
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["content"], json!("text, edited"));
+        let second = sent(&store, &id).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(items[0]["content_hash"], json!(second));
+        assert_eq!(outbox_len(&store), 0);
+    }
+
+    #[test]
+    fn lifecycle_02_held_memory_superseded_by_a_short_term_one() {
+        let store = enabled_store();
+        let old = ltm(&store, "old");
+        drain(&store);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+
+        // The old row's own entry waits for its successor's upsert.
+        let waiting = entry(&store, &old);
+        assert_eq!(kind(&resolve(&store, &waiting, false).unwrap()), "defer");
+        let items = pass(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(op(&items[0]), "upsert");
+        assert_eq!(items[0]["origin_id"], json!(new));
+        assert_eq!(ids(&items[0], "supersedes"), vec![old.clone()]);
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        assert!(sent(&store, &new).is_some_and(|h| !h.is_empty()));
+        // The deferred entry is still there and now resolves to nothing.
+        let waiting = entry(&store, &old);
+        assert_eq!(kind(&resolve(&store, &waiting, false).unwrap()), "nothing");
+        assert!(drain(&store).is_empty(), "no separate withdraw");
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        assert_eq!(outbox_len(&store), 0);
+    }
+
+    #[test]
+    fn lifecycle_03_chain_through_an_unsent_middle() {
+        let store = enabled_store();
+        let a = ltm(&store, "a");
+        drain(&store);
+        let b = stm(&store, "b");
+        store.mark_superseded(&a, &b).unwrap();
+        let c = stm(&store, "c");
+        store.mark_superseded(&b, &c).unwrap();
+
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["origin_id"], json!(c));
+        assert_eq!(ids(&items[0], "supersedes"), vec![a.clone()]);
+        assert_eq!(sent(&store, &a).as_deref(), Some(""));
+        assert_eq!(sent(&store, &b), None, "never sent, so no tombstone");
+        assert!(sent(&store, &c).is_some_and(|h| !h.is_empty()));
+        assert_eq!(outbox_len(&store), 0);
+    }
+
+    #[test]
+    fn lifecycle_04_pending_long_term_memory_superseded_before_any_push() {
+        let store = enabled_store();
+        let old = ltm(&store, "old");
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["origin_id"], json!(new));
+        assert_eq!(items[0]["layer"], json!("STM"));
+        assert!(ids(&items[0], "supersedes").is_empty());
+        assert_eq!(sent(&store, &old), None);
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (1, 0));
+    }
+
+    #[test]
+    fn lifecycle_05_consolidation_of_one_held_and_two_unsent_memories() {
+        let store = enabled_store();
+        let held = ltm(&store, "held");
+        drain(&store);
+        let one = stm(&store, "one");
+        let two = stm(&store, "two");
+        let replacement = memory("t", "merged", MemoryLayer::STM);
+        let replacement_id = replacement.id.clone();
+        store
+            .consolidate_by_ids_atomic(&[held.clone(), one.clone(), two.clone()], replacement)
+            .unwrap();
+
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(op(&items[0]), "upsert");
+        assert_eq!(items[0]["origin_id"], json!(replacement_id));
+        assert_eq!(ids(&items[0], "supersedes"), vec![held.clone()]);
+        assert_eq!(sent(&store, &held), None, "the source row is gone");
+        assert!(sent(&store, &replacement_id).is_some());
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (1, 0));
+    }
+
+    /// Driven through `mark_superseded`, the store call every dedup merge
+    /// (`apply_n_merge`, the vec-dedup slow channel) ends in; the merge
+    /// itself needs an embedder.
+    #[test]
+    fn lifecycle_06_held_memory_loses_a_dedup_merge() {
+        // To a held winner whose text the merge rewrote.
+        let store = enabled_store();
+        let loser = ltm(&store, "loser");
+        let winner = ltm(&store, "winner");
+        drain(&store);
+        set_content(&store, &winner, "winner, with the loser merged in");
+        store.mark_superseded(&loser, &winner).unwrap();
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["origin_id"], json!(winner));
+        assert_eq!(ids(&items[0], "supersedes"), vec![loser.clone()]);
+        assert_eq!(sent(&store, &loser).as_deref(), Some(""));
+
+        // To a held winner the merge left exactly as the hub has it: the
+        // table says nothing is sent for the winner, so the loser is
+        // withdrawn on its own in the next pass.
+        let store = enabled_store();
+        let loser = ltm(&store, "loser");
+        let winner = ltm(&store, "winner");
+        drain(&store);
+        store.mark_superseded(&loser, &winner).unwrap();
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(op(&items[0]), "withdraw");
+        assert_eq!(items[0]["origin_id"], json!(loser));
+        assert_eq!(sent(&store, &loser).as_deref(), Some(""));
+
+        // To a short-term winner the hub has never seen.
+        let store = enabled_store();
+        let loser = ltm(&store, "loser");
+        drain(&store);
+        let winner = stm(&store, "winner");
+        drain(&store);
+        store.mark_superseded(&loser, &winner).unwrap();
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["origin_id"], json!(winner));
+        assert_eq!(ids(&items[0], "supersedes"), vec![loser.clone()]);
+        assert!(sent(&store, &winner).is_some_and(|h| !h.is_empty()));
+        assert_eq!(sent(&store, &loser).as_deref(), Some(""));
+    }
+
+    /// What the `forget` op does: the note, then the delete.
+    fn forget(store: &SqliteStore, id: &str) {
+        note_forgotten(store.conn(), id);
+        store.delete(id).unwrap();
+    }
+
+    #[test]
+    fn lifecycle_07_forgetting() {
+        let store = enabled_store();
+        // Held.
+        let held = ltm(&store, "held");
+        drain(&store);
+        forget(&store, &held);
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (op(&items[0]), &items[0]["origin_id"]),
+            ("forget", &json!(held))
+        );
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+
+        // Never sent.
+        let unsent = ltm(&store, "unsent");
+        forget(&store, &unsent);
+        assert!(!entry(&store, &unsent).forgotten);
+        assert!(drain(&store).is_empty());
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+
+        // Held, superseded and withdrawn, then forgotten.
+        let old = ltm(&store, "old");
+        drain(&store);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        drain(&store);
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        forget(&store, &old);
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            (op(&items[0]), &items[0]["origin_id"]),
+            ("forget", &json!(old))
+        );
+        assert_eq!(sent(&store, &old), None);
+        assert_eq!(outbox_len(&store), 0);
+    }
+
+    /// Pins what the table's row order gives when a forgotten id is also
+    /// listed by a survivor: the defer row comes first, the survivor's
+    /// upsert removes the id at the hub as a superseded one, and no `forget`
+    /// is sent.
+    #[test]
+    fn a_forgotten_tip_with_a_resurrected_predecessor_is_superseded_not_forgotten() {
+        let store = enabled_store();
+        let predecessor = stm(&store, "predecessor");
+        let tip = ltm(&store, "tip");
+        store.mark_superseded(&predecessor, &tip).unwrap();
+        drain(&store);
+        forget(&store, &tip);
+        assert!(entry(&store, &tip).forgotten);
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(op(&items[0]), "upsert");
+        assert_eq!(items[0]["origin_id"], json!(predecessor));
+        assert_eq!(ids(&items[0], "supersedes"), vec![tip.clone()]);
+        assert_eq!(sent(&store, &tip), None);
+    }
+
+    #[test]
+    fn lifecycle_08_held_tip_deleted_and_its_predecessor_resurrected() {
+        let store = enabled_store();
+        let predecessor = stm(&store, "predecessor");
+        let tip = ltm(&store, "tip");
+        store.mark_superseded(&predecessor, &tip).unwrap();
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["origin_id"], json!(tip));
+        assert_eq!(sent(&store, &predecessor), None);
+
+        store.delete(&tip).unwrap();
+        assert!(store.get(&predecessor).unwrap().superseded_by.is_none());
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(op(&items[0]), "upsert");
+        assert_eq!(items[0]["origin_id"], json!(predecessor));
+        assert_eq!(items[0]["layer"], json!("STM"));
+        assert_eq!(ids(&items[0], "supersedes"), vec![tip.clone()]);
+        assert_eq!(sent(&store, &tip), None);
+        assert!(sent(&store, &predecessor).is_some_and(|h| !h.is_empty()));
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (1, 0));
+
+        // A chain middle is spliced out, nothing is resurrected or noted.
+        let store = enabled_store();
+        let a = stm(&store, "a");
+        let b = ltm(&store, "b");
+        let c = ltm(&store, "c");
+        store.mark_superseded(&a, &b).unwrap();
+        store.mark_superseded(&b, &c).unwrap();
+        drain(&store);
+        store.delete(&b).unwrap();
+        assert_eq!(store.get(&a).unwrap().superseded_by, Some(c.clone()));
+        assert!(drain(&store).is_empty());
+        assert_eq!(sent(&store, &a), None);
+    }
+
+    #[test]
+    fn lifecycle_09_inserted_and_deleted_before_any_push() {
+        let store = enabled_store();
+        let id = ltm(&store, "text");
+        store.delete(&id).unwrap();
+        assert_eq!(outbox_len(&store), 1);
+        assert!(drain(&store).is_empty());
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+    }
+
+    #[test]
+    fn lifecycle_10_a_new_contributor_on_a_held_memory() {
+        let store = enabled_store();
+        let id = ltm(&store, "text");
+        store.record_provenance(&id, &who("codex")).unwrap();
+        let items = drain(&store);
+        assert_eq!(
+            items[0]["contributors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["agent"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["codex"]
+        );
+        let first = sent(&store, &id).unwrap();
+
+        store.record_provenance(&id, &who("claude-code")).unwrap();
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        let contributors = items[0]["contributors"].as_array().unwrap();
+        assert_eq!(contributors.len(), 2);
+        assert_eq!(contributors[0]["agent"], json!("claude-code"));
+        assert_eq!(contributors[0]["project"], json!("app"));
+        assert_eq!(contributors[0]["origin"], json!("local"));
+        assert!(contributors[0]["first_seen"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty()));
+        assert!(contributors[0]["last_seen"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty()));
+        assert_ne!(sent(&store, &id).unwrap(), first);
+
+        store.record_provenance(&id, &who("claude-code")).unwrap();
+        assert_eq!(outbox_len(&store), 0, "same contributor: no outbox row");
+    }
+
+    #[test]
+    fn lifecycle_11_cold_strip() {
+        let store = enabled_store();
+        // Held, then stripped: marked, nothing sent.
+        let held = ltm(&store, LONG);
+        drain(&store);
+        let hash = sent(&store, &held).unwrap();
+        cold_strip(&store, &held);
+        assert_ne!(store.get(&held).unwrap().content, LONG);
+        assert_eq!(outbox_len(&store), 1, "the strip marks the row");
+        assert!(drain(&store).is_empty());
+        assert_eq!(sent(&store, &held), Some(hash));
+
+        // Stripped before it was ever sent: the archived text goes out.
+        let unsent = ltm(&store, LONG);
+        cold_strip(&store, &unsent);
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["origin_id"], json!(unsent));
+        assert_eq!(items[0]["content"], json!(LONG));
+
+        // Stripped, then its content moved away from the summary while the
+        // archive row is still there: the row's own content goes out.
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET content = 'rewritten after the strip' WHERE id = ?1",
+                rusqlite::params![unsent],
+            )
+            .unwrap();
+        let archived: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM cold_archive WHERE memory_id = ?1",
+                rusqlite::params![unsent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived, 1);
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["content"], json!("rewritten after the strip"));
+    }
+
+    #[test]
+    fn lifecycle_12_agent_keywords_are_left_out() {
+        let store = enabled_store();
+        let mut m = memory("t", "text", MemoryLayer::LTM);
+        m.keywords = vec!["zeta".into(), "agent:codex".into(), "alpha".into()];
+        let id = store.store(m).unwrap();
+        let items = drain(&store);
+        assert_eq!(ids(&items[0], "keywords"), vec!["alpha", "zeta"]);
+        let hash = sent(&store, &id).unwrap();
+
+        let mut m = store.get(&id).unwrap();
+        m.keywords = vec!["agent:grok-build".into(), "alpha".into(), "zeta".into()];
+        store.update(&m).unwrap();
+        assert_eq!(outbox_len(&store), 1);
+        assert!(drain(&store).is_empty(), "agent: keywords are not hashed");
+        assert_eq!(sent(&store, &id), Some(hash.clone()));
+
+        let mut m = store.get(&id).unwrap();
+        m.keywords.push("Agent:kept".into());
+        store.update(&m).unwrap();
+        let items = drain(&store);
+        assert_eq!(
+            ids(&items[0], "keywords"),
+            vec!["Agent:kept", "alpha", "zeta"]
+        );
+        assert_ne!(sent(&store, &id), Some(hash));
+    }
+
+    #[test]
+    fn lifecycle_13_changes_made_while_disabled_are_found_on_enable() {
+        let store = enabled_store();
+        let forgotten = ltm(&store, "to forget");
+        let edited = ltm(&store, "to edit");
+        let superseded = ltm(&store, "to supersede");
+        let untouched = ltm(&store, "untouched");
+        let successor = stm(&store, "successor");
+        assert_eq!(drain(&store).len(), 4);
+
+        state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+        forget(&store, &forgotten);
+        set_content(&store, &edited, "edited while disabled");
+        store.mark_superseded(&superseded, &successor).unwrap();
+        let unsent = ltm(&store, "stored while disabled");
+        // Only what the code notes is recorded while the switch is off.
+        assert_eq!(outbox(&store), {
+            let mut rows = vec![
+                (forgotten.clone(), true, vec![]),
+                (successor.clone(), false, vec![superseded.clone()]),
+            ];
+            rows.sort();
+            rows
+        });
+
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        // Four ids in hub_sent, plus the one live long-term memory not there.
+        assert_eq!(mark_for_reconciliation(&store).unwrap(), 5);
+        assert_eq!(outbox_len(&store), 6);
+        assert!(entry(&store, &forgotten).forgotten);
+        assert_eq!(
+            mark_for_reconciliation(&store).unwrap(),
+            5,
+            "safe to repeat"
+        );
+
+        let items = drain(&store);
+        let mut seen: Vec<(String, String)> = items
+            .iter()
+            .map(|i| {
+                (
+                    i["origin_id"].as_str().unwrap().to_string(),
+                    op(i).to_string(),
+                )
+            })
+            .collect();
+        seen.sort();
+        let mut expected = vec![
+            (forgotten.clone(), "forget".to_string()),
+            (edited.clone(), "upsert".to_string()),
+            (successor.clone(), "upsert".to_string()),
+            (unsent.clone(), "upsert".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(seen, expected);
+        let successor_item = items
+            .iter()
+            .find(|i| i["origin_id"] == json!(successor))
+            .unwrap();
+        assert_eq!(ids(successor_item, "supersedes"), vec![superseded.clone()]);
+        assert_eq!(sent(&store, &forgotten), None);
+        assert_eq!(sent(&store, &superseded).as_deref(), Some(""));
+        assert!(sent(&store, &untouched).is_some_and(|h| !h.is_empty()));
+        assert_eq!(outbox_len(&store), 0);
+    }
+
+    #[test]
+    fn lifecycle_14_an_entry_marked_again_during_the_push_survives_settling() {
+        let store = enabled_store();
+        let id = ltm(&store, "text");
+        let p = entry(&store, &id);
+        let r = resolve(&store, &p, true).unwrap();
+        // The request is in flight; the memory is edited.
+        set_content(&store, &id, "text, edited meanwhile");
+        settle(&store, &p, &r, Some(PushStatus::Stored)).unwrap();
+        let sent_hash = sent(&store, &id).unwrap();
+        assert!(!sent_hash.is_empty(), "what the hub stored is recorded");
+        assert!(seq_of(&store, &id).is_some_and(|seq| seq > p.seq));
+
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["content"], json!("text, edited meanwhile"));
+        assert_ne!(sent(&store, &id).unwrap(), sent_hash);
+    }
+
+    #[test]
+    fn lifecycle_15_notes_without_the_hub_tables_and_a_forget_whose_delete_fails() {
+        // A database without the hub tables (and so without their triggers).
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "DROP TRIGGER hub_outbox_memories_ai;
+                 DROP TRIGGER hub_outbox_memories_au;
+                 DROP TRIGGER hub_outbox_memories_ad;
+                 DROP TRIGGER hub_outbox_provenance_ai;
+                 DROP TABLE hub_outbox;
+                 DROP TABLE hub_sent;
+                 DROP TABLE hub_state;",
+            )
+            .unwrap();
+        let conn = store.conn();
+        let a = ltm(&store, "a");
+        let b = ltm(&store, "b");
+        let c = ltm(&store, "c");
+        note_superseded(conn, &a, &b);
+        note_resurrected(conn, &a, &b);
+        note_forgotten(conn, &a);
+        // The real callers, inside their own savepoints and transactions.
+        store.mark_superseded(&a, &b).unwrap();
+        assert_eq!(store.get(&a).unwrap().superseded_by, Some(b.clone()));
+        store.delete(&b).unwrap();
+        assert!(store.get(&a).unwrap().superseded_by.is_none());
+        let replacement = memory("t", "merged", MemoryLayer::LTM);
+        store
+            .consolidate_by_ids_atomic(&[a.clone(), c.clone()], replacement)
+            .unwrap();
+        assert!(store.get(&a).is_err());
+
+        // A forget whose delete fails.
+        let store = enabled_store();
+        let id = ltm(&store, "text");
+        drain(&store);
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_delete BEFORE DELETE ON memories
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        note_forgotten(store.conn(), &id);
+        assert!(store.delete(&id).is_err());
+        assert!(store.get(&id).is_ok(), "the row is still there");
+        assert!(entry(&store, &id).forgotten);
+        assert!(drain(&store).is_empty(), "live and unchanged: nothing sent");
+        assert!(sent(&store, &id).is_some_and(|h| !h.is_empty()));
+        set_content(&store, &id, "text, edited");
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(op(&items[0]), "upsert");
+    }
+
+    #[test]
+    fn lifecycle_16_hash_stability_and_increasing_revs() {
+        let row = |topic: &str| Row {
+            topic: topic.to_string(),
+            summary: "s".into(),
+            content: "ignored: the effective content is passed in".into(),
+            keywords: "[]".into(),
+            importance: "medium".into(),
+            layer: "LTM".into(),
+            source: "manual".into(),
+            superseded_by: None,
+            status: "active".into(),
+            created_at: "c".into(),
+            updated_at: "u".into(),
+        };
+        let contributor = |agent: &str, seen: &str| WireContributor {
+            agent: agent.into(),
+            project: "p".into(),
+            origin: "hook".into(),
+            first_seen: seen.into(),
+            last_seen: seen.into(),
+        };
+        let base_row = row("t");
+        let keywords = vec!["a".to_string(), "b".to_string()];
+        let people = vec![contributor("x", "1"), contributor("y", "1")];
+        let base = item_hash(&base_row, "body", &keywords, &people);
+        assert_eq!(base.len(), 64);
+        assert!(base.chars().all(|c| c.is_ascii_hexdigit()));
+        // Not hashed: source, status, timestamps, when a contributor was seen.
+        let mut other = row("t");
+        other.source = "hook".into();
+        other.status = "updated".into();
+        other.created_at = "c2".into();
+        other.updated_at = "u2".into();
+        let later = vec![contributor("x", "2"), contributor("y", "3")];
+        assert_eq!(item_hash(&other, "body", &keywords, &later), base);
+        // Hashed: every field of the array.
+        let mut changed = vec![
+            item_hash(&row("t2"), "body", &keywords, &people),
+            item_hash(&base_row, "body2", &keywords, &people),
+            item_hash(&base_row, "body", &keywords[..1], &people),
+            item_hash(&base_row, "body", &keywords, &people[..1]),
+        ];
+        for edit in [
+            (|r: &mut Row| r.summary = "s2".into()) as fn(&mut Row),
+            |r: &mut Row| r.importance = "high".into(),
+            |r: &mut Row| r.layer = "STM".into(),
+        ] {
+            let mut r = row("t");
+            edit(&mut r);
+            changed.push(item_hash(&r, "body", &keywords, &people));
+        }
+        let mut project = vec![contributor("x", "1"), contributor("y", "1")];
+        project[0].project = "q".into();
+        changed.push(item_hash(&base_row, "body", &keywords, &project));
+        let mut origin = vec![contributor("x", "1"), contributor("y", "1")];
+        origin[0].origin = "local".into();
+        changed.push(item_hash(&base_row, "body", &keywords, &origin));
+        changed.push(base.clone());
+        let distinct: std::collections::HashSet<&String> = changed.iter().collect();
+        assert_eq!(distinct.len(), changed.len(), "every change moves the hash");
+        assert_eq!(wire_keywords(r#"["b","agent:x","a"]"#), vec!["a", "b"]);
+        assert!(wire_keywords("not json").is_empty());
+
+        // Through the store: order of keywords and contributors is irrelevant.
+        let hash_of = |keywords: &[&str], agents: &[&str]| {
+            let store = enabled_store();
+            let mut m = memory("t", "text", MemoryLayer::LTM);
+            m.keywords = keywords.iter().map(|k| k.to_string()).collect();
+            let id = store.store(m).unwrap();
+            for agent in agents {
+                let who = Provenance {
+                    agent: Some(agent.to_string()),
+                    project: Some("app".into()),
+                    origin: ProvenanceOrigin::Hook,
+                };
+                store.record_provenance(&id, &who).unwrap();
+            }
+            drain(&store);
+            sent(&store, &id).unwrap()
+        };
+        assert_eq!(
+            hash_of(&["a", "b"], &["codex", "claude-code"]),
+            hash_of(&["b", "a"], &["claude-code", "codex"])
+        );
+        assert_ne!(
+            hash_of(&["a", "b"], &["codex"]),
+            hash_of(&["a", "c"], &["codex"])
+        );
+
+        // Revs only go up, across pushes and an emptied outbox.
+        let store = enabled_store();
+        let first = ltm(&store, "first");
+        let second = ltm(&store, "second");
+        let mut revs: Vec<u64> = drain(&store)
+            .iter()
+            .map(|i| i["rev"].as_u64().unwrap())
+            .collect();
+        assert_eq!(outbox_len(&store), 0);
+        set_content(&store, &first, "first, edited");
+        revs.extend(drain(&store).iter().map(|i| i["rev"].as_u64().unwrap()));
+        store.delete(&second).unwrap();
+        revs.extend(drain(&store).iter().map(|i| i["rev"].as_u64().unwrap()));
+        assert_eq!(revs, vec![1, 2, 3, 4]);
+        // A dry resolve draws nothing.
+        set_content(&store, &first, "first, edited twice");
+        let p = entry(&store, &first);
+        let r = resolve(&store, &p, false).unwrap();
+        assert_eq!(item_json(&first, &r).unwrap()["rev"], json!(0));
+        assert_eq!(
+            state::get(store.conn(), state::KEY_REV).unwrap().as_deref(),
+            Some("4")
+        );
+    }
+}

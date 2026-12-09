@@ -9,6 +9,11 @@
 //! `rein sync`, `src/sync/` and `[sync]` are the Supermemory integration and
 //! have nothing to do with this module.
 
+pub mod outbox;
+// The wire types are kept exactly as the protocol states them; an item is
+// built once and serialized, so the variant sizes do not matter.
+#[allow(clippy::large_enum_variant)]
+pub mod protocol;
 pub mod state;
 
 #[cfg(test)]
@@ -21,7 +26,7 @@ mod tests {
     use chrono::Utc;
     use rusqlite::Connection;
 
-    fn memory(topic: &str, content: &str, layer: MemoryLayer) -> Memory {
+    pub(crate) fn memory(topic: &str, content: &str, layer: MemoryLayer) -> Memory {
         Memory {
             id: ulid::Ulid::new().to_string(),
             layer,
@@ -62,7 +67,7 @@ mod tests {
         store
     }
 
-    fn who(agent: &str) -> Provenance {
+    pub(crate) fn who(agent: &str) -> Provenance {
         Provenance {
             agent: Some(agent.to_string()),
             project: Some("app".to_string()),

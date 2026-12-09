@@ -1106,6 +1106,12 @@ impl SqliteStore {
         for id in memory_ids {
             self.copy_provenance(id, &replacement_id)?;
         }
+        // Hub outbox: the replacement stands for each source at the hub.
+        // Noted before the sources are deleted; never fails and does not
+        // depend on the hub switch.
+        for id in memory_ids {
+            crate::hub::outbox::note_superseded(&self.conn, id, &replacement_id);
+        }
 
         // Delete only the specified IDs. For each id, scrub it out of related_ids
         // and episodes.memory_ids BEFORE the DELETE so we don't leave dangling refs.
