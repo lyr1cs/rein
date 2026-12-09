@@ -95,14 +95,16 @@ fn split_scheme_remote<'a>(scheme: &str, rest: &'a str) -> Option<(&'a str, &'a 
     // Everything up to the last `@` is user info and is dropped before the
     // host and path are told apart, so no part of a password can end up in
     // either. A prefix holding `/` only counts as user info when it has the
-    // `user:password` shape; otherwise the `@` sits in the path.
+    // `user:password` shape; otherwise the `@` sits in the path. Digits
+    // alone between the `:` and the `/` are a `host:port/`, not a password.
     let rest = match rest.rsplit_once('@') {
         Some((userinfo, rest)) => {
             if userinfo.contains('%') {
                 return None;
             }
             if let Some((before_slash, _)) = userinfo.split_once('/') {
-                if !before_slash.contains(':') {
+                let (_, after_colon) = before_slash.split_once(':')?;
+                if after_colon.chars().all(|c| c.is_ascii_digit()) {
                     return None;
                 }
             }
@@ -150,8 +152,8 @@ fn split_scp_remote(url: &str) -> Option<(&str, &str)> {
 /// shapes are accepted, `scheme://[userinfo@]host[:port]/path` and scp-style
 /// `[user@]host:path`; anything else returns `None` rather than being
 /// salvaged. Query strings, fragments, credentials and ports are dropped,
-/// and local or home-relative paths are refused, so neither a secret nor a
-/// filesystem path is stored.
+/// and local or home-relative paths and paths with a `.` or `..` segment
+/// are refused, so neither a secret nor a filesystem path is stored.
 pub fn normalize_remote_url(url: &str) -> Option<String> {
     let url = strip_quotes(url);
     let url = match url.find(['?', '#']) {
@@ -169,7 +171,7 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
     };
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
-    if path.is_empty() {
+    if path.is_empty() || path.split('/').any(|segment| matches!(segment, "." | "..")) {
         return None;
     }
     sanitize(&format!("{host}/{path}"))
@@ -487,6 +489,32 @@ mod tests {
     fn credentials_with_a_slash_never_survive() {
         assert_eq!(
             normalize_remote_url("https://user:pa/ss@github.com/acme/widgets.git").as_deref(),
+            Some("github.com/acme/widgets")
+        );
+    }
+
+    #[test]
+    fn an_at_sign_in_the_path_after_a_port_is_refused() {
+        assert_eq!(
+            normalize_remote_url("https://host:8443/acme/@scope/repo"),
+            None
+        );
+        assert_eq!(normalize_remote_url("https://host:/acme/@scope/repo"), None);
+    }
+
+    #[test]
+    fn dot_segments_in_the_path_are_refused() {
+        for url in [
+            "git@host:../x",
+            "https://github.com/acme/../widgets",
+            "https://github.com/acme/./widgets",
+            "git@host:acme/..git",
+            "git@host:acme/...git",
+        ] {
+            assert_eq!(normalize_remote_url(url), None, "case {url}");
+        }
+        assert_eq!(
+            normalize_remote_url("https://github.com/acme/widgets.git").as_deref(),
             Some("github.com/acme/widgets")
         );
     }
