@@ -43,37 +43,51 @@ pub struct MemoryJob {
     /// list: the hook contributor for a hook job, the entries the caller was
     /// established as for an ingest job, nobody for a proxy job, followed by
     /// the contributors of later events that were dropped or merged in
-    /// favour of this job while it was pending (`add_contributors`).
+    /// favour of this job while it was pending (`add_contributors`). A
+    /// `hook` or `local` entry is on the list only while the text its
+    /// contributor supplied is byte-identical to `text`.
     /// Absent only on jobs queued by a build without this field, which
     /// queued hook, ingest and proxy jobs alike: `agent_label` and `project`
     /// are then recorded with origin `claimed` (`job_contributors`).
     /// `agent_label` stays the `agent:` search keyword either way.
     #[serde(default)]
     pub provenance: Option<Vec<crate::store::provenance::Provenance>>,
-    /// True only when one of rein's own hook entry points queued this job,
-    /// so its text was captured on this machine. Absent on jobs queued by
-    /// older builds, which reads as false.
+    /// Whether one of rein's own hook entry points supplied the text this
+    /// job holds now. Every job this build queues or rewrites says
+    /// `Some(true)` or `Some(false)`. Absent on a line an older build wrote:
+    /// without a `provenance` list that is rein 1.5.x; with one it is an
+    /// earlier v1.6.0 development build, whose `hook` and `local` entries
+    /// are not relied on (`job_contributors`).
     #[serde(default)]
-    pub hook_captured: bool,
+    pub hook_captured: Option<bool>,
 }
 
 /// Label the ingest op queues a job under when the caller named no agent.
 /// It is a search keyword only and is never recorded as a contributor.
 pub const MANUAL_INGEST_LABEL: &str = "manual-ingest";
 
-/// Most contributors one job lists. Once a list is full, further
-/// contributors are dropped.
+/// Most contributors one job lists. A `hook` or `local` entry that arrives
+/// at a full list takes the place of the most recently added `claimed`
+/// entry; every other entry that arrives at a full list is dropped
+/// (`push_contributor`).
 const MAX_JOB_CONTRIBUTORS: usize = 32;
 
 /// The contributor entries a job's memories are stored with; see
 /// [`MemoryJob::provenance`].
 fn job_contributors(job: &MemoryJob) -> Vec<crate::store::provenance::Provenance> {
-    match &job.provenance {
-        Some(entries) => entries.clone(),
+    match (&job.provenance, job.hook_captured) {
+        (Some(entries), Some(_)) => entries.clone(),
+        // A list without the capture flag: an earlier v1.6.0 development
+        // build wrote the line, and its merge rule could leave a `hook` or
+        // `local` entry on text that contributor did not supply.
+        (Some(entries), None) => {
+            let downgraded: Vec<_> = entries.iter().map(downgraded).collect();
+            stored_contributors(&downgraded)
+        }
         // Queued by a build that wrote no list. Nothing on the line says
         // whether a hook, an ingest caller or the proxy queued it, so the
         // label is only what the line claims.
-        None => {
+        (None, _) => {
             let mut who = hook_contributor(&job.agent_label, job.project.as_deref());
             who.origin = crate::store::provenance::ProvenanceOrigin::Claimed;
             vec![who]
@@ -112,8 +126,9 @@ fn downgraded(who: &crate::store::provenance::Provenance) -> crate::store::prove
 }
 
 /// Append `who` in its stored form (collapsed agent label, trimmed project)
-/// unless it names nobody, is already listed with the same origin, or the
-/// list is full.
+/// unless it names nobody or is already listed with the same origin. At a
+/// full list a `hook` or `local` entry replaces the last `claimed` entry in
+/// list order, when there is one; any other entry is dropped.
 fn push_contributor(
     list: &mut Vec<crate::store::provenance::Provenance>,
     who: &crate::store::provenance::Provenance,
@@ -125,8 +140,19 @@ fn push_contributor(
     let known = list.iter().any(|have| {
         have.origin == who.origin && have.normalized() == (agent.clone(), project.clone())
     });
-    if known || list.len() >= MAX_JOB_CONTRIBUTORS {
+    if known {
         return;
+    }
+    if list.len() >= MAX_JOB_CONTRIBUTORS {
+        let newest_claimed = list
+            .iter()
+            .rposition(|have| have.origin == crate::store::provenance::ProvenanceOrigin::Claimed);
+        match newest_claimed {
+            Some(at) if is_trusted_origin(who.origin) => {
+                list.remove(at);
+            }
+            _ => return,
+        }
     }
     list.push(crate::store::provenance::Provenance {
         agent: Some(agent).filter(|agent| !agent.is_empty()),
@@ -170,49 +196,57 @@ enum StandIn {
 
 /// Add the contributors of an event that `job` stands in for (the event was
 /// suppressed as its duplicate, covered by it, or replaces its text). A
-/// `hook` or `local` entry says the text was captured on this machine, so it
-/// is kept as such only where that stays true of the text the job ends up
-/// with:
+/// `hook` or `local` entry says its contributor supplied the text, so an
+/// entry keeps such an origin only when the text its contributor supplied is
+/// byte-identical to the text the job ends up with:
 ///
-/// - the event is dropped and its text is byte-identical to the job's:
-///   incoming entries are added unchanged;
-/// - both the event and the job were queued by a hook: unchanged as well;
-/// - otherwise incoming `hook` / `local` entries are added as `claimed`,
-///   and when the event's text replaces the job's, the job's own `hook` /
-///   `local` entries become `claimed` too and the job no longer counts as
-///   hook-captured.
+/// - the job keeps its own text: the event's entries are added unchanged
+///   when the event's text is byte-identical to the job's, otherwise its
+///   `hook` / `local` entries are added as `claimed`;
+/// - the job takes the event's text: the event's entries come first,
+///   unchanged, then the job's earlier entries with `hook` / `local` turned
+///   into `claimed`, and `hook_captured` becomes the event's value.
 ///
-/// Entries already present and entries that name nobody are skipped, and so
-/// is everyone once the list holds `MAX_JOB_CONTRIBUTORS` entries. Returns
-/// whether the job changed; the job's label, project, text and retry state
-/// are never touched. Call it before replacing the job's text.
+/// Entries that name nobody are skipped, entries that are equal (after a
+/// downgrade too) are listed once, and the list is capped
+/// (`push_contributor`). A job that changes is written with a list and with
+/// `hook_captured` set. Returns whether the job changed; the job's label,
+/// project, text and retry state are never touched. Call it before replacing
+/// the job's text.
 fn add_contributors(job: &mut MemoryJob, incoming: IncomingEvent<'_>, stand_in: StandIn) -> bool {
     // The job's entries in stored form: a line an older build wrote holds
     // the raw label.
     let before = stored_contributors(&job_contributors(job));
-    let both_hooks = job.hook_captured && incoming.hook_captured;
-    let mut list = Vec::with_capacity(before.len() + incoming.contributors.len());
-    let mut hook_captured = job.hook_captured;
-    if stand_in == StandIn::TakesEventText && !both_hooks {
-        for who in &before {
-            push_contributor(&mut list, &downgraded(who));
+    let (list, hook_captured) = match stand_in {
+        StandIn::KeepsOwnText => {
+            let same_text = job.text == incoming.text;
+            let mut list = before.clone();
+            for who in incoming.contributors {
+                if same_text {
+                    push_contributor(&mut list, who);
+                } else {
+                    push_contributor(&mut list, &downgraded(who));
+                }
+            }
+            (list, job.hook_captured.unwrap_or(false))
         }
-        hook_captured = false;
-    } else {
-        list.clone_from(&before);
-    }
-    let same_text = stand_in == StandIn::KeepsOwnText && job.text == incoming.text;
-    for who in incoming.contributors {
-        if same_text || both_hooks {
-            push_contributor(&mut list, who);
-        } else {
-            push_contributor(&mut list, &downgraded(who));
+        StandIn::TakesEventText => {
+            let mut list = Vec::with_capacity(before.len() + incoming.contributors.len());
+            for who in incoming.contributors {
+                push_contributor(&mut list, who);
+            }
+            for who in &before {
+                push_contributor(&mut list, &downgraded(who));
+            }
+            (list, incoming.hook_captured)
         }
-    }
-    let changed = list != before || hook_captured != job.hook_captured;
+    };
+    let flag_changed =
+        stand_in == StandIn::TakesEventText && job.hook_captured != Some(hook_captured);
+    let changed = list != before || flag_changed;
     if changed {
         job.provenance = Some(list);
-        job.hook_captured = hook_captured;
+        job.hook_captured = Some(hook_captured);
     }
     changed
 }
@@ -662,7 +696,7 @@ fn _queue_memory_job(
             created_at: Utc::now().to_rfc3339(),
             project,
             provenance: Some(contributors),
-            hook_captured,
+            hook_captured: Some(hook_captured),
         };
         append_jsonl(&path, &serde_json::to_string(&job)?)?;
         Ok(EnqueueOutcome::Enqueued)
@@ -674,9 +708,10 @@ fn _queue_memory_job(
 /// prefix of the incoming text — the growing-transcript shape). Keeps the pending job's queue position, id, agent label and
 /// project but swaps in the longer text, the latest artifact id and session
 /// payload, and resets the retry counters (the content changed). The
-/// project is not compared; the contributors of `incoming` are added to the
-/// job, and unless a hook queued both the job and the event no `hook` or
-/// `local` entry survives the text change (`add_contributors`). Returns
+/// project is not compared; the contributors of `incoming` are put in front
+/// of the job's list with their origins, the `hook` and `local` entries the
+/// job had become `claimed`, and the job's `hook_captured` becomes the
+/// event's (`add_contributors`). Returns
 /// Ok(None) when nothing pending matches. Caller holds the queue advisory
 /// lock.
 #[allow(clippy::too_many_arguments)]
@@ -3155,7 +3190,7 @@ mod tests {
             created_at: Utc::now().to_rfc3339(),
             project: None,
             provenance: None,
-            hook_captured: false,
+            hook_captured: Some(false),
         };
         let lines = [
             serde_json::to_string(&job("other", "subagent:x", "unrelated text")).unwrap(),
@@ -3235,7 +3270,7 @@ mod tests {
             provenance: Some(vec![super::super::persist::hook_provenance(
                 "codex", project,
             )]),
-            hook_captured: true,
+            hook_captured: Some(true),
         }
     }
 
@@ -3500,7 +3535,9 @@ mod tests {
 
     /// Two runs of one subagent type have different exact labels, so the
     /// recent-events check lets the second through and the pending-queue
-    /// check decides: one job, as before, now naming both projects.
+    /// check decides: one job, as before, now naming both projects. The
+    /// job keeps the first run's text, which the second run did not supply,
+    /// so the second is named as `claimed`.
     #[test]
     fn similar_event_from_another_project_joins_the_pending_job() {
         assert!(crate::extract::similarity(PENDING_TEXT, SIMILAR_TEXT) > 0.85);
@@ -3527,14 +3564,17 @@ mod tests {
                 job_triples(&job),
                 sorted(vec![
                     triple("codex:worker", first.unwrap_or(""), "hook"),
-                    triple("codex:worker", second.unwrap_or(""), "hook"),
+                    triple("codex:worker", second.unwrap_or(""), "claimed"),
                 ])
             );
         }
     }
 
+    /// Both events come from hooks, but the job keeps the first one's text:
+    /// the second agent is named as `claimed`, in the queue file and in the
+    /// stored rows. Only a byte-identical event keeps `hook`.
     #[test]
-    fn similar_event_from_another_agent_joins_the_pending_job() {
+    fn similar_event_from_another_agent_joins_the_pending_job_as_claimed() {
         let (config, _tmp) = isolated_config();
         assert_eq!(
             enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
@@ -3547,13 +3587,78 @@ mod tests {
         let job = only_pending_job(&config);
         assert_eq!(job.agent_label, "codex");
         assert_eq!(job.project.as_deref(), Some(TEST_PROJECT));
-        assert_eq!(
-            job_triples(&job),
-            vec![
-                triple("claude-code", TEST_PROJECT, "hook"),
-                triple("codex", TEST_PROJECT, "hook"),
-            ]
+        assert_eq!(job.text, PENDING_TEXT);
+        assert_eq!(job.hook_captured, Some(true));
+        let expected = vec![
+            triple("claude-code", TEST_PROJECT, "claimed"),
+            triple("codex", TEST_PROJECT, "hook"),
+        ];
+        assert_eq!(job_triples(&job), expected);
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(single_memory_rows(&config), expected);
+
+        // The same agent label seen in another project only (two runs of one
+        // subagent type), similar text: `claimed` as well.
+        let (config, _tmp) = isolated_config();
+        enqueue_event(
+            &config,
+            "codex:worker@run1",
+            Some(TEST_PROJECT),
+            PENDING_TEXT,
         );
+        assert_eq!(
+            enqueue_event(
+                &config,
+                "codex:worker@run2",
+                Some(OTHER_PROJECT),
+                SIMILAR_TEXT
+            ),
+            EnqueueOutcome::CoveredByPending
+        );
+        let job = only_pending_job(&config);
+        let expected = vec![
+            triple("codex:worker", OTHER_PROJECT, "claimed"),
+            triple("codex:worker", TEST_PROJECT, "hook"),
+        ];
+        assert_eq!(job_triples(&job), expected);
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(single_memory_rows(&config), expected);
+
+        // Byte-identical text is the second agent's own text too.
+        let (config, _tmp) = isolated_config();
+        enqueue_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT);
+        assert_eq!(
+            enqueue_event(&config, "claude-code", Some(OTHER_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let job = only_pending_job(&config);
+        let expected = vec![
+            triple("claude-code", OTHER_PROJECT, "hook"),
+            triple("codex", TEST_PROJECT, "hook"),
+        ];
+        assert_eq!(job_triples(&job), expected);
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(single_memory_rows(&config), expected);
+    }
+
+    /// `(agent, project, origin)` of the rows of the one stored memory, read
+    /// with `provenance_for`, sorted.
+    fn single_memory_rows(config: &ReinConfig) -> Vec<(String, String, String)> {
+        let store = config.open_store().unwrap();
+        let ids: Vec<String> = {
+            let mut stmt = store.conn().prepare("SELECT id FROM memories").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(ids.len(), 1, "exactly one memory is stored");
+        sorted(
+            store
+                .provenance_for(&ids[0])
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.agent, row.project, row.origin))
+                .collect(),
+        )
     }
 
     /// A caller-attributed event (the ingest op) that a pending hook job
@@ -3663,7 +3768,7 @@ mod tests {
         let job = only_pending_job(&config);
         assert_eq!(job.source, "proxy_response");
         assert_eq!(job.project, None);
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, Some(false));
         assert_eq!(
             job_triples(&job),
             vec![triple("codex", TEST_PROJECT, "claimed")]
@@ -3677,6 +3782,7 @@ mod tests {
 
     /// A contributor who is already on the pending job is not listed again,
     /// through either the recent-events check or the pending-queue check.
+    /// The one whose text was merely similar is `claimed`.
     #[test]
     fn the_same_contributor_is_listed_once() {
         let (config, _tmp) = isolated_config();
@@ -3711,7 +3817,7 @@ mod tests {
             vec![
                 triple("claude-code", TEST_PROJECT, "hook"),
                 triple("codex", TEST_PROJECT, "hook"),
-                triple("gemini", TEST_PROJECT, "hook"),
+                triple("gemini", TEST_PROJECT, "claimed"),
             ]
         );
     }
@@ -3772,7 +3878,7 @@ mod tests {
         );
         let mut old = old_format_job(MemoryJobMode::Quick, Some(TEST_PROJECT));
         old.agent_label = "Codex:Worker@run1".to_string();
-        assert!(!old.hook_captured);
+        assert_eq!(old.hook_captured, None);
         assert_eq!(
             rows_for(old),
             vec![triple("codex:worker", TEST_PROJECT, "claimed")]
@@ -3824,15 +3930,23 @@ mod tests {
             assert_eq!(outcome, EnqueueOutcome::CoveredByPending);
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].text, PENDING_TEXT);
+            // The dropped event's text was not the job's text, so its sender
+            // is named a second time, as `claimed`.
             assert_eq!(
                 job_triples(&jobs[0]),
-                vec![triple("codex", project.unwrap_or(""), "hook")]
+                vec![
+                    triple("codex", project.unwrap_or(""), "claimed"),
+                    triple("codex", project.unwrap_or(""), "hook"),
+                ]
             );
         }
     }
 
+    /// The longer text is what the second firing captured, in the other
+    /// project: its entry is `hook`, and the entry of the firing whose text
+    /// was replaced becomes `claimed`.
     #[test]
-    fn extension_from_another_project_replaces_the_pending_job_and_keeps_both() {
+    fn extension_from_another_project_replaces_the_pending_job_and_downgrades_the_old_entry() {
         let (config, _tmp) = isolated_config();
         let base =
             "User: we decided to use postgres for billing because sqlite locks.\n".repeat(40);
@@ -3863,15 +3977,23 @@ mod tests {
         assert_eq!(job.text, extended);
         // The pending job's own project stays; the other one is a contributor.
         assert_eq!(job.project.as_deref(), Some(TEST_PROJECT));
+        assert_eq!(job.hook_captured, Some(true));
+        let expected = vec![
+            triple("codex", OTHER_PROJECT, "hook"),
+            triple("codex", TEST_PROJECT, "claimed"),
+        ];
+        assert_eq!(job_triples(&job), expected);
+        // The author of the surviving text is listed first.
         assert_eq!(
-            job_triples(&job),
-            vec![
-                triple("codex", OTHER_PROJECT, "hook"),
-                triple("codex", TEST_PROJECT, "hook"),
-            ]
+            job.provenance.as_ref().unwrap()[0],
+            super::super::persist::hook_provenance("codex", Some(OTHER_PROJECT))
         );
+        let (scratch, _scratch_tmp) = isolated_config();
+        persist_full_job(&scratch, &job, docker_result()).unwrap();
+        assert_eq!(single_memory_rows(&scratch), expected);
 
-        // A further extension from the first project adds nobody new.
+        // A further extension from the first project: that firing's entry is
+        // `hook` again, next to the `claimed` one its replaced text left.
         let extended_more = format!("{extended}User: also pin the MSRV.\n");
         assert_eq!(
             enqueue(&extended_more, TEST_PROJECT),
@@ -3879,7 +4001,14 @@ mod tests {
         );
         let job = only_pending_job(&config);
         assert_eq!(job.text, extended_more);
-        assert_eq!(job.provenance.as_ref().map(Vec::len), Some(2));
+        assert_eq!(
+            job_triples(&job),
+            vec![
+                triple("codex", OTHER_PROJECT, "claimed"),
+                triple("codex", TEST_PROJECT, "claimed"),
+                triple("codex", TEST_PROJECT, "hook"),
+            ]
+        );
     }
 
     #[test]
@@ -3917,23 +4046,26 @@ mod tests {
             assert_eq!(job.attempts, 0);
             job_triples(&job)
         };
+        // The event's entry is `hook`; the entry of the replaced text is
+        // `claimed`, also when both name the same agent and project.
         let hook = |project: &str| triple("codex", project, "hook");
+        let claimed = |project: &str| triple("codex", project, "claimed");
         assert_eq!(
             replace(Some(TEST_PROJECT), Some(TEST_PROJECT)),
-            vec![hook(TEST_PROJECT)]
+            vec![claimed(TEST_PROJECT), hook(TEST_PROJECT)]
         );
-        assert_eq!(replace(None, None), vec![hook("")]);
+        assert_eq!(replace(None, None), vec![claimed(""), hook("")]);
         assert_eq!(
             replace(None, Some(TEST_PROJECT)),
-            vec![hook(""), hook(TEST_PROJECT)]
+            vec![claimed(""), hook(TEST_PROJECT)]
         );
         assert_eq!(
             replace(Some(TEST_PROJECT), None),
-            vec![hook(""), hook(TEST_PROJECT)]
+            vec![hook(""), claimed(TEST_PROJECT)]
         );
         assert_eq!(
             replace(Some(TEST_PROJECT), Some(OTHER_PROJECT)),
-            vec![hook(OTHER_PROJECT), hook(TEST_PROJECT)]
+            vec![hook(OTHER_PROJECT), claimed(TEST_PROJECT)]
         );
     }
 
@@ -4149,7 +4281,7 @@ mod tests {
                 Some(TEST_PROJECT)
             )])
         );
-        assert!(job.hook_captured);
+        assert_eq!(job.hook_captured, Some(true));
         let raw = std::fs::read_to_string(queue_path(&config)).unwrap();
         let value: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
         assert_eq!(value["hook_captured"], true);
@@ -4174,7 +4306,7 @@ mod tests {
             "project":"github.com/acme/widgets"}"#;
         let job: MemoryJob = serde_json::from_str(hook_shaped).unwrap();
         assert_eq!(job.provenance, None);
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, None);
         assert_eq!(
             job_contributors(&job),
             vec![Provenance {
@@ -4196,7 +4328,7 @@ mod tests {
             "priority":95,"source_query":null,"text":"t","artifact_id":"a1",
             "created_at":"2026-12-09T00:00:00Z"}"#;
         let job: MemoryJob = serde_json::from_str(ingest_shaped).unwrap();
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, None);
         let (config, _tmp) = isolated_config();
         persist_full_job(&config, &job, docker_result()).unwrap();
         assert_eq!(
@@ -4411,7 +4543,8 @@ mod tests {
 
     /// A suppressed event is credited to a pending job whose text is a
     /// byte extension of the event's text, or which the event's text
-    /// byte-extends.
+    /// byte-extends. The job keeps its own text, which is not the event's,
+    /// so the credit is `claimed`.
     #[test]
     fn suppressed_event_is_credited_to_a_job_its_text_is_a_byte_prefix_of_or_extends() {
         // The trailing punctuation disappears in the normalized text, so
@@ -4435,7 +4568,7 @@ mod tests {
             assert_eq!(
                 job_triples(&job),
                 vec![
-                    triple("codex", OTHER_PROJECT, "hook"),
+                    triple("codex", OTHER_PROJECT, "claimed"),
                     triple("codex", TEST_PROJECT, "hook"),
                 ]
             );
@@ -4601,7 +4734,8 @@ mod tests {
         );
     }
 
-    /// A job lists at most 32 contributors; later ones are dropped.
+    /// A job lists at most 32 contributors. Once the list is full of
+    /// trusted entries, a further one is dropped, trusted or not.
     #[test]
     fn a_contributor_list_is_capped() {
         use crate::store::provenance::ProvenanceOrigin;
@@ -4629,6 +4763,28 @@ mod tests {
             list.iter().map(|who| who.agent.clone()).collect::<Vec<_>>(),
             expected
         );
+        assert!(list.iter().all(|who| who.origin == ProvenanceOrigin::Hook));
+        // A local contributor with the same bytes finds no `claimed` entry
+        // to displace.
+        assert_eq!(
+            queue_memory_job_attributed(
+                &config,
+                MemoryJobMode::Quick,
+                "ingest_session",
+                "mcp",
+                MANUAL_INGEST_LABEL.to_string(),
+                false,
+                10,
+                None,
+                PENDING_TEXT.to_string(),
+                None,
+                None,
+                vec![who("rein-cli", None, ProvenanceOrigin::Local)],
+            )
+            .unwrap(),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        assert_eq!(only_pending_job(&config).provenance.unwrap(), list);
 
         // The list a caller hands in is capped the same way.
         let (config, _tmp) = isolated_config();
@@ -4752,10 +4908,14 @@ mod tests {
         );
         assert_eq!(outcome, EnqueueOutcome::CoveredByPending);
         assert_eq!(jobs.len(), 1);
-        // Another run of the same subagent type is the same contributor.
+        // Another run of the same subagent type is the same contributor,
+        // named again as `claimed` because its text was only similar.
         assert_eq!(
             job_triples(&jobs[0]),
-            vec![triple("claude-code:explore", TEST_PROJECT, "hook")]
+            vec![
+                triple("claude-code:explore", TEST_PROJECT, "claimed"),
+                triple("claude-code:explore", TEST_PROJECT, "hook"),
+            ]
         );
         let (outcome, jobs) = enqueue_similar_to_pending(
             ("claude-code:Explore@a5521bf0", Some(TEST_PROJECT)),
@@ -4768,7 +4928,7 @@ mod tests {
             job_triples(&jobs[0]),
             vec![
                 triple("claude-code:explore", TEST_PROJECT, "hook"),
-                triple("claude-code:plan", TEST_PROJECT, "hook"),
+                triple("claude-code:plan", TEST_PROJECT, "claimed"),
             ]
         );
     }
@@ -4907,7 +5067,7 @@ mod tests {
         let (config, _tmp) = isolated_config();
         enqueue_event(&config, "Codex@run1", Some(TEST_PROJECT), PENDING_TEXT);
         let job = only_pending_job(&config);
-        assert!(job.hook_captured);
+        assert_eq!(job.hook_captured, Some(true));
         assert_eq!(job.provenance.as_ref().map(Vec::len), Some(1));
         assert_eq!(
             job_triples(&job),
@@ -4922,7 +5082,7 @@ mod tests {
             vec![who("rein-cli", Some(TEST_PROJECT), ProvenanceOrigin::Local)],
         );
         let job = only_pending_job(&config);
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, Some(false));
         assert_eq!(
             job_triples(&job),
             vec![triple("rein-cli", TEST_PROJECT, "local")]
@@ -4932,7 +5092,7 @@ mod tests {
         crate::proxy::extract::queue_proxy_response(&config, None, PENDING_TEXT.to_string())
             .unwrap();
         let job = only_pending_job(&config);
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, Some(false));
         assert_eq!(job.provenance, Some(vec![]));
     }
 
@@ -4958,7 +5118,7 @@ mod tests {
         );
         let job = only_pending_job(&config);
         assert_eq!(job.text, PENDING_TEXT);
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, Some(false));
         let expected = vec![
             triple("claude-desktop", "", "client"),
             triple("codex", TEST_PROJECT, "claimed"),
@@ -4994,7 +5154,7 @@ mod tests {
             EnqueueOutcome::CoveredByPending
         );
         let job = only_pending_job(&config);
-        assert!(job.hook_captured);
+        assert_eq!(job.hook_captured, Some(true));
         assert_eq!(
             job_triples(&job),
             vec![
@@ -5031,7 +5191,7 @@ mod tests {
             EnqueueOutcome::SuppressedDuplicate
         );
         let job = only_pending_job(&config);
-        assert!(job.hook_captured);
+        assert_eq!(job.hook_captured, Some(true));
         assert_eq!(job_triples(&job), expected);
 
         // Ingest job pending, identical hook event second.
@@ -5045,7 +5205,7 @@ mod tests {
             EnqueueOutcome::SuppressedDuplicate
         );
         let job = only_pending_job(&config);
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, Some(false));
         assert_eq!(job_triples(&job), expected);
     }
 
@@ -5075,7 +5235,7 @@ mod tests {
         )
         .unwrap();
         let pending = only_pending_job(&config);
-        assert!(pending.hook_captured);
+        assert_eq!(pending.hook_captured, Some(true));
         crate::ops::enqueue_ingest_session(
             &config,
             &longer,
@@ -5087,7 +5247,7 @@ mod tests {
         let job = only_pending_job(&config);
         assert_eq!(job.id, pending.id, "the pending job was replaced in place");
         assert!(job.text.len() > pending.text.len() && job.text.starts_with(&pending.text));
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, Some(false));
         let expected = vec![
             triple("claude-desktop", "", "client"),
             triple("codex", "", "claimed"),
@@ -5101,11 +5261,11 @@ mod tests {
         assert!(!has_trusted_row(&rows));
     }
 
-    /// The other way round the job keeps counting as not hook-captured: its
-    /// earlier text was the caller's and it may be extended by a caller
-    /// again, so the hook contributor joins as `claimed`.
+    /// The other way round the job's text becomes the text the hook
+    /// captured: the hook contributor is `hook`, the job counts as
+    /// hook-captured, and the remote job's entries stay what they were.
     #[test]
-    fn hook_extension_of_a_pending_remote_job_joins_as_claimed() {
+    fn hook_extension_of_a_pending_remote_job_is_recorded_as_hook() {
         use crate::store::provenance::ProvenanceOrigin;
         let (config, _tmp) = isolated_config();
         let (first, longer) = growing_session();
@@ -5131,14 +5291,270 @@ mod tests {
         let job = only_pending_job(&config);
         assert_eq!(job.id, pending.id);
         assert!(job.text.len() > pending.text.len());
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, Some(true));
+        let expected = vec![
+            triple("claude-desktop", "", "client"),
+            triple("codex", "", "claimed"),
+            triple("codex", TEST_PROJECT, "hook"),
+        ];
+        assert_eq!(job_triples(&job), expected);
+        let session = job_session(&job).unwrap();
+        persist_session_job(&config, &job, &session, docker_result()).unwrap();
+        assert_eq!(single_memory_rows(&config), expected);
+    }
+
+    fn growing_text() -> (String, String) {
+        let base =
+            "User: we decided to use postgres for billing because sqlite locks.\n".repeat(40);
+        let extended = format!("{base}Assistant: noted, migration plan saved.\n");
+        (base, extended)
+    }
+
+    /// A local ingest with the job's exact bytes is recorded as `local`
+    /// while that text is what the job holds. Once a hook event's longer
+    /// text replaces it, neither the local contributor nor the hook firing
+    /// that captured the shorter text supplied the surviving text.
+    #[test]
+    fn extension_downgrades_every_trusted_entry_of_the_replaced_text() {
+        use crate::store::provenance::ProvenanceOrigin;
+        let (config, _tmp) = isolated_config();
+        let (base, extended) = growing_text();
         assert_eq!(
-            job_triples(&job),
+            enqueue_full_hook_event(&config, "codex", Some(TEST_PROJECT), &base),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            enqueue_attributed(
+                &config,
+                MANUAL_INGEST_LABEL,
+                &base,
+                vec![who(
+                    "rein-cli",
+                    Some(OTHER_PROJECT),
+                    ProvenanceOrigin::Local
+                )],
+            ),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        assert_eq!(
+            job_triples(&only_pending_job(&config)),
             vec![
-                triple("claude-desktop", "", "client"),
-                triple("codex", "", "claimed"),
-                triple("codex", TEST_PROJECT, "claimed"),
+                triple("codex", TEST_PROJECT, "hook"),
+                triple("rein-cli", OTHER_PROJECT, "local"),
             ]
+        );
+        assert_eq!(
+            enqueue_full_hook_event(&config, "codex", Some(TEST_PROJECT), &extended),
+            EnqueueOutcome::Replaced
+        );
+        let job = only_pending_job(&config);
+        assert_eq!(job.text, extended);
+        assert_eq!(job.hook_captured, Some(true));
+        let expected = vec![
+            triple("codex", TEST_PROJECT, "claimed"),
+            triple("codex", TEST_PROJECT, "hook"),
+            triple("rein-cli", OTHER_PROJECT, "claimed"),
+        ];
+        assert_eq!(job_triples(&job), expected);
+        persist_full_job(&config, &job, docker_result()).unwrap();
+        assert_eq!(single_memory_rows(&config), expected);
+    }
+
+    /// `claimed` entries never keep a trusted one out: with the list full,
+    /// a contributor whose text is the job's exact text takes the place of
+    /// the most recently added `claimed` entry.
+    #[test]
+    fn a_trusted_contributor_displaces_the_newest_claimed_entry_of_a_full_list() {
+        use crate::store::provenance::ProvenanceOrigin;
+        let (config, _tmp) = isolated_config();
+        assert_eq!(
+            enqueue_full_hook_event(&config, "codex", Some(TEST_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::Enqueued
+        );
+        for n in 0..MAX_JOB_CONTRIBUTORS - 1 {
+            let text = format!("{PENDING_TEXT} Reported again as case {n}.");
+            assert!(crate::extract::similarity(PENDING_TEXT, &text) > 0.85);
+            assert_eq!(
+                enqueue_attributed(
+                    &config,
+                    &format!("remote-{n}"),
+                    &text,
+                    vec![who(&format!("remote-{n}"), None, ProvenanceOrigin::Claimed)],
+                ),
+                EnqueueOutcome::CoveredByPending
+            );
+        }
+        let full = only_pending_job(&config).provenance.unwrap();
+        assert_eq!(full.len(), MAX_JOB_CONTRIBUTORS);
+        assert_eq!(full[31].agent.as_deref(), Some("remote-30"));
+
+        assert_eq!(
+            enqueue_attributed(
+                &config,
+                MANUAL_INGEST_LABEL,
+                PENDING_TEXT,
+                vec![who(
+                    "rein-cli",
+                    Some(OTHER_PROJECT),
+                    ProvenanceOrigin::Local
+                )],
+            ),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        let job = only_pending_job(&config);
+        let list = job.provenance.clone().unwrap();
+        assert_eq!(list.len(), MAX_JOB_CONTRIBUTORS);
+        assert_eq!(
+            list[31],
+            who("rein-cli", Some(OTHER_PROJECT), ProvenanceOrigin::Local)
+        );
+        assert_eq!(list[0].origin, ProvenanceOrigin::Hook);
+        assert_eq!(list[30].agent.as_deref(), Some("remote-29"));
+        assert!(!list
+            .iter()
+            .any(|who| who.agent.as_deref() == Some("remote-30")));
+        persist_full_job(&config, &job, docker_result()).unwrap();
+        let rows = single_memory_rows(&config);
+        assert_eq!(rows.len(), MAX_JOB_CONTRIBUTORS);
+        assert!(rows.contains(&triple("rein-cli", OTHER_PROJECT, "local")));
+
+        // Another remote caller with similar text finds the list full and
+        // is not recorded: an entry that is not trusted displaces nobody.
+        let text = format!("{PENDING_TEXT} Reported again as case late.");
+        assert_eq!(
+            enqueue_attributed(
+                &config,
+                "remote-late",
+                &text,
+                vec![who("remote-late", None, ProvenanceOrigin::Claimed)],
+            ),
+            EnqueueOutcome::CoveredByPending
+        );
+        assert_eq!(only_pending_job(&config).provenance.unwrap(), list);
+    }
+
+    /// A line with a contributor list but no `hook_captured` key was written
+    /// by an earlier development build, which could put `hook` and `local`
+    /// entries on text their contributors did not supply. They are recorded
+    /// as `claimed`, and merging into such a line keeps it that way.
+    #[test]
+    fn a_line_with_a_list_and_no_capture_flag_records_its_trusted_entries_as_claimed() {
+        use crate::store::provenance::ProvenanceOrigin;
+        let legacy_line = |text: &str| {
+            let mut job = project_job(MemoryJobMode::Quick, Some(TEST_PROJECT));
+            job.text = text.to_string();
+            job.provenance = Some(vec![
+                who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Hook),
+                who("rein-cli", None, ProvenanceOrigin::Local),
+                who("claude-desktop", None, ProvenanceOrigin::Client),
+                // Equal to the first entry once that one is downgraded.
+                who("Codex@run2", Some(TEST_PROJECT), ProvenanceOrigin::Claimed),
+            ]);
+            let mut value = serde_json::to_value(&job).unwrap();
+            value.as_object_mut().unwrap().remove("hook_captured");
+            value.to_string()
+        };
+        let expected = vec![
+            triple("claude-desktop", "", "client"),
+            triple("codex", TEST_PROJECT, "claimed"),
+            triple("rein-cli", "", "claimed"),
+        ];
+        let job: MemoryJob = serde_json::from_str(&legacy_line("t")).unwrap();
+        assert_eq!(job.hook_captured, None);
+        assert_eq!(job_contributors(&job).len(), 3, "equal entries are merged");
+        assert_eq!(job_triples(&job), expected);
+        let (config, _tmp) = isolated_config();
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(single_memory_rows(&config), expected);
+
+        // An event with the line's exact text joins it with its own origin;
+        // the line's entries are written back downgraded and the rewritten
+        // line says whether a hook supplied its text.
+        let (config, _tmp) = isolated_config();
+        let path = queue_path(&config);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, legacy_line(PENDING_TEXT) + "\n").unwrap();
+        assert_eq!(
+            enqueue_event(&config, "gemini", Some(OTHER_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::CoveredByPending
+        );
+        let job = only_pending_job(&config);
+        assert_eq!(job.hook_captured, Some(false));
+        let mut expected = expected;
+        expected.push(triple("gemini", OTHER_PROJECT, "hook"));
+        expected.sort();
+        assert_eq!(job.provenance.as_ref().map(Vec::len), Some(4));
+        assert_eq!(job_triples(&job), expected);
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(single_memory_rows(&config), expected);
+    }
+
+    /// A rein 1.5.x line (no list, no flag) that takes a contributor is
+    /// rewritten with a list and the flag, so the entry of a byte-identical
+    /// hook event stays `hook` when the line is read again.
+    #[test]
+    fn a_1_5_line_that_takes_a_contributor_is_rewritten_with_the_capture_flag() {
+        let (config, _tmp) = isolated_config();
+        let mut old = old_format_job(MemoryJobMode::Quick, Some(TEST_PROJECT));
+        old.text = PENDING_TEXT.to_string();
+        let path = queue_path(&config);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut value = serde_json::to_value(&old).unwrap();
+        value.as_object_mut().unwrap().remove("provenance");
+        value.as_object_mut().unwrap().remove("hook_captured");
+        std::fs::write(&path, value.to_string() + "\n").unwrap();
+        assert_eq!(
+            enqueue_event(&config, "gemini", Some(OTHER_PROJECT), PENDING_TEXT),
+            EnqueueOutcome::CoveredByPending
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(value["hook_captured"], false);
+        let job = only_pending_job(&config);
+        let expected = vec![
+            triple("codex", TEST_PROJECT, "claimed"),
+            triple("gemini", OTHER_PROJECT, "hook"),
+        ];
+        assert_eq!(job_triples(&job), expected);
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(single_memory_rows(&config), expected);
+    }
+
+    /// Entries that a downgrade makes equal are listed once.
+    #[test]
+    fn entries_made_equal_by_an_extension_downgrade_are_listed_once() {
+        use crate::store::provenance::ProvenanceOrigin;
+        let (config, _tmp) = isolated_config();
+        let (base, extended) = growing_text();
+        assert_eq!(
+            enqueue_full_hook_event(&config, "codex", Some(TEST_PROJECT), &base),
+            EnqueueOutcome::Enqueued
+        );
+        // A caller that names the same agent and project, as a claim.
+        assert_eq!(
+            enqueue_attributed(
+                &config,
+                MANUAL_INGEST_LABEL,
+                &base,
+                vec![who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Claimed)],
+            ),
+            EnqueueOutcome::SuppressedDuplicate
+        );
+        assert_eq!(
+            only_pending_job(&config).provenance.map(|list| list.len()),
+            Some(2)
+        );
+        assert_eq!(
+            enqueue_full_hook_event(&config, "codex", Some(OTHER_PROJECT), &extended),
+            EnqueueOutcome::Replaced
+        );
+        let job = only_pending_job(&config);
+        assert_eq!(
+            job.provenance,
+            Some(vec![
+                who("codex", Some(OTHER_PROJECT), ProvenanceOrigin::Hook),
+                who("codex", Some(TEST_PROJECT), ProvenanceOrigin::Claimed),
+            ])
         );
     }
 
@@ -5184,7 +5600,7 @@ mod tests {
         );
         let job = only_pending_job(&config);
         assert_eq!(job.text, extended);
-        assert!(!job.hook_captured);
+        assert_eq!(job.hook_captured, Some(false));
         assert_eq!(
             job_triples(&job),
             vec![
