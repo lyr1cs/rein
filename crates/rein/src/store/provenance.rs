@@ -66,9 +66,12 @@ pub(crate) fn collapse_agent_label_sql(expr: &str) -> String {
 
 /// How a provenance row was established, which is how far a reader can
 /// trust its agent and project.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
+///
+/// Serialized as its [`ProvenanceOrigin::as_str`] value. Reading accepts any
+/// string: one this build does not know becomes [`ProvenanceOrigin::Claimed`],
+/// the least trusted kind, so a single unexpected entry cannot make a whole
+/// queued job unreadable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProvenanceOrigin {
     /// Determined by rein's own hook runtime on this machine.
@@ -85,6 +88,13 @@ pub enum ProvenanceOrigin {
     Claimed,
     /// Derived from historical `agent:` keywords by the v5 migration.
     Backfill,
+}
+
+impl<'de> serde::Deserialize<'de> for ProvenanceOrigin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::parse(&value).unwrap_or(Self::Claimed))
+    }
 }
 
 impl ProvenanceOrigin {
@@ -317,6 +327,26 @@ mod tests {
         assert_eq!(Provenance::default().origin, Claimed);
         let parsed: Provenance = serde_json::from_str(r#"{"agent":"codex"}"#).unwrap();
         assert_eq!(parsed, who_from(Some("codex"), None, Claimed));
+    }
+
+    #[test]
+    fn an_unknown_origin_string_deserializes_as_claimed() {
+        use ProvenanceOrigin::*;
+        for (text, origin) in [
+            ("hook", Hook),
+            ("local", Local),
+            ("client", Client),
+            ("claimed", Claimed),
+            ("backfill", Backfill),
+            ("Hook", Claimed),
+            ("", Claimed),
+            ("verified-remote", Claimed),
+        ] {
+            let parsed: Provenance =
+                serde_json::from_value(serde_json::json!({ "agent": "codex", "origin": text }))
+                    .unwrap();
+            assert_eq!(parsed.origin, origin, "origin {text:?}");
+        }
     }
 
     #[test]
