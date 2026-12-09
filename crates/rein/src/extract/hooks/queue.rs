@@ -38,6 +38,34 @@ pub struct MemoryJob {
     /// queued before v1.6.0 and on jobs with no known project.
     #[serde(default)]
     pub project: Option<String>,
+    /// Who the memories of this job are recorded for, when that is not the
+    /// hook runtime. Absent (hook jobs, and every job queued before this
+    /// field existed): `agent_label` and `project` with origin `hook`.
+    /// Present: exactly these entries, so an empty list records nobody.
+    /// `agent_label` stays the `agent:` search keyword either way.
+    #[serde(default)]
+    pub provenance: Option<Vec<crate::store::provenance::Provenance>>,
+}
+
+/// Label the ingest op queues a job under when the caller named no agent.
+/// It is a search keyword only and is never recorded as a contributor.
+pub const MANUAL_INGEST_LABEL: &str = "manual-ingest";
+
+/// The contributor entries a job's memories are stored with; see
+/// [`MemoryJob::provenance`].
+fn job_contributors(job: &MemoryJob) -> Vec<crate::store::provenance::Provenance> {
+    match &job.provenance {
+        Some(entries) => entries.clone(),
+        None => {
+            let mut who = super::persist::hook_provenance(&job.agent_label, job.project.as_deref());
+            // An ingest job queued by an older build carries the fallback
+            // label in `agent_label`; nobody goes by that name.
+            if job.agent_label == MANUAL_INGEST_LABEL {
+                who.agent = None;
+            }
+            vec![who]
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +273,42 @@ pub fn queue_memory_job_with_session(
         artifact_id,
         session_json,
         project,
+        None,
+    )
+}
+
+/// Queue a memory job whose contributors were established by the caller of
+/// this function rather than by the hook runtime: `contributors` is exactly
+/// what `memory_provenance` records for the job's memories (an empty list
+/// records nobody). `agent_label` is still the `agent:` search keyword.
+pub fn queue_memory_job_attributed(
+    config: &ReinConfig,
+    mode: MemoryJobMode,
+    source: &str,
+    source_label: &str,
+    agent_label: String,
+    is_subagent: bool,
+    priority: u8,
+    source_query: Option<String>,
+    text: String,
+    artifact_id: Option<String>,
+    session_json: Option<String>,
+    contributors: Vec<crate::store::provenance::Provenance>,
+) -> anyhow::Result<EnqueueOutcome> {
+    _queue_memory_job(
+        config,
+        mode,
+        source,
+        source_label,
+        agent_label,
+        is_subagent,
+        priority,
+        source_query,
+        text,
+        artifact_id,
+        session_json,
+        None,
+        Some(contributors),
     )
 }
 
@@ -273,6 +337,7 @@ pub fn queue_memory_job(
         None,
         None,
         project,
+        None,
     )
 }
 
@@ -289,6 +354,7 @@ fn _queue_memory_job(
     artifact_id: Option<String>,
     session_json: Option<String>,
     project: Option<String>,
+    provenance: Option<Vec<crate::store::provenance::Provenance>>,
 ) -> anyhow::Result<EnqueueOutcome> {
     let text = redact_secrets(&text);
     let source_query = source_query.map(|q| redact_secrets(&q));
@@ -401,6 +467,7 @@ fn _queue_memory_job(
             next_attempt_at: None,
             created_at: Utc::now().to_rfc3339(),
             project,
+            provenance,
         };
         append_jsonl(&path, &serde_json::to_string(&job)?)?;
         Ok(EnqueueOutcome::Enqueued)
@@ -1443,7 +1510,7 @@ fn job_session(job: &MemoryJob) -> Option<crate::types::SessionIngest> {
 
 // The three functions below are everything `process_job` does after the LLM
 // call. They are synchronous and take the job, so the job's agent, subagent
-// flag and project reach persistence from one place.
+// flag and contributors (`job_contributors`) reach persistence from one place.
 
 fn persist_quick_job(
     config: &ReinConfig,
@@ -1456,7 +1523,7 @@ fn persist_quick_job(
         extracted,
         &job.agent_label,
         job.is_subagent,
-        job.project.as_deref(),
+        &job_contributors(job),
     )
 }
 
@@ -1472,7 +1539,7 @@ fn persist_session_job(
         result,
         Some(&job.agent_label),
         job.is_subagent,
-        job.project.as_deref(),
+        &job_contributors(job),
     )?;
     // Link pre-stored artifact to the derived episode
     if let (Some(ref artifact_id), Some(ref episode_id)) = (&job.artifact_id, &report.episode_id) {
@@ -1494,7 +1561,7 @@ fn persist_full_job(
         result,
         &job.agent_label,
         job.is_subagent,
-        job.project.as_deref(),
+        &job_contributors(job),
     )?;
     Ok(memories)
 }
@@ -2818,6 +2885,7 @@ mod tests {
             next_attempt_at: None,
             created_at: Utc::now().to_rfc3339(),
             project: None,
+            provenance: None,
         };
         let lines = [
             serde_json::to_string(&job("other", "subagent:x", "unrelated text")).unwrap(),
@@ -2886,6 +2954,7 @@ mod tests {
             next_attempt_at: None,
             created_at: "2026-12-09T00:00:00Z".into(),
             project: project.map(str::to_string),
+            provenance: None,
         }
     }
 
@@ -3013,7 +3082,9 @@ mod tests {
             &session,
             Some("codex"),
             false,
-            Some(TEST_PROJECT.to_string()),
+            crate::ops::IngestSource::Hook {
+                project: Some(TEST_PROJECT.to_string()),
+            },
         )
         .unwrap();
         assert!(report.queued);
@@ -3029,9 +3100,14 @@ mod tests {
     fn session_job_without_a_project_has_none() {
         let (config, _tmp) = isolated_config();
         let session = session_with_turn("Rotating the database credentials takes two steps.");
-        let report =
-            crate::ops::enqueue_ingest_session(&config, &session, Some("codex"), false, None)
-                .unwrap();
+        let report = crate::ops::enqueue_ingest_session(
+            &config,
+            &session,
+            Some("codex"),
+            false,
+            crate::ops::IngestSource::Hook { project: None },
+        )
+        .unwrap();
         assert!(report.queued);
         let jobs = pending_jobs(&config);
         assert_eq!(jobs.len(), 1);
@@ -3049,7 +3125,9 @@ mod tests {
             &session,
             Some("codex"),
             false,
-            Some(TEST_PROJECT.to_string()),
+            crate::ops::IngestSource::Hook {
+                project: Some(TEST_PROJECT.to_string()),
+            },
         )
         .unwrap();
         assert!(!report.queued);
@@ -3279,6 +3357,206 @@ mod tests {
         let stored = persist_session_job(&config, &job, &session, result).unwrap();
         assert_eq!(stored, 1);
         assert_single_memory_has_project(&config, Some(TEST_PROJECT));
+    }
+
+    /// Every `(agent, project, origin)` in the table, sorted.
+    fn all_contributors(config: &ReinConfig) -> Vec<(String, String, String)> {
+        let store = config.open_store().unwrap();
+        let mut stmt = store
+            .conn()
+            .prepare(
+                "SELECT DISTINCT agent, project, origin FROM memory_provenance ORDER BY 1, 2, 3",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn triple(agent: &str, project: &str, origin: &str) -> (String, String, String) {
+        (agent.to_string(), project.to_string(), origin.to_string())
+    }
+
+    fn docker_result() -> crate::extract::llm::ExtractionResult {
+        crate::extract::llm::ExtractionResult {
+            memories: vec![docker_item()],
+            ..Default::default()
+        }
+    }
+
+    /// Queue a session the way the ingest op does for `caller` (without
+    /// starting a worker), then run the worker's persist step on the job.
+    fn ingest_through_the_queue(
+        config: &ReinConfig,
+        caller: crate::store::provenance::Provenance,
+        agent_label: Option<&str>,
+        session: &crate::types::SessionIngest,
+    ) -> MemoryJob {
+        let report = crate::ops::enqueue_ingest_session(
+            config,
+            session,
+            agent_label,
+            false,
+            crate::ops::IngestSource::Caller(caller),
+        )
+        .unwrap();
+        assert!(report.queued);
+        let mut jobs = pending_jobs(config);
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.remove(0);
+        let session = job_session(&job).expect("session parses");
+        let stored = persist_session_job(config, &job, &session, docker_result()).unwrap();
+        assert_eq!(stored, 1);
+        job
+    }
+
+    #[test]
+    fn queued_ingest_records_the_client_and_marks_the_label_as_claimed() {
+        use crate::store::provenance::{Provenance, ProvenanceOrigin};
+        let (config, _tmp) = isolated_config();
+        let runtime = crate::ops::OpsRuntime::for_mcp(std::sync::Arc::new(config.clone()))
+            .with_client_label(Some("claude-desktop".to_string()))
+            .with_project_from_cwd(false);
+        let session = session_with_turn("How do we run the stack locally?");
+        let job = ingest_through_the_queue(
+            &config,
+            runtime.caller_provenance(),
+            Some("codex"),
+            &session,
+        );
+
+        // The label parameter is still the job's keyword label.
+        assert_eq!(job.agent_label, "codex");
+        assert_eq!(job.project, None);
+        assert_eq!(
+            job.provenance,
+            Some(vec![
+                Provenance {
+                    agent: Some("claude-desktop".to_string()),
+                    project: None,
+                    origin: ProvenanceOrigin::Client,
+                },
+                Provenance {
+                    agent: Some("codex".to_string()),
+                    project: None,
+                    origin: ProvenanceOrigin::Claimed,
+                },
+            ])
+        );
+        assert_eq!(
+            all_contributors(&config),
+            vec![
+                triple("claude-desktop", "", "client"),
+                triple("codex", "", "claimed")
+            ]
+        );
+        use crate::types::traits::MemoryStore;
+        let store = config.open_store().unwrap();
+        let id: String = store
+            .conn()
+            .query_row("SELECT id FROM memories", [], |r| r.get(0))
+            .unwrap();
+        assert!(store
+            .get(&id)
+            .unwrap()
+            .keywords
+            .iter()
+            .any(|k| k == "agent:codex"));
+    }
+
+    #[test]
+    fn queued_ingest_with_no_label_and_no_known_caller_records_nobody() {
+        let (config, _tmp) = isolated_config();
+        let runtime = crate::ops::OpsRuntime::for_rest(std::sync::Arc::new(config.clone()));
+        let session = session_with_turn("How do we run the stack locally?");
+        let job = ingest_through_the_queue(&config, runtime.caller_provenance(), None, &session);
+        assert_eq!(job.agent_label, MANUAL_INGEST_LABEL);
+        assert_eq!(job.provenance, Some(vec![]));
+        assert_eq!(all_contributors(&config), Vec::new());
+    }
+
+    #[test]
+    fn a_label_carried_inside_the_session_is_claimed_too() {
+        let (config, _tmp) = isolated_config();
+        let mut session = session_with_turn("How do we run the stack locally?");
+        session.source_agent = Some("Grok-Build@run3".to_string());
+        ingest_through_the_queue(
+            &config,
+            crate::store::provenance::Provenance::default(),
+            Some("codex"),
+            &session,
+        );
+        assert_eq!(
+            all_contributors(&config),
+            vec![
+                triple("codex", "", "claimed"),
+                triple("grok-build", "", "claimed")
+            ]
+        );
+    }
+
+    #[test]
+    fn hook_queued_session_job_keeps_the_hook_origin() {
+        let (config, _tmp) = isolated_config();
+        let session = session_with_turn("How do we run the stack locally?");
+        crate::ops::enqueue_ingest_session(
+            &config,
+            &session,
+            Some("codex"),
+            false,
+            crate::ops::IngestSource::Hook {
+                project: Some(TEST_PROJECT.to_string()),
+            },
+        )
+        .unwrap();
+        let job = pending_jobs(&config).remove(0);
+        assert_eq!(job.provenance, None);
+        // A hook job does not even write the field.
+        let raw = std::fs::read_to_string(queue_path(&config)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert!(value["provenance"].is_null());
+        let session = job_session(&job).unwrap();
+        persist_session_job(&config, &job, &session, docker_result()).unwrap();
+        assert_eq!(
+            all_contributors(&config),
+            vec![triple("codex", TEST_PROJECT, "hook")]
+        );
+    }
+
+    #[test]
+    fn memory_job_from_before_the_provenance_field_deserializes_as_a_hook_job() {
+        // A queue line as rein 1.5.x and earlier builds of this branch wrote it.
+        let old = r#"{"id":"j0","mode":"Quick","source":"hook_post",
+            "source_label":"source:main-agent","agent_label":"codex","is_subagent":false,
+            "priority":10,"source_query":null,"text":"t","created_at":"2026-12-09T00:00:00Z",
+            "project":"github.com/acme/widgets"}"#;
+        let job: MemoryJob = serde_json::from_str(old).unwrap();
+        assert_eq!(job.provenance, None);
+        assert_eq!(
+            job_contributors(&job),
+            vec![super::super::persist::hook_provenance(
+                "codex",
+                Some(TEST_PROJECT)
+            )]
+        );
+
+        let (config, _tmp) = isolated_config();
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(
+            all_contributors(&config),
+            vec![triple("codex", TEST_PROJECT, "hook")]
+        );
+    }
+
+    #[test]
+    fn an_old_ingest_job_never_records_the_fallback_label() {
+        let (config, _tmp) = isolated_config();
+        let mut job = project_job(MemoryJobMode::Full, None);
+        job.agent_label = MANUAL_INGEST_LABEL.to_string();
+        assert!(job_contributors(&job).iter().all(|who| who.is_empty()));
+        persist_full_job(&config, &job, docker_result()).unwrap();
+        assert_eq!(all_contributors(&config), Vec::new());
     }
 
     #[test]

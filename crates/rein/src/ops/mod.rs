@@ -1075,15 +1075,70 @@ fn is_useful_conflict_query_token(token: &str) -> bool {
     !STOPWORDS.contains(&token)
 }
 
+/// Where an ingest came from, which decides who its memories are recorded
+/// for in `memory_provenance`.
+#[derive(Debug, Clone)]
+pub enum IngestSource {
+    /// Queued by one of rein's own hooks: the hook's agent label and the
+    /// project it fired in, origin `hook`.
+    Hook { project: Option<String> },
+    /// Submitted through the ingest op or `rein ingest` by this caller
+    /// (`OpsRuntime::caller_provenance`); see [`ingest_contributors`].
+    Caller(crate::store::provenance::Provenance),
+}
+
+/// The contributor entries for an ingest submitted by `caller`.
+///
+/// The caller itself comes first when the server knows it (origin `client`
+/// or `local`). A label handed in as the `agent_label` parameter or as
+/// `session.source_agent` is something the caller said, not something rein
+/// established, so each such label is one more entry with origin `claimed`.
+/// With neither, nobody is recorded; the `manual-ingest` fallback is a search
+/// keyword only.
+pub fn ingest_contributors(
+    caller: &crate::store::provenance::Provenance,
+    agent_label: Option<&str>,
+    session: &SessionIngest,
+) -> Vec<crate::store::provenance::Provenance> {
+    use crate::store::provenance::{collapse_agent_label, Provenance, ProvenanceOrigin};
+    let mut entries = Vec::new();
+    if !caller.is_empty() {
+        entries.push(caller.clone());
+    }
+    let mut claimed: Vec<String> = Vec::new();
+    for label in [agent_label, session.source_agent.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(collapsed) = collapse_agent_label(label) else {
+            continue;
+        };
+        if !claimed.contains(&collapsed) {
+            claimed.push(collapsed);
+            entries.push(Provenance {
+                agent: Some(label.to_string()),
+                project: None,
+                origin: ProvenanceOrigin::Claimed,
+            });
+        }
+    }
+    entries
+}
+
 /// Ingest a full session/transcript through the full extraction path.
 /// Produces memories, concepts, links, and an optional episode summary.
+///
+/// `caller` is who submitted the ingest, as the server established it; see
+/// [`ingest_contributors`]. The same holds for every `ingest_session*`
+/// function below.
 pub async fn ingest_session_text(
     config: &ReinConfig,
     text: &str,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<(u32, u32, u32)> {
-    let report = ingest_session_text_report(config, text, agent_label, is_subagent).await?;
+    let report = ingest_session_text_report(config, text, agent_label, is_subagent, caller).await?;
     Ok((report.memory_count, report.concept_count, report.link_count))
 }
 
@@ -1133,8 +1188,9 @@ pub async fn ingest_session(
     session: &SessionIngest,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<(u32, u32, u32)> {
-    let report = ingest_session_report(config, session, agent_label, is_subagent).await?;
+    let report = ingest_session_report(config, session, agent_label, is_subagent, caller).await?;
     Ok((report.memory_count, report.concept_count, report.link_count))
 }
 
@@ -1143,6 +1199,7 @@ pub async fn ingest_session_text_report(
     text: &str,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<IngestReport> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1166,7 +1223,7 @@ pub async fn ingest_session_text_report(
             content: trimmed.to_string(),
         }],
     };
-    ingest_session_report(config, &session, agent_label, is_subagent).await
+    ingest_session_report(config, &session, agent_label, is_subagent, caller).await
 }
 
 pub async fn ingest_session_report(
@@ -1174,6 +1231,7 @@ pub async fn ingest_session_report(
     session: &SessionIngest,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<IngestReport> {
     let text = render_session_ingest(session);
     let trimmed = text.trim();
@@ -1218,8 +1276,9 @@ pub async fn ingest_session_report(
     let artifact_id = store.store_session_artifact(artifact)?;
 
     let result = extract::llm::extract_full_with_fallback(config, &scrubbed).await;
+    let who = ingest_contributors(caller, agent_label, session);
     let mut report =
-        ingest_extraction_report(config, session, result, agent_label, is_subagent, None)?;
+        ingest_extraction_report(config, session, result, agent_label, is_subagent, &who)?;
     report.artifact_id = Some(artifact_id.clone());
     if let Some(ref episode_id) = report.episode_id {
         let _ = store.link_session_artifact_episode(&artifact_id, episode_id);
@@ -1227,13 +1286,20 @@ pub async fn ingest_session_report(
     Ok(report)
 }
 
+/// Persist the extraction of one session.
+///
+/// `agent_label` (falling back to `session.source_agent`, then to
+/// `manual-ingest`) is the `agent:` search keyword and the working-set label.
+/// `who` is what `memory_provenance` records for every stored memory: the
+/// queue worker passes the job's contributors, a synchronous ingest passes
+/// [`ingest_contributors`].
 pub fn ingest_extraction_report(
     config: &ReinConfig,
     session: &SessionIngest,
     mut result: extract::llm::ExtractionResult,
     agent_label: Option<&str>,
     is_subagent: bool,
-    project: Option<&str>,
+    who: &[crate::store::provenance::Provenance],
 ) -> crate::types::ReinResult<IngestReport> {
     let max_items = config.hooks.max_items_per_session;
     result.memories.truncate(max_items);
@@ -1251,14 +1317,14 @@ pub fn ingest_extraction_report(
     let concepts_for_ws = result.concepts.clone();
     let ingest_agent = agent_label
         .or(session.source_agent.as_deref())
-        .unwrap_or("manual-ingest");
+        .unwrap_or(crate::extract::hooks::queue::MANUAL_INGEST_LABEL);
     let memory_stats = crate::extract::hooks::persist::store_extracted_report(
         &store,
         config,
         result.memories,
         ingest_agent,
         is_subagent,
-        project,
+        who,
     );
     // v1.2 audit F4: total batch loss → fail the job so the queue retries
     // (nothing has been persisted yet).
@@ -1478,8 +1544,9 @@ pub fn ingest_session_text_sync(
     text: &str,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<(u32, u32, u32)> {
-    let report = ingest_session_text_sync_report(config, text, agent_label, is_subagent)?;
+    let report = ingest_session_text_sync_report(config, text, agent_label, is_subagent, caller)?;
     Ok((report.memory_count, report.concept_count, report.link_count))
 }
 
@@ -1488,6 +1555,7 @@ pub fn ingest_session_text_sync_report(
     text: &str,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<IngestReport> {
     let cfg = config.clone();
     let text = text.to_string();
@@ -1500,6 +1568,7 @@ pub fn ingest_session_text_sync_report(
                 &text,
                 agent_label.as_deref(),
                 is_subagent,
+                caller,
             ))
         })
     } else {
@@ -1512,6 +1581,7 @@ pub fn ingest_session_text_sync_report(
             &text,
             agent_label.as_deref(),
             is_subagent,
+            caller,
         ))
     }
 }
@@ -1522,8 +1592,9 @@ pub fn ingest_session_sync(
     session: &SessionIngest,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<(u32, u32, u32)> {
-    let report = ingest_session_sync_report(config, session, agent_label, is_subagent)?;
+    let report = ingest_session_sync_report(config, session, agent_label, is_subagent, caller)?;
     Ok((report.memory_count, report.concept_count, report.link_count))
 }
 
@@ -1532,6 +1603,7 @@ pub fn ingest_session_sync_report(
     session: &SessionIngest,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<IngestReport> {
     let cfg = config.clone();
     let session = session.clone();
@@ -1544,6 +1616,7 @@ pub fn ingest_session_sync_report(
                 &session,
                 agent_label.as_deref(),
                 is_subagent,
+                caller,
             ))
         })
     } else {
@@ -1556,6 +1629,7 @@ pub fn ingest_session_sync_report(
             &session,
             agent_label.as_deref(),
             is_subagent,
+            caller,
         ))
     }
 }
@@ -1565,6 +1639,7 @@ pub fn queue_ingest_session_text(
     text: &str,
     agent_label: Option<&str>,
     is_subagent: bool,
+    caller: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<IngestReport> {
     let session = SessionIngest {
         schema_version: 1,
@@ -1583,23 +1658,30 @@ pub fn queue_ingest_session_text(
             content: text.to_string(),
         }],
     };
-    queue_ingest_session(config, &session, agent_label, is_subagent, None)
+    queue_ingest_session(
+        config,
+        &session,
+        agent_label,
+        is_subagent,
+        IngestSource::Caller(caller.clone()),
+    )
 }
 
 /// Store the session artifact, queue its extraction job, and start the
 /// worker that drains the queue.
 ///
-/// `project` is the project keyword value for the queued job
-/// (`extract/hooks/project.rs`); hook callers pass the one detected from the
-/// hook payload, every other caller passes `None`.
+/// `source` decides who the job's memories are recorded for: hook callers
+/// pass [`IngestSource::Hook`] with the project detected from the hook
+/// payload (`extract/hooks/project.rs`), the ingest op and CLI pass
+/// [`IngestSource::Caller`].
 pub fn queue_ingest_session(
     config: &ReinConfig,
     session: &SessionIngest,
     agent_label: Option<&str>,
     is_subagent: bool,
-    project: Option<String>,
+    source: IngestSource,
 ) -> crate::types::ReinResult<IngestReport> {
-    let report = enqueue_ingest_session(config, session, agent_label, is_subagent, project)?;
+    let report = enqueue_ingest_session(config, session, agent_label, is_subagent, source)?;
     if report.queued {
         crate::extract::hooks::queue::spawn_memory_worker(config);
     }
@@ -1614,7 +1696,7 @@ pub(crate) fn enqueue_ingest_session(
     session: &SessionIngest,
     agent_label: Option<&str>,
     is_subagent: bool,
-    project: Option<String>,
+    source: IngestSource,
 ) -> crate::types::ReinResult<IngestReport> {
     let text = render_session_ingest(session);
     let trimmed = text.trim();
@@ -1678,27 +1760,49 @@ pub(crate) fn enqueue_ingest_session(
             content: crate::extract::hooks::parsing::redact_secrets(&turn.content),
         })
         .collect();
-    crate::extract::hooks::queue::queue_memory_job_with_session(
-        config,
-        crate::extract::hooks::queue::MemoryJobMode::Full,
-        "ingest_session",
-        session.source_label.as_deref().unwrap_or(if is_subagent {
-            "source:subagent"
-        } else {
-            "source:main-agent"
-        }),
-        agent_label
-            .or(session.source_agent.as_deref())
-            .unwrap_or("manual-ingest")
-            .to_string(),
-        is_subagent,
-        if is_subagent { 50 } else { 95 },
-        None,
-        scrubbed, // use scrubbed text, not raw trimmed
-        Some(artifact_id.clone()),
-        serde_json::to_string(&sanitized_session).ok(),
-        project,
-    )
+    use crate::extract::hooks::queue;
+    let source_label = session.source_label.as_deref().unwrap_or(if is_subagent {
+        "source:subagent"
+    } else {
+        "source:main-agent"
+    });
+    // The label parameter stays the job's keyword label on both paths.
+    let job_label = agent_label
+        .or(session.source_agent.as_deref())
+        .unwrap_or(queue::MANUAL_INGEST_LABEL)
+        .to_string();
+    let priority = if is_subagent { 50 } else { 95 };
+    let session_json = serde_json::to_string(&sanitized_session).ok();
+    match source {
+        IngestSource::Hook { project } => queue::queue_memory_job_with_session(
+            config,
+            queue::MemoryJobMode::Full,
+            "ingest_session",
+            source_label,
+            job_label,
+            is_subagent,
+            priority,
+            None,
+            scrubbed, // use scrubbed text, not raw trimmed
+            Some(artifact_id.clone()),
+            session_json,
+            project,
+        ),
+        IngestSource::Caller(caller) => queue::queue_memory_job_attributed(
+            config,
+            queue::MemoryJobMode::Full,
+            "ingest_session",
+            source_label,
+            job_label,
+            is_subagent,
+            priority,
+            None,
+            scrubbed, // use scrubbed text, not raw trimmed
+            Some(artifact_id.clone()),
+            session_json,
+            ingest_contributors(&caller, agent_label, session),
+        ),
+    }
     .map_err(|e| ReinError::Config(format!("{e}")))?;
 
     Ok(IngestReport {

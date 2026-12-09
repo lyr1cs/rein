@@ -63,9 +63,9 @@ fn manual_provenance(
 }
 
 impl OpsRuntime {
-    /// Who a manual write through this runtime (store or update) is recorded
-    /// for; see [`manual_provenance`].
-    fn caller_provenance(&self) -> crate::store::provenance::Provenance {
+    /// Who a manual write through this runtime (store, update or ingest) is
+    /// recorded for; see [`manual_provenance`].
+    pub fn caller_provenance(&self) -> crate::store::provenance::Provenance {
         // The process environment and working directory name the caller
         // only when the caller started this process; an HTTP server's do
         // not (`OpsRuntime::project_from_cwd`).

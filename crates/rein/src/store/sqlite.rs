@@ -1964,10 +1964,29 @@ impl SqliteStore {
     /// record is written in the same transaction as the write itself.
     pub fn store_with_dedup_from(
         &self,
-        mut memory: Memory,
+        memory: Memory,
         similarity_threshold: f32,
         time_window_days: i64,
         who: &crate::store::provenance::Provenance,
+    ) -> ReinResult<String> {
+        self.store_with_dedup_from_all(
+            memory,
+            similarity_threshold,
+            time_window_days,
+            std::slice::from_ref(who),
+        )
+    }
+
+    /// [`Self::store_with_dedup_from`] for a write with several contributor
+    /// entries (an ingest records its caller and the label the caller
+    /// claimed). All of them are written in the transaction of the write; an
+    /// empty slice records nobody.
+    pub fn store_with_dedup_from_all(
+        &self,
+        mut memory: Memory,
+        similarity_threshold: f32,
+        time_window_days: i64,
+        who: &[crate::store::provenance::Provenance],
     ) -> ReinResult<String> {
         // Normalize topic to prevent fragmentation (case, hyphen, underscore variants)
         memory.topic = crate::ops::normalize_topic_name(&memory.topic);
@@ -2279,11 +2298,13 @@ impl SqliteStore {
         })();
 
         // Whatever the write resolved to — including the early returns
-        // above — the contributor is recorded on that memory and, if that
+        // above — every contributor is recorded on that memory and, if that
         // memory is itself superseded, on its live tip, still inside the
         // transaction. A failure here rolls the write back with it.
         let decision = decision.and_then(|result_id| {
-            self.record_provenance_with_tip(&result_id, who)?;
+            for entry in who {
+                self.record_provenance_with_tip(&result_id, entry)?;
+            }
             Ok(result_id)
         });
 

@@ -226,6 +226,7 @@ auto_memory_enabled = false
             transcript,
             Some("test-ingest"),
             false,
+            &rein::store::provenance::Provenance::default(),
         ))
         .unwrap();
 
@@ -287,6 +288,7 @@ auto_memory_enabled = false
             transcript,
             Some("test-ingest"),
             false,
+            &rein::store::provenance::Provenance::default(),
         ))
         .unwrap();
 
@@ -353,9 +355,17 @@ auto_memory_enabled = false
             &session,
             Some("test-ingest"),
             false,
+            &rein::store::provenance::Provenance::default(),
         ))
         .unwrap();
-    rein::ops::queue_ingest_session(&config, &session, Some("test-ingest"), false, None).unwrap();
+    rein::ops::queue_ingest_session(
+        &config,
+        &session,
+        Some("test-ingest"),
+        false,
+        rein::ops::IngestSource::Caller(rein::store::provenance::Provenance::default()),
+    )
+    .unwrap();
 
     let store = config.open_store().unwrap();
     let mut stmt = store

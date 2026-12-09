@@ -288,27 +288,50 @@ fn build_admission_context(store: &crate::store::SqliteStore, topic: &str) -> Ad
     }
 }
 
+/// The contributor entry for memories extracted by rein's own hook runtime:
+/// the label the hook determined and the project it fired in.
+pub fn hook_provenance(
+    agent_label: &str,
+    project: Option<&str>,
+) -> crate::store::provenance::Provenance {
+    crate::store::provenance::Provenance {
+        agent: Some(agent_label.to_string()),
+        project: project.map(str::to_string),
+        origin: crate::store::provenance::ProvenanceOrigin::Hook,
+    }
+}
+
 /// Store a list of ExtractedMemory items into the database.
 /// Filters secrets and deduplicates. Returns (count, stored_ids).
+///
+/// `agent_label` becomes the `agent:` search keyword; `who` is what
+/// `memory_provenance` records for every stored item (see
+/// [`store_extracted_report`]).
 pub fn store_extracted(
     store: &crate::store::SqliteStore,
     config: &ReinConfig,
     items: Vec<ExtractedMemory>,
     agent_label: &str,
     is_subagent: bool,
-    project: Option<&str>,
+    who: &[crate::store::provenance::Provenance],
 ) -> (u32, Vec<String>) {
-    let stats = store_extracted_report(store, config, items, agent_label, is_subagent, project);
+    let stats = store_extracted_report(store, config, items, agent_label, is_subagent, who);
     (stats.stored_count, stats.stored_ids)
 }
 
+/// Admit and store extracted items.
+///
+/// `agent_label` is only the `agent:` search keyword. Who contributed is
+/// `who`, recorded by the store in the transaction of each write: hook paths
+/// pass [`hook_provenance`], an ingest passes its caller and any label the
+/// caller claimed, and an empty slice records nobody.
 pub fn store_extracted_report(
     store: &crate::store::SqliteStore,
     config: &ReinConfig,
     mut items: Vec<ExtractedMemory>,
     agent_label: &str,
     is_subagent: bool,
-    project: Option<&str>,
+    who: &[crate::store::provenance::Provenance],
 ) -> StoreExtractedStats {
     for item in &mut items {
         crate::extract::postprocess::postprocess(item);
@@ -323,14 +346,6 @@ pub fn store_extracted_report(
             item.keywords.push("source:subagent".to_string());
         }
     }
-
-    // Who wrote these memories and where is recorded in `memory_provenance`
-    // by the store; the `agent:` keyword above is kept for search only.
-    let who = crate::store::provenance::Provenance {
-        agent: Some(agent_label.to_string()),
-        project: project.map(str::to_string),
-        origin: crate::store::provenance::ProvenanceOrigin::Hook,
-    };
 
     let mut stats = StoreExtractedStats::default();
     // Compute global baseline once per batch (avoids N redundant DB queries)
@@ -429,11 +444,11 @@ pub fn store_extracted_report(
             updated_at: chrono::Utc::now(),
             last_accessed: chrono::Utc::now(),
         };
-        match store.store_with_dedup_from(
+        match store.store_with_dedup_from_all(
             memory,
             config.search.dedup_similarity as f32,
             config.search.dedup_time_window_days,
-            &who,
+            who,
         ) {
             Ok(id) => {
                 stats.stored_ids.push(id.clone());
@@ -515,14 +530,13 @@ pub fn process_quick_extraction(
     extracted: Vec<ExtractedMemory>,
     agent_label: &str,
     is_subagent: bool,
-    project: Option<&str>,
+    who: &[crate::store::provenance::Provenance],
 ) -> anyhow::Result<u32> {
     if extracted.is_empty() {
         return Ok(0);
     }
     let store = config.open_store()?;
-    let stats =
-        store_extracted_report(&store, config, extracted, agent_label, is_subagent, project);
+    let stats = store_extracted_report(&store, config, extracted, agent_label, is_subagent, who);
     // v1.2 audit F4: when every admitted item failed to store (transient
     // SQLITE_BUSY / disk pressure), fail the job so the queue retries it
     // instead of marking it done with the extraction silently dropped.
@@ -560,7 +574,7 @@ pub fn process_full_extraction(
     mut result: ExtractionResult,
     agent_label: &str,
     is_subagent: bool,
-    project: Option<&str>,
+    who: &[crate::store::provenance::Provenance],
 ) -> anyhow::Result<(u32, u32, u32)> {
     let max_items = config.hooks.max_items_per_session;
     result.memories.truncate(max_items);
@@ -578,7 +592,7 @@ pub fn process_full_extraction(
         result.memories,
         agent_label,
         is_subagent,
-        project,
+        who,
     );
     // v1.2 audit F4: total batch loss → fail the job for retry (nothing —
     // memories, KG units, episode — has been persisted yet at this point).
@@ -828,7 +842,7 @@ mod tests {
             ),
         ];
 
-        let stored = process_quick_extraction(&config, extracted, "tester", false, None).unwrap();
+        let stored = process_quick_extraction(&config, extracted, "tester", false, &[]).unwrap();
         assert_eq!(stored, 2, "both extracted memories should be admitted");
 
         let working = load_working_set(&config);
@@ -868,7 +882,7 @@ mod tests {
             ),
         ];
 
-        let stats = store_extracted_report(&store, &config, items, "tester", false, None);
+        let stats = store_extracted_report(&store, &config, items, "tester", false, &[]);
         assert_eq!(stats.oversized_filtered_count, 1);
         assert_eq!(stats.stored_count, 1, "the normal item is still admitted");
         assert_eq!(stats.store_failed_count, 0, "a size drop is not a retry");
@@ -902,7 +916,7 @@ mod tests {
             vec![item],
             "codex",
             false,
-            Some("github.com/acme/widgets"),
+            &[hook_provenance("codex", Some("github.com/acme/widgets"))],
         );
         assert_eq!(stats.stored_count, 1);
         let memory = store.get(&stats.stored_ids[0]).unwrap();
@@ -934,7 +948,7 @@ mod tests {
             vec![other],
             "Claude-Code@run1",
             false,
-            None,
+            &[hook_provenance("Claude-Code@run1", None)],
         );
         assert_eq!(stats.stored_count, 1);
         let memory = store.get(&stats.stored_ids[0]).unwrap();
@@ -965,7 +979,7 @@ mod tests {
             vec![item],
             "codex",
             false,
-            Some("github.com/acme/widgets"),
+            &[hook_provenance("codex", Some("github.com/acme/widgets"))],
         );
         assert_eq!(count, 1);
         let rows = store.provenance_for(&ids[0]).unwrap();
@@ -986,7 +1000,7 @@ mod tests {
             )],
             "tester",
             false,
-            None,
+            &[],
         )
         .unwrap();
 

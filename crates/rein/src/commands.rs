@@ -89,32 +89,71 @@ pub async fn handle_ingest(
     agent_label: Option<String>,
     subagent: bool,
 ) -> anyhow::Result<()> {
+    // `rein ingest` is a local process: its own runtime label and checkout
+    // are what the server knows about the caller. `--agent-label` is a claim.
+    let caller = ops::OpsRuntime::for_cli(std::sync::Arc::new(config.clone())).caller_provenance();
     let report = match (content, file, json_file) {
         (Some(text), None, None) => {
             if asynchronous {
-                ops::queue_ingest_session_text(config, &text, agent_label.as_deref(), subagent)?
+                ops::queue_ingest_session_text(
+                    config,
+                    &text,
+                    agent_label.as_deref(),
+                    subagent,
+                    &caller,
+                )?
             } else {
-                ops::ingest_session_text_report(config, &text, agent_label.as_deref(), subagent)
-                    .await?
+                ops::ingest_session_text_report(
+                    config,
+                    &text,
+                    agent_label.as_deref(),
+                    subagent,
+                    &caller,
+                )
+                .await?
             }
         }
         (None, Some(path), None) => {
             let text = std::fs::read_to_string(path)?;
             if asynchronous {
-                ops::queue_ingest_session_text(config, &text, agent_label.as_deref(), subagent)?
+                ops::queue_ingest_session_text(
+                    config,
+                    &text,
+                    agent_label.as_deref(),
+                    subagent,
+                    &caller,
+                )?
             } else {
-                ops::ingest_session_text_report(config, &text, agent_label.as_deref(), subagent)
-                    .await?
+                ops::ingest_session_text_report(
+                    config,
+                    &text,
+                    agent_label.as_deref(),
+                    subagent,
+                    &caller,
+                )
+                .await?
             }
         }
         (None, None, Some(path)) => {
             let raw = std::fs::read_to_string(path)?;
             let session: types::SessionIngest = serde_json::from_str(&raw)?;
             if asynchronous {
-                ops::queue_ingest_session(config, &session, agent_label.as_deref(), subagent, None)?
+                ops::queue_ingest_session(
+                    config,
+                    &session,
+                    agent_label.as_deref(),
+                    subagent,
+                    ops::IngestSource::Caller(caller),
+                )?
             } else {
-                ops::ingest_session_report(config, &session, agent_label.as_deref(), subagent)
-                    .await?
+                ops::ingest_session_report(
+                    config,
+                    &session,
+                    agent_label.as_deref(),
+                    subagent,
+                    &caller,
+                )
+                .await?
             }
         }
         _ => {

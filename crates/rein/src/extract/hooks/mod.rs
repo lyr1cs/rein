@@ -168,7 +168,7 @@ pub async fn hook_compact(config: &ReinConfig) -> anyhow::Result<()> {
             &session,
             Some(&agent_label),
             is_subagent,
-            project,
+            crate::ops::IngestSource::Hook { project },
         );
     } else {
         let priority = if is_subagent { 25 } else { 90 };
@@ -540,7 +540,7 @@ pub async fn hook_stop(config: &ReinConfig) -> anyhow::Result<()> {
                 &session,
                 Some(&agent_label),
                 is_subagent,
-                project,
+                crate::ops::IngestSource::Hook { project },
             );
         } else if incremental_mode {
             // Session was already extracted incrementally; only process remaining buffer.

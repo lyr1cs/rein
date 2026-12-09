@@ -165,6 +165,10 @@ impl OpsRuntime {
         params: IngestSessionInput,
     ) -> ReinResult<IngestSessionOutput> {
         let agent_label = params.agent_label.clone();
+        // Who is calling, as this server knows it. The `agent_label`
+        // parameter is only a claim and is recorded as one
+        // (`ops::ingest_contributors`).
+        let caller = self.caller_provenance();
         let is_subagent = params.is_subagent.unwrap_or(false);
         let async_mode = params.async_mode.unwrap_or(false);
 
@@ -217,7 +221,7 @@ impl OpsRuntime {
                         &session,
                         agent_label.as_deref(),
                         is_subagent,
-                        None,
+                        crate::ops::IngestSource::Caller(caller),
                     )?
                 } else {
                     crate::ops::ingest_session_report(
@@ -225,6 +229,7 @@ impl OpsRuntime {
                         &session,
                         agent_label.as_deref(),
                         is_subagent,
+                        &caller,
                     )
                     .await?
                 }
@@ -244,6 +249,7 @@ impl OpsRuntime {
                         &content,
                         agent_label.as_deref(),
                         is_subagent,
+                        &caller,
                     )?
                 } else {
                     crate::ops::ingest_session_text_report(
@@ -251,6 +257,7 @@ impl OpsRuntime {
                         &content,
                         agent_label.as_deref(),
                         is_subagent,
+                        &caller,
                     )
                     .await?
                 }
@@ -304,4 +311,140 @@ fn parse_datetime_end(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         ));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const TRANSCRIPT: &str = "User: We decided to switch the billing database to PostgreSQL \
+         because SQLite was locking under concurrent load.\nAssistant: We will keep the \
+         migration plan in the project memory.";
+
+    /// An offline config (rule-based extraction) over a tempdir database.
+    fn offline_config() -> (Arc<crate::config::ReinConfig>, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut config = crate::config::ReinConfig::load_from_str(
+            "[extract]\nprovider = \"none\"\n\n[sync]\nsupermemory_enabled = false\n\
+             auto_memory_enabled = false\n",
+        )
+        .expect("config");
+        config.database.path = tmp
+            .path()
+            .join("memories.db")
+            .to_string_lossy()
+            .into_owned();
+        config.hooks.buffer_dir = tmp.path().join("buffer").to_string_lossy().into_owned();
+        (Arc::new(config), tmp)
+    }
+
+    /// Run the real op synchronously (no queue, no worker).
+    fn ingest(runtime: &OpsRuntime, agent_label: Option<&str>) -> IngestSessionOutput {
+        let params: IngestSessionInput = serde_json::from_value(serde_json::json!({
+            "content": TRANSCRIPT,
+            "agent_label": agent_label,
+        }))
+        .expect("params");
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(runtime.ingest_session(params))
+            .expect("ingest");
+        assert!(!out.queued);
+        assert!(out.memory_count >= 1, "the transcript yields a memory");
+        out
+    }
+
+    /// Every `(agent, project, origin)` in the table, sorted and deduplicated.
+    fn all_contributors(config: &crate::config::ReinConfig) -> Vec<(String, String, String)> {
+        let store = config.open_store().expect("open store");
+        let mut stmt = store
+            .conn()
+            .prepare(
+                "SELECT DISTINCT agent, project, origin FROM memory_provenance ORDER BY 1, 2, 3",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn triple(agent: &str, project: &str, origin: &str) -> (String, String, String) {
+        (agent.to_string(), project.to_string(), origin.to_string())
+    }
+
+    #[test]
+    fn ingest_records_the_client_and_marks_the_label_parameter_as_claimed() {
+        let (config, _tmp) = offline_config();
+        let runtime = OpsRuntime::for_mcp(config.clone())
+            .with_client_label(Some("claude-desktop".to_string()))
+            .with_project_from_cwd(false);
+        let out = ingest(&runtime, Some("codex"));
+
+        let store = config.open_store().unwrap();
+        for id in &out.stored_memory_ids {
+            let mut rows: Vec<(String, String, String)> = store
+                .provenance_for(id)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.agent, row.project, row.origin))
+                .collect();
+            rows.sort();
+            assert_eq!(
+                rows,
+                vec![
+                    triple("claude-desktop", "", "client"),
+                    triple("codex", "", "claimed")
+                ]
+            );
+            // The search keyword still carries the label parameter.
+            let keywords = crate::types::MemoryStore::get(&store, id).unwrap().keywords;
+            assert!(keywords.iter().any(|k| k == "agent:codex"));
+        }
+        // Nothing in the table says rein established the label itself.
+        assert_eq!(
+            all_contributors(&config),
+            vec![
+                triple("claude-desktop", "", "client"),
+                triple("codex", "", "claimed")
+            ]
+        );
+        // The session artifact keeps the label as before.
+        let source_agent: Option<String> = store
+            .conn()
+            .query_row("SELECT source_agent FROM session_artifacts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(source_agent.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn ingest_without_any_label_over_http_records_nobody() {
+        let (config, _tmp) = offline_config();
+        let runtime = OpsRuntime::for_rest(config.clone());
+        let out = ingest(&runtime, None);
+
+        assert_eq!(all_contributors(&config), Vec::new());
+        // The fallback label is still the search keyword, as before.
+        let store = config.open_store().unwrap();
+        let keywords = crate::types::MemoryStore::get(&store, &out.stored_memory_ids[0])
+            .unwrap()
+            .keywords;
+        assert!(keywords.iter().any(|k| k == "agent:manual-ingest"));
+    }
+
+    #[test]
+    fn ingest_with_only_a_label_parameter_records_it_as_claimed() {
+        let (config, _tmp) = offline_config();
+        let runtime = OpsRuntime::for_rest(config.clone());
+        ingest(&runtime, Some("Codex@run7"));
+        assert_eq!(
+            all_contributors(&config),
+            vec![triple("codex", "", "claimed")]
+        );
+    }
 }
