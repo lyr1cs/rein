@@ -164,6 +164,13 @@ const MIGRATIONS: &[Migration] = &[
         // nothing.
         idempotent: true,
     },
+    Migration {
+        version: 6,
+        name: "create_hub_outbox",
+        up: create_hub_outbox,
+        // CREATE TABLE / INDEX / TRIGGER IF NOT EXISTS only; writes no data.
+        idempotent: true,
+    },
 ];
 
 /// v2 forward migration: durable `(subject, predicate, object)` fact table for
@@ -452,6 +459,121 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
     {}
     Ok(())
 }
+
+/// v6 forward migration: the hub outbox (`hub/`).
+///
+/// * `hub_state` — key/value settings: the switch (`enabled`), the hub URL
+///   and options, and the `rev` counter.
+/// * `hub_outbox` — one row per memory id that changed since it was last
+///   settled with the hub. `seq` orders the rows; `forgotten` and
+///   `supersedes` are written by code, never by a trigger.
+/// * `hub_sent` — what the hub holds from this device (`content_hash = ''`
+///   is a tombstone: sent once, since withdrawn).
+///
+/// The four triggers only mark an id as dirty: insert its outbox row when
+/// there is none, then give the row the next `seq`. They never clear
+/// `forgotten` or `supersedes` and decide nothing about what is sent.
+///
+/// Every trigger is gated on `(SELECT value FROM hub_state WHERE key =
+/// 'enabled') = '1'`. With no such row the subquery is NULL and the trigger
+/// does not run, so a database that never enabled the hub pays one index
+/// lookup per write and a trigger can never abort the user's write for want
+/// of a row. The bodies use no conflict clause and no upsert.
+///
+/// The update trigger lists the columns the hub mirrors and compares each
+/// with `IS NOT`: a statement that names one of them but leaves every value
+/// as it was (the store's full-row `UPDATE`) marks nothing, and neither do
+/// maintenance writes to `strength`, `access_count`, `last_accessed`,
+/// `needs_vec_dedup`, `needs_resummerize`, `tier`, `cluster_id`,
+/// `related_ids`, `concept_ids`, the archival columns or `updated_at`.
+/// Nothing fires on an update or delete of `memory_provenance`.
+///
+/// Three of the triggers hang off `memories` and one off
+/// `memory_provenance`. Like the v4 `a12_input_epoch_*` triggers and the v5
+/// `memory_provenance_memories_ad` trigger they are NOT part of
+/// `MEMORIES_TRIGGERS_SQL`, so a future migration that rebuilds `memories`
+/// (or `memory_provenance`) must recreate them: run `HUB_OUTBOX_TRIGGERS_SQL`
+/// again after the rebuild.
+///
+/// Additive and idempotent (`IF NOT EXISTS` throughout, no data written).
+/// Runs inside `apply_migrations`' `BEGIN IMMEDIATE` per the `Migration`
+/// CONTRACT (no own transaction, no pragma toggles).
+fn create_hub_outbox(conn: &Connection) -> ReinResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hub_state (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS hub_outbox (
+            memory_id   TEXT PRIMARY KEY,
+            seq         INTEGER NOT NULL,
+            forgotten   INTEGER NOT NULL DEFAULT 0,
+            supersedes  TEXT NOT NULL DEFAULT '[]',
+            enqueued_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hub_outbox_seq ON hub_outbox(seq);
+        CREATE TABLE IF NOT EXISTS hub_sent (
+            memory_id    TEXT PRIMARY KEY,
+            content_hash TEXT NOT NULL,
+            sent_at      TEXT NOT NULL
+        );",
+    )?;
+    conn.execute_batch(HUB_OUTBOX_TRIGGERS_SQL)?;
+    Ok(())
+}
+
+/// DDL of the four hub outbox triggers (see `create_hub_outbox`).
+const HUB_OUTBOX_TRIGGERS_SQL: &str =
+    "CREATE TRIGGER IF NOT EXISTS hub_outbox_memories_ai AFTER INSERT ON memories
+WHEN (SELECT value FROM hub_state WHERE key = 'enabled') = '1'
+BEGIN
+    INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+    SELECT new.id, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE NOT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = new.id);
+    UPDATE hub_outbox
+       SET seq = COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1
+     WHERE memory_id = new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS hub_outbox_memories_au
+AFTER UPDATE OF content, topic, summary, keywords, importance, layer, superseded_by, status
+ON memories
+WHEN (SELECT value FROM hub_state WHERE key = 'enabled') = '1'
+ AND (old.content IS NOT new.content
+      OR old.topic IS NOT new.topic
+      OR old.summary IS NOT new.summary
+      OR old.keywords IS NOT new.keywords
+      OR old.importance IS NOT new.importance
+      OR old.layer IS NOT new.layer
+      OR old.superseded_by IS NOT new.superseded_by
+      OR old.status IS NOT new.status)
+BEGIN
+    INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+    SELECT new.id, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE NOT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = new.id);
+    UPDATE hub_outbox
+       SET seq = COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1
+     WHERE memory_id = new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS hub_outbox_memories_ad AFTER DELETE ON memories
+WHEN (SELECT value FROM hub_state WHERE key = 'enabled') = '1'
+BEGIN
+    INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+    SELECT old.id, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE NOT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = old.id);
+    UPDATE hub_outbox
+       SET seq = COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1
+     WHERE memory_id = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS hub_outbox_provenance_ai AFTER INSERT ON memory_provenance
+WHEN (SELECT value FROM hub_state WHERE key = 'enabled') = '1'
+BEGIN
+    INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+    SELECT new.memory_id, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE NOT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = new.memory_id);
+    UPDATE hub_outbox
+       SET seq = COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1
+     WHERE memory_id = new.memory_id;
+END;";
 
 /// Read the global schema version from `PRAGMA user_version` (0 on a DB this
 /// framework has never stamped).
@@ -3937,6 +4059,9 @@ dedup_decisions: canonical_id, confidence, conflict_detected, created_at, embedd
 embed_cache: created_at, embedding, query_hash
 episodes: concept_ids, created_at, decisions, id, important_paths, involved_agents, memory_ids, outcome, primary_topics, source_session_id, tags, temporal_keywords, title
 feedback_events: concept_id, event_type, id, memory_id, payload, query, query_type, request_id, topic, ts
+hub_outbox: enqueued_at, forgotten, memory_id, seq, supersedes
+hub_sent: content_hash, memory_id, sent_at
+hub_state: key, value
 judge_call_ledger: id, status, ts
 memoirs: created_at, description, id, name, updated_at
 memories: access_count, archival_claim_token, archival_summary, archival_summary_at, archival_summary_version, cluster_id, concept_ids, content, created_at, decay_lambda, id, importance, in_progress_archival_summary_at, in_progress_resummerize_at, keywords, last_accessed, last_resummarized_at, last_too_large_at, layer, needs_archival_summary, needs_resummerize, needs_vec_dedup, related_ids, source, status, strength, summary, superseded_by, tier, topic, updated_at
@@ -4531,5 +4656,125 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         set_schema_user_version(&conn, 4).unwrap();
         init_schema(&conn, 4).expect("re-apply v5");
         assert_eq!(provenance_rows(&conn), expected);
+    }
+
+    fn hub_trigger_sql(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare(
+            "SELECT name, sql FROM sqlite_master \
+             WHERE type = 'trigger' AND name LIKE 'hub_outbox_%' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    fn hub_rows(conn: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT key || '=' || value FROM hub_state ORDER BY key",
+            "SELECT memory_id || '|' || seq || '|' || forgotten || '|' || supersedes \
+             || '|' || enqueued_at FROM hub_outbox ORDER BY memory_id",
+            "SELECT memory_id || '|' || content_hash || '|' || sent_at \
+             FROM hub_sent ORDER BY memory_id",
+        ] {
+            out.extend(
+                conn.prepare(sql)
+                    .unwrap()
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| r.unwrap()),
+            );
+        }
+        out
+    }
+
+    /// The v6 migration creates the hub tables, the outbox index and the
+    /// four marking triggers on a v5 database that already holds memories,
+    /// marks nothing while doing so, and changes nothing when it runs again.
+    #[test]
+    fn hub_outbox_migration_creates_tables_and_triggers_and_is_idempotent() {
+        init_sqlite_vec();
+        assert_eq!(max_known_schema_version(MIGRATIONS), 6);
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema_with_migrations(&conn, 4, &MIGRATIONS[..4]).expect("initialize through v5");
+        assert_eq!(schema_user_version(&conn).unwrap(), 5);
+        insert_memory_with_keywords(&conn, "m1", "2026-01-01T00:00:00+00:00", "[]");
+
+        init_schema(&conn, 4).expect("apply v6");
+        assert_eq!(schema_user_version(&conn).unwrap(), 6);
+        let objects = |kind: &str, pattern: &str| -> Vec<String> {
+            conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = ?1 AND name LIKE ?2 ORDER BY name",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![kind, pattern], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+        assert_eq!(
+            objects("table", "hub_%"),
+            ["hub_outbox", "hub_sent", "hub_state"]
+        );
+        assert_eq!(objects("index", "idx_hub_%"), ["idx_hub_outbox_seq"]);
+        assert_eq!(
+            objects("trigger", "hub_%"),
+            [
+                "hub_outbox_memories_ad",
+                "hub_outbox_memories_ai",
+                "hub_outbox_memories_au",
+                "hub_outbox_provenance_ai",
+            ]
+        );
+        assert!(
+            hub_rows(&conn).is_empty(),
+            "the migration itself marks nothing and sets no state"
+        );
+
+        // Trigger SQL carries no conflict clause and no upsert, and every
+        // trigger is gated on the switch.
+        let triggers = hub_trigger_sql(&conn);
+        for (name, sql) in &triggers {
+            let upper = sql.to_uppercase();
+            for banned in [
+                "OR IGNORE",
+                "OR REPLACE",
+                "ON CONFLICT",
+                "OR ABORT",
+                "OR FAIL",
+            ] {
+                assert!(!upper.contains(banned), "{name} contains {banned}");
+            }
+            assert!(
+                sql.contains("(SELECT value FROM hub_state WHERE key = 'enabled') = '1'"),
+                "{name} is not gated on the switch"
+            );
+        }
+
+        // Rows written since survive a second run of the body and a replay
+        // through the open path with the version wound back.
+        conn.execute_batch(
+            "INSERT INTO hub_state (key, value) VALUES ('enabled', '1'), ('rev', '17');
+             INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES ('m1', 'h', 't');",
+        )
+        .unwrap();
+        insert_memory_with_keywords(&conn, "m2", "2026-01-01T00:00:00+00:00", "[]");
+        conn.execute(
+            "UPDATE hub_outbox SET forgotten = 1, supersedes = '[\"m1\"]' WHERE memory_id = 'm2'",
+            [],
+        )
+        .unwrap();
+        let rows = hub_rows(&conn);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+
+        create_hub_outbox(&conn).expect("second run of the migration body");
+        assert_eq!(hub_rows(&conn), rows);
+        set_schema_user_version(&conn, 5).unwrap();
+        init_schema(&conn, 4).expect("re-apply v6");
+        assert_eq!(schema_user_version(&conn).unwrap(), 6);
+        assert_eq!(hub_rows(&conn), rows);
+        assert_eq!(hub_trigger_sql(&conn), triggers);
     }
 }

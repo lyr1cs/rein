@@ -42,6 +42,7 @@ pub mod doctor;
 pub mod embed;
 pub mod eval;
 pub mod extract;
+pub mod hub;
 pub mod init;
 pub mod judge;
 pub mod mcp;
