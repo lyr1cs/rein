@@ -222,14 +222,24 @@ pub fn note_resurrected(conn: &Connection, victim: &str, predecessor: &str) {
 }
 
 /// The user is forgetting `memory_id`. When the hub holds it, or held it
-/// before it was withdrawn, flag its outbox row so the push sends `forget`.
-/// Call before the delete, on the same connection.
+/// before it was withdrawn, or the id merely has an outbox row (its first
+/// upsert may be in flight), flag its outbox row so the push sends `forget`
+/// if the hub turns out to have it. Call before the delete, on the same
+/// connection. A flag on a memory that is still live afterwards (the delete
+/// failed) is ignored by [`resolve`] and goes when the row settles.
 ///
 /// Same contract as [`note_superseded`].
 pub fn note_forgotten(conn: &Connection, memory_id: &str) {
     let noted = (|| -> rusqlite::Result<()> {
         if matches!(sent_state(conn, memory_id)?, Sent::Unknown) {
-            return Ok(());
+            let queued: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = ?1)",
+                rusqlite::params![memory_id],
+                |row| row.get(0),
+            )?;
+            if !queued {
+                return Ok(());
+            }
         }
         mark_dirty(conn, memory_id)?;
         conn.execute(
@@ -372,6 +382,15 @@ fn effective_content(conn: &Connection, memory_id: &str, row: &Row) -> rusqlite:
     Ok(row.content.clone())
 }
 
+/// Whether `memory_id`'s own outbox row says the user forgot it.
+fn flagged_forgotten(conn: &Connection, memory_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = ?1 AND forgotten != 0)",
+        rusqlite::params![memory_id],
+        |row| row.get(0),
+    )
+}
+
 fn draw(conn: &Connection, draw_rev: bool) -> ReinResult<u64> {
     if draw_rev {
         state::next_rev(conn)
@@ -392,7 +411,9 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
     let row = load_row(conn, id)?;
     let live = row.as_ref().is_some_and(Row::is_live);
 
-    if !live && sent.is_held() && listed_elsewhere(conn, id)? {
+    // A forgotten id is never deferred: its `forget` must reach the hub,
+    // and a survivor's upsert leaves it out (see `replaced` below).
+    if !live && !p.forgotten && sent.is_held() && listed_elsewhere(conn, id)? {
         return Ok(Resolution::Defer);
     }
     let Some(row) = row else {
@@ -436,16 +457,26 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
     contributors
         .sort_by(|a, b| (&a.agent, &a.project, &a.origin).cmp(&(&b.agent, &b.project, &b.origin)));
     let hash = item_hash(&row, &content, &keywords, &contributors);
-    if matches!(&sent, Sent::Held(held) if *held == hash) {
-        return Ok(Resolution::Nothing);
-    }
 
+    // The listed ids the hub still holds. One whose own entry is flagged
+    // forgotten is left out: that entry sends `forget` for it.
     let mut replaced: Vec<String> = Vec::new();
     for listed in &p.supersedes {
-        if listed != id && !replaced.contains(listed) && sent_state(conn, listed)?.is_held() {
+        if listed != id
+            && !replaced.contains(listed)
+            && sent_state(conn, listed)?.is_held()
+            && !flagged_forgotten(conn, listed)?
+        {
             replaced.push(listed.clone());
         }
     }
+    // Unchanged and replacing nothing the hub holds: nothing to say. With a
+    // held id to replace, the memory is sent again so the hub drops that id
+    // in the same step.
+    if replaced.is_empty() && matches!(&sent, Sent::Held(held) if *held == hash) {
+        return Ok(Resolution::Nothing);
+    }
+
     let item = PushItem::Upsert {
         origin_id: p.memory_id.clone(),
         rev: draw(conn, draw_rev)?,
@@ -543,21 +574,23 @@ pub fn settle(
                     rusqlite::params![id],
                 )?;
             }
-            Resolution::Nothing => {
-                // A tombstone has no use once its memory row is gone.
-                conn.execute(
-                    "DELETE FROM hub_sent
-                      WHERE memory_id = ?1 AND content_hash = ''
-                        AND NOT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
-                    rusqlite::params![id],
-                )?;
-            }
-            Resolution::Defer => {}
+            Resolution::Nothing | Resolution::Defer => {}
         }
-        conn.execute(
+        let deleted = conn.execute(
             "DELETE FROM hub_outbox WHERE memory_id = ?1 AND seq = ?2",
             rusqlite::params![id, p.seq],
         )?;
+        if deleted > 0 && matches!(r, Resolution::Nothing) {
+            // A tombstone has no use once its memory row is gone. Kept when
+            // the entry was marked again meanwhile: that mark may be a
+            // forget, which needs the tombstone to be sent.
+            conn.execute(
+                "DELETE FROM hub_sent
+                  WHERE memory_id = ?1 AND content_hash = ''
+                    AND NOT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
+                rusqlite::params![id],
+            )?;
+        }
         Ok(())
     })
 }
@@ -844,8 +877,13 @@ mod tests {
         // A missing memory is not live either.
         set_sent(&store, "gone", "h");
         queue(&store, &new, false, &["gone"]);
-        let p = queue(&store, "gone", true, &[]);
+        let p = queue(&store, "gone", false, &[]);
         assert_eq!(kind(&resolve(&store, &p, true).unwrap()), "defer");
+        // A forgotten id is never deferred.
+        let p = queue(&store, "gone", true, &[]);
+        assert_eq!(kind(&resolve(&store, &p, false).unwrap()), "forget");
+        set_sent(&store, "gone", "");
+        assert_eq!(kind(&resolve(&store, &p, false).unwrap()), "forget");
 
         // Its own list does not count, nor does an id that merely contains it.
         set_sent(&store, "id-1", "h");
@@ -1056,6 +1094,40 @@ mod tests {
             state::get(store.conn(), state::KEY_REV).unwrap(),
             rev_before
         );
+    }
+
+    #[test]
+    fn row_eligible_with_the_held_hash_and_a_held_listed_id_sends_upsert() {
+        let store = enabled_store();
+        let id = ltm(&store, "text");
+        let old = ltm(&store, "old");
+        assert_eq!(drain(&store).len(), 2);
+        let hash = sent(&store, &id).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET superseded_by = ?2 WHERE id = ?1",
+                rusqlite::params![old, id],
+            )
+            .unwrap();
+        store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
+
+        // Listed ids the hub does not hold change nothing.
+        set_sent(&store, "tomb", "");
+        let p = queue(&store, &id, false, &["tomb", "never-sent"]);
+        assert_eq!(kind(&resolve(&store, &p, true).unwrap()), "nothing");
+
+        let p = queue(&store, &id, false, &["tomb", &old]);
+        let r = resolve(&store, &p, true).unwrap();
+        let item = item_json(&id, &r).unwrap();
+        assert_eq!(op(&item), "upsert");
+        assert_eq!(item["content_hash"], json!(hash));
+        assert_eq!(ids(&item, "supersedes"), vec![old.clone()]);
+        // The hub applies `supersedes` even when it answers `unchanged`.
+        settle(&store, &p, &r, Some(PushStatus::Unchanged)).unwrap();
+        assert_eq!(sent(&store, &id), Some(hash));
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        assert_eq!(outbox_len(&store), 0);
     }
 
     #[test]
@@ -1326,17 +1398,19 @@ mod tests {
         assert_eq!(sent(&store, &loser).as_deref(), Some(""));
 
         // To a held winner the merge left exactly as the hub has it: the
-        // table says nothing is sent for the winner, so the loser is
-        // withdrawn on its own in the next pass.
+        // winner is sent again so the hub drops the loser in the same step.
         let store = enabled_store();
         let loser = ltm(&store, "loser");
         let winner = ltm(&store, "winner");
         drain(&store);
+        let winner_hash = sent(&store, &winner).unwrap();
         store.mark_superseded(&loser, &winner).unwrap();
         let items = drain(&store);
         assert_eq!(items.len(), 1, "{items:?}");
-        assert_eq!(op(&items[0]), "withdraw");
-        assert_eq!(items[0]["origin_id"], json!(loser));
+        assert_eq!(op(&items[0]), "upsert");
+        assert_eq!(items[0]["origin_id"], json!(winner));
+        assert_eq!(ids(&items[0], "supersedes"), vec![loser.clone()]);
+        assert_eq!(sent(&store, &winner), Some(winner_hash));
         assert_eq!(sent(&store, &loser).as_deref(), Some(""));
 
         // To a short-term winner the hub has never seen.
@@ -1378,7 +1452,7 @@ mod tests {
         // Never sent.
         let unsent = ltm(&store, "unsent");
         forget(&store, &unsent);
-        assert!(!entry(&store, &unsent).forgotten);
+        assert!(entry(&store, &unsent).forgotten, "it had an outbox row");
         assert!(drain(&store).is_empty());
         assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
 
@@ -1400,25 +1474,151 @@ mod tests {
         assert_eq!(outbox_len(&store), 0);
     }
 
-    /// Pins what the table's row order gives when a forgotten id is also
-    /// listed by a survivor: the defer row comes first, the survivor's
-    /// upsert removes the id at the hub as a superseded one, and no `forget`
-    /// is sent.
     #[test]
-    fn a_forgotten_tip_with_a_resurrected_predecessor_is_superseded_not_forgotten() {
+    fn a_forgotten_tip_with_a_resurrected_predecessor_is_forgotten_not_superseded() {
         let store = enabled_store();
         let predecessor = stm(&store, "predecessor");
         let tip = ltm(&store, "tip");
         store.mark_superseded(&predecessor, &tip).unwrap();
         drain(&store);
         forget(&store, &tip);
-        assert!(entry(&store, &tip).forgotten);
+        assert_eq!(entry(&store, &predecessor).supersedes, vec![tip.clone()]);
+
+        // Listed by the predecessor, and still not deferred.
+        let p = entry(&store, &tip);
+        assert!(p.forgotten);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "forget");
+        // Resolved in the same pass, before the forget settles, the
+        // predecessor already leaves the forgotten id out.
+        let same_pass = entry(&store, &predecessor);
+        let item = item_json(&predecessor, &resolve(&store, &same_pass, false).unwrap()).unwrap();
+        assert!(ids(&item, "supersedes").is_empty());
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!(sent(&store, &tip), None);
+
         let items = drain(&store);
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(op(&items[0]), "upsert");
         assert_eq!(items[0]["origin_id"], json!(predecessor));
-        assert_eq!(ids(&items[0], "supersedes"), vec![tip.clone()]);
+        assert!(ids(&items[0], "supersedes").is_empty());
         assert_eq!(sent(&store, &tip), None);
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (1, 0));
+    }
+
+    #[test]
+    fn a_held_memory_superseded_then_forgotten_before_the_push_is_forgotten() {
+        let store = enabled_store();
+        let old = ltm(&store, "old");
+        drain(&store);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        forget(&store, &old);
+        assert_eq!(entry(&store, &new).supersedes, vec![old.clone()]);
+
+        let items = drain(&store);
+        assert_eq!(items.len(), 2, "{items:?}");
+        let forget_item = items.iter().find(|i| op(i) == "forget").unwrap();
+        assert_eq!(forget_item["origin_id"], json!(old));
+        let upsert = items.iter().find(|i| op(i) == "upsert").unwrap();
+        assert_eq!(upsert["origin_id"], json!(new));
+        assert!(ids(upsert, "supersedes").is_empty());
+        assert_eq!(sent(&store, &old), None);
+        assert!(sent(&store, &new).is_some_and(|h| !h.is_empty()));
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (1, 0));
+    }
+
+    #[test]
+    fn a_memory_forgotten_while_its_first_upsert_is_in_flight_is_forgotten() {
+        let store = enabled_store();
+        let id = ltm(&store, "text");
+        let p = entry(&store, &id);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "upsert");
+        // The request is in flight; the user forgets the memory.
+        forget(&store, &id);
+        settle(&store, &p, &r, Some(PushStatus::Stored)).unwrap();
+        assert!(sent(&store, &id).is_some_and(|h| !h.is_empty()));
+        let p = entry(&store, &id);
+        assert!(p.forgotten && seq_of(&store, &id).is_some());
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "forget");
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+
+        // Forgotten before its upsert was ever sent: the hub never had it.
+        let unsent = ltm(&store, "unsent");
+        forget(&store, &unsent);
+        let p = entry(&store, &unsent);
+        assert!(p.forgotten);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "nothing");
+        settle(&store, &p, &r, None).unwrap();
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+        // An id with neither a hub_sent row nor an outbox row is not flagged.
+        let quiet = stm(&store, "quiet");
+        drain(&store);
+        note_forgotten(store.conn(), &quiet);
+        assert_eq!(outbox_len(&store), 0);
+    }
+
+    #[test]
+    fn a_forgotten_flag_on_a_live_memory_is_ignored_and_gone_after_settling() {
+        let store = enabled_store();
+        // Never sent: the normal rule sends it.
+        let unsent = ltm(&store, "unsent");
+        // Held and unchanged: the normal rule sends nothing.
+        let held = ltm(&store, "held");
+        let p = entry(&store, &held);
+        let r = resolve(&store, &p, true).unwrap();
+        settle(&store, &p, &r, Some(PushStatus::Stored)).unwrap();
+        // The deletes failed; the notes had already been written.
+        note_forgotten(store.conn(), &unsent);
+        note_forgotten(store.conn(), &held);
+        assert!(entry(&store, &unsent).forgotten && entry(&store, &held).forgotten);
+
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(op(&items[0]), "upsert");
+        assert_eq!(items[0]["origin_id"], json!(unsent));
+        assert_eq!(outbox_len(&store), 0, "the flags went with the rows");
+        // A later, unrelated delete is a withdraw, not a forget.
+        store.delete(&held).unwrap();
+        assert!(!entry(&store, &held).forgotten);
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(op(&items[0]), "withdraw");
+    }
+
+    /// Settling a "nothing" must not drop a tombstone whose entry was marked
+    /// again meanwhile: a forget of that id still has to reach the hub.
+    #[test]
+    fn settling_nothing_keeps_a_tombstone_whose_entry_was_marked_again() {
+        let store = enabled_store();
+        let old = ltm(&store, "old");
+        drain(&store);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        drain(&store);
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        // Marked again; resolves to nothing while the row is still there.
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET status = 'deprecated' WHERE id = ?1",
+                rusqlite::params![old],
+            )
+            .unwrap();
+        let p = entry(&store, &old);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "nothing");
+        forget(&store, &old);
+        settle(&store, &p, &r, None).unwrap();
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "tombstone kept");
+        let items = drain(&store);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(op(&items[0]), "forget");
+        assert_eq!((sent(&store, &old), outbox_len(&store)), (None, 0));
     }
 
     #[test]

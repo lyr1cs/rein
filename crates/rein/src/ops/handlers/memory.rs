@@ -1806,8 +1806,8 @@ mod tests {
     }
 
     /// The forget op flags a memory the hub holds before deleting it, so the
-    /// push sends `forget`; one the hub never had is only marked by the
-    /// delete trigger; and a delete that fails leaves a live row that the
+    /// push sends `forget`; one the hub never had is flagged too but sends
+    /// nothing; and a delete that fails leaves a live row that the
     /// push treats like any other.
     #[test]
     fn forget_flags_a_memory_the_hub_holds_before_deleting_it() {
@@ -1868,8 +1868,8 @@ mod tests {
         runtime
             .forget(ForgetParams { id: unsent.clone() })
             .expect("forget a memory the hub never had");
-        let p = entry(&unsent).expect("marked by the delete trigger");
-        assert!(!p.forgotten);
+        let p = entry(&unsent).expect("its outbox row is still there");
+        assert!(p.forgotten, "its first upsert might have been in flight");
         assert!(matches!(
             resolve(&store, &p, false).expect("resolve"),
             Resolution::Nothing
