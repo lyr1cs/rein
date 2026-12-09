@@ -2054,6 +2054,28 @@ impl SqliteStore {
                                         &candidate_id
                                     ],
                                 );
+                                // The incoming memory is dropped, but who wrote it and
+                                // in which project is kept on the existing one. Nothing
+                                // else of the row changes.
+                                if let Some(existing_mem) = existing.as_ref() {
+                                    let mut keywords = existing_mem.keywords.clone();
+                                    for kw in &memory.keywords {
+                                        if crate::extract::hooks::project::is_provenance_keyword(kw)
+                                            && !keywords.contains(kw)
+                                        {
+                                            keywords.push(kw.clone());
+                                        }
+                                    }
+                                    if keywords.len() != existing_mem.keywords.len() {
+                                        if let Ok(keywords_json) = serde_json::to_string(&keywords)
+                                        {
+                                            let _ = self.conn.execute(
+                                                "UPDATE memories SET keywords = ?1 WHERE id = ?2",
+                                                rusqlite::params![keywords_json, &candidate_id],
+                                            );
+                                        }
+                                    }
+                                }
                                 im_verdict_for_provenance = Some((
                                     candidate_id.clone(),
                                     sim,
@@ -4573,6 +4595,75 @@ enabled = true
             .as_deref()
             .unwrap_or("")
             .contains("synthesized provenance"));
+    }
+
+    #[test]
+    #[serial_test::serial(global_state)]
+    fn ignore_verdict_keeps_incoming_provenance_keywords() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _restore_config = EnvRestore {
+            key: "REIN_CONFIG",
+            value: std::env::var("REIN_CONFIG").ok(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("rein.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[intelligent_merge]
+enabled = true
+"#,
+        )
+        .unwrap();
+        std::env::set_var("REIN_CONFIG", &config_path);
+
+        let _mock = crate::extract::intelligent_merge::test_hook::install(Box::new(
+            |_existing, _incoming| {
+                Some(crate::extract::intelligent_merge::VerdictResult {
+                    verdict: crate::extract::intelligent_merge::InsertionVerdict::Ignore,
+                    synthesized: None,
+                    reasoning: Some("same docker stack note".to_string()),
+                })
+            },
+        ));
+
+        let store = SqliteStore::in_memory().unwrap();
+        let existing_content = "docker compose local development stack keeps api database cache queue search metrics logging stable safe deterministic reusable portable observable maintainable candidate old";
+        let mut existing =
+            test_memory_with_content("docker", "docker setup", existing_content, Importance::High);
+        existing.keywords = vec![
+            "agent:codex".to_string(),
+            "project:github.com/acme/widgets".to_string(),
+        ];
+        let existing_id = store.store_with_dedup(existing, 1.10, 7).unwrap();
+
+        let mut incoming = test_memory_with_content(
+            "docker",
+            "docker setup extra",
+            "docker compose local development stack keeps api database cache queue search metrics logging stable safe deterministic reusable portable observable maintainable candidate new",
+            Importance::High,
+        );
+        incoming.keywords = vec![
+            "agent:claude-code".to_string(),
+            "project:github.com/acme/widgets".to_string(),
+            "rust".to_string(),
+        ];
+        let result_id = store.store_with_dedup(incoming, 1.10, 7).unwrap();
+
+        assert_eq!(result_id, existing_id);
+        let kept = store.get(&existing_id).unwrap();
+        assert_eq!(kept.access_count, 1, "the Ignore verdict was applied");
+        assert!(kept.keywords.iter().any(|k| k == "agent:codex"));
+        assert!(kept.keywords.iter().any(|k| k == "agent:claude-code"));
+        assert_eq!(
+            kept.keywords
+                .iter()
+                .filter(|k| *k == "project:github.com/acme/widgets")
+                .count(),
+            1
+        );
+        assert!(!kept.keywords.iter().any(|k| k == "rust"));
+        assert_eq!(kept.content, existing_content);
     }
 
     #[test]
