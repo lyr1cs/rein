@@ -1577,10 +1577,30 @@ pub fn queue_ingest_session_text(
     queue_ingest_session(config, &session, agent_label, is_subagent, None)
 }
 
+/// Store the session artifact, queue its extraction job, and start the
+/// worker that drains the queue.
+///
 /// `project` is the project keyword value for the queued job
 /// (`extract/hooks/project.rs`); hook callers pass the one detected from the
 /// hook payload, every other caller passes `None`.
 pub fn queue_ingest_session(
+    config: &ReinConfig,
+    session: &SessionIngest,
+    agent_label: Option<&str>,
+    is_subagent: bool,
+    project: Option<String>,
+) -> crate::types::ReinResult<IngestReport> {
+    let report = enqueue_ingest_session(config, session, agent_label, is_subagent, project)?;
+    if report.queued {
+        crate::extract::hooks::queue::spawn_memory_worker(config);
+    }
+    Ok(report)
+}
+
+/// [`queue_ingest_session`] without starting the worker: stores the session
+/// artifact and queues the extraction job. The report has `queued == false`
+/// when the session rendered to nothing and no job was queued.
+pub(crate) fn enqueue_ingest_session(
     config: &ReinConfig,
     session: &SessionIngest,
     agent_label: Option<&str>,
@@ -1671,7 +1691,6 @@ pub fn queue_ingest_session(
         project,
     )
     .map_err(|e| ReinError::Config(format!("{e}")))?;
-    crate::extract::hooks::queue::spawn_memory_worker(config);
 
     Ok(IngestReport {
         queued: true,

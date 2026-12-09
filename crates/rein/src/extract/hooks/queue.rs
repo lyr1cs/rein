@@ -2974,6 +2974,86 @@ mod tests {
         assert_eq!(jobs[1].project, None);
     }
 
+    fn session_with_turn(content: &str) -> crate::types::SessionIngest {
+        crate::types::SessionIngest {
+            schema_version: 1,
+            artifact_kind: "session".to_string(),
+            session_id: Some("s-1".to_string()),
+            title: None,
+            started_at: None,
+            ended_at: None,
+            summary: None,
+            source_agent: None,
+            source_label: None,
+            compact_summary: None,
+            tool_outputs: vec![],
+            turns: vec![crate::types::SessionTurn {
+                role: "assistant".to_string(),
+                content: content.to_string(),
+            }],
+        }
+    }
+
+    fn pending_jobs(config: &ReinConfig) -> Vec<MemoryJob> {
+        std::fs::read_to_string(queue_path(config))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn session_job_keeps_its_project_on_disk() {
+        let (config, _tmp) = isolated_config();
+        let session = session_with_turn("The staging deploy job needs the VPN to be up first.");
+        let report = crate::ops::enqueue_ingest_session(
+            &config,
+            &session,
+            Some("codex"),
+            false,
+            Some(TEST_PROJECT.to_string()),
+        )
+        .unwrap();
+        assert!(report.queued);
+        let jobs = pending_jobs(&config);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].project.as_deref(), Some(TEST_PROJECT));
+        assert!(matches!(jobs[0].mode, MemoryJobMode::Full));
+        assert_eq!(jobs[0].agent_label, "codex");
+        assert_eq!(jobs[0].artifact_id, report.artifact_id);
+    }
+
+    #[test]
+    fn session_job_without_a_project_has_none() {
+        let (config, _tmp) = isolated_config();
+        let session = session_with_turn("Rotating the database credentials takes two steps.");
+        let report =
+            crate::ops::enqueue_ingest_session(&config, &session, Some("codex"), false, None)
+                .unwrap();
+        assert!(report.queued);
+        let jobs = pending_jobs(&config);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].project, None);
+    }
+
+    #[test]
+    fn an_empty_session_queues_nothing() {
+        let (config, _tmp) = isolated_config();
+        let mut session = session_with_turn("unused");
+        session.session_id = None;
+        session.turns.clear();
+        let report = crate::ops::enqueue_ingest_session(
+            &config,
+            &session,
+            Some("codex"),
+            false,
+            Some(TEST_PROJECT.to_string()),
+        )
+        .unwrap();
+        assert!(!report.queued);
+        assert!(pending_jobs(&config).is_empty());
+    }
+
     #[test]
     fn pending_extension_takes_a_known_project_and_keeps_one_otherwise() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
