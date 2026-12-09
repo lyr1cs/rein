@@ -35,8 +35,9 @@ pub struct MemoryJob {
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub created_at: String,
     /// Project the hook fired in (`extract/hooks/project.rs`). Absent on jobs
-    /// queued before v1.6.0 and on jobs with no known project.
-    #[serde(default)]
+    /// queued before v1.6.0 and on jobs with no known project. A value that
+    /// is not a string reads as absent.
+    #[serde(default, deserialize_with = "lenient_project")]
     pub project: Option<String>,
     /// Who the memories of this job are recorded for: exactly these entries,
     /// so an empty list records nobody. Every job this build queues has a
@@ -50,16 +51,59 @@ pub struct MemoryJob {
     /// queued hook, ingest and proxy jobs alike: `agent_label` and `project`
     /// are then recorded with origin `claimed` (`job_contributors`).
     /// `agent_label` stays the `agent:` search keyword either way.
-    #[serde(default)]
+    /// Reading is lenient (`lenient_contributors`): a value that is not a
+    /// list reads as absent and an unreadable entry is left out.
+    #[serde(default, deserialize_with = "lenient_contributors")]
     pub provenance: Option<Vec<crate::store::provenance::Provenance>>,
-    /// Whether one of rein's own hook entry points supplied the text this
-    /// job holds now. Every job this build queues or rewrites says
-    /// `Some(true)` or `Some(false)`. Absent on a line an older build wrote:
+    /// Whether the event that queued this job, or the last event whose text
+    /// replaced the job's text, came from one of rein's own hook entry
+    /// points. Every job this build queues says `Some(true)` or
+    /// `Some(false)`, and an older line that takes a contributor without a
+    /// text change is rewritten with `Some(false)`. Only its presence is
+    /// read; no decision depends on its value. Absent on a line an older
+    /// build wrote:
     /// without a `provenance` list that is rein 1.5.x; with one it is an
     /// earlier v1.6.0 development build, whose `hook` and `local` entries
-    /// are not relied on (`job_contributors`).
-    #[serde(default)]
+    /// are not relied on (`job_contributors`). A value that is not a boolean
+    /// reads as absent.
+    #[serde(default, deserialize_with = "lenient_flag")]
     pub hook_captured: Option<bool>,
+}
+
+/// Read `provenance` without ever failing the queue line: a JSON list gives
+/// its readable entries (one that is not a contributor object is left out),
+/// anything else reads as an absent field.
+fn lenient_contributors<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<crate::store::provenance::Provenance>>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(entries) => Some(
+            entries
+                .into_iter()
+                .filter_map(|entry| serde_json::from_value(entry).ok())
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+/// Read `project` without ever failing the queue line: anything but a JSON
+/// string reads as an absent field.
+fn lenient_project<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(project) => Some(project),
+        _ => None,
+    })
+}
+
+/// Read `hook_captured` without ever failing the queue line: anything but a
+/// JSON boolean reads as an absent field.
+fn lenient_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool())
 }
 
 /// Label the ingest op queues a job under when the caller named no agent.
@@ -763,15 +807,26 @@ fn try_replace_pending_extension(
 
 /// Replace the queue file with `lines`. Caller holds the queue advisory lock.
 fn rewrite_queue_lines(path: &std::path::Path, lines: &[String]) -> anyhow::Result<()> {
+    rewrite_queue_lines_with(path, lines, std::fs::File::sync_all)
+}
+
+/// [`rewrite_queue_lines`] with the step that flushes the temporary file to
+/// disk passed in.
+fn rewrite_queue_lines_with(
+    path: &std::path::Path,
+    lines: &[String],
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
     // Atomic rewrite (tmp + rename), mirroring save_recent_events.
     let tmp = path.with_extension("tmp-replace");
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all((lines.join("\n") + "\n").as_bytes())?;
-        // Durable before it takes the queue file's place, like the drain
-        // write-back.
-        file.sync_all()?;
+        // Flushed before it takes the queue file's place when the platform
+        // allows. A flush that fails is not an error: the lines are written
+        // and the rename below is what replaces the queue.
+        let _ = sync(&file);
     }
     // codex R13 P2: the rename replaces the destination INODE — carry the
     // existing queue file's permissions onto the tmp so a restrictive mode
@@ -4345,6 +4400,232 @@ mod tests {
         assert!(job_contributors(&job).iter().all(|who| who.is_empty()));
         persist_full_job(&config, &job, docker_result()).unwrap();
         assert_eq!(all_contributors(&config), Vec::new());
+
+        // With a project on the line, the project alone is recorded.
+        let (config, _tmp) = isolated_config();
+        let mut job = old_format_job(MemoryJobMode::Full, Some(TEST_PROJECT));
+        job.agent_label = MANUAL_INGEST_LABEL.to_string();
+        persist_full_job(&config, &job, docker_result()).unwrap();
+        assert_eq!(
+            all_contributors(&config),
+            vec![triple("", TEST_PROJECT, "claimed")]
+        );
+    }
+
+    /// A value of the wrong type in `provenance` or `hook_captured` must not
+    /// make the line unreadable: the job would never be extracted and would
+    /// no longer cover or absorb later events.
+    #[test]
+    fn a_line_with_an_odd_provenance_or_capture_flag_is_still_a_job() {
+        use serde_json::json;
+        let codex_claimed = vec![triple("codex", TEST_PROJECT, "claimed")];
+        let hook_entry = json!([{"agent": "codex", "project": TEST_PROJECT, "origin": "hook"}]);
+        let cases: Vec<(&str, serde_json::Value, serde_json::Value, Vec<_>)> = vec![
+            // A `provenance` that is not a list reads as absent: the line's
+            // label and project, as `claimed`.
+            ("null list", json!(null), json!(true), codex_claimed.clone()),
+            ("number list", json!(5), json!(true), codex_claimed.clone()),
+            (
+                "object list",
+                json!({"agent": "x"}),
+                json!(true),
+                codex_claimed.clone(),
+            ),
+            (
+                "string list",
+                json!("hook"),
+                json!(false),
+                codex_claimed.clone(),
+            ),
+            // A flag that is not a boolean reads as absent, so the list is
+            // the list of an earlier build.
+            (
+                "null flag",
+                hook_entry.clone(),
+                json!(null),
+                codex_claimed.clone(),
+            ),
+            (
+                "number flag",
+                hook_entry.clone(),
+                json!(1),
+                codex_claimed.clone(),
+            ),
+            (
+                "string flag",
+                hook_entry.clone(),
+                json!("true"),
+                codex_claimed.clone(),
+            ),
+            (
+                "object flag",
+                hook_entry.clone(),
+                json!({}),
+                codex_claimed.clone(),
+            ),
+            // An origin that is not a string is `claimed`.
+            (
+                "number origin",
+                json!([{"agent": "codex", "project": TEST_PROJECT, "origin": 7}]),
+                json!(true),
+                codex_claimed.clone(),
+            ),
+            (
+                "null origin",
+                json!([{"agent": "codex", "project": TEST_PROJECT, "origin": null}]),
+                json!(true),
+                codex_claimed.clone(),
+            ),
+            // An entry that is not readable is dropped; the others stay.
+            (
+                "odd entries",
+                json!([5, null, {"agent": 5, "origin": "hook"},
+                       {"agent": "gemini", "project": null, "origin": "hook"}]),
+                json!(true),
+                vec![triple("gemini", "", "hook")],
+            ),
+            (
+                "only odd entries",
+                json!(["x", {"project": []}]),
+                json!(true),
+                vec![],
+            ),
+        ];
+        for (name, list, flag, recorded) in cases {
+            let mut value =
+                serde_json::to_value(project_job(MemoryJobMode::Quick, Some(TEST_PROJECT)))
+                    .unwrap();
+            value["text"] = json!(PENDING_TEXT);
+            value["provenance"] = list;
+            value["hook_captured"] = flag;
+            let line = value.to_string();
+            let job: MemoryJob =
+                serde_json::from_str(&line).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+            // It records what can be read.
+            let (config, _tmp) = isolated_config();
+            persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+            assert_eq!(all_contributors(&config), recorded, "{name}");
+
+            // It still covers a similar event, whose sender joins it.
+            let (config, _tmp) = isolated_config();
+            let path = queue_path(&config);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            assert_eq!(
+                enqueue_event(&config, "claude-code", Some(OTHER_PROJECT), SIMILAR_TEXT),
+                EnqueueOutcome::CoveredByPending,
+                "{name}"
+            );
+            let covered = only_pending_job(&config);
+            assert_eq!(covered.text, PENDING_TEXT, "{name}");
+            let mut expected = recorded.clone();
+            expected.push(triple("claude-code", OTHER_PROJECT, "claimed"));
+            expected.sort();
+            assert_eq!(job_triples(&covered), expected, "{name}");
+
+            // It is still replaced by a longer snapshot of its text.
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            let longer = format!("{PENDING_TEXT} And one more turn.");
+            let outcome = try_replace_pending_extension(
+                &path,
+                "codex",
+                "hook_post",
+                &longer,
+                &MemoryJobMode::Quick,
+                &None,
+                &None,
+                IncomingEvent {
+                    contributors: &[super::super::persist::hook_provenance(
+                        "codex",
+                        Some(OTHER_PROJECT),
+                    )],
+                    hook_captured: true,
+                    text: &longer,
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, Some(EnqueueOutcome::Replaced), "{name}");
+            let replaced = only_pending_job(&config);
+            assert_eq!(replaced.text, longer, "{name}");
+            let mut expected: Vec<_> = recorded
+                .iter()
+                .map(|(agent, project, origin)| {
+                    let origin = if origin == "hook" { "claimed" } else { origin };
+                    triple(agent, project, origin)
+                })
+                .collect();
+            expected.push(triple("codex", OTHER_PROJECT, "hook"));
+            expected.sort();
+            assert_eq!(job_triples(&replaced), expected, "{name}");
+        }
+
+        // A `project` that is not a string reads as no project.
+        let mut value = serde_json::to_value(old_format_job(MemoryJobMode::Quick, None)).unwrap();
+        for odd in [json!(7), json!({"id": "x"}), json!(["a"]), json!(false)] {
+            value["project"] = odd.clone();
+            let job: MemoryJob = serde_json::from_str(&value.to_string())
+                .unwrap_or_else(|e| panic!("project {odd}: {e}"));
+            assert_eq!(job.project, None, "project {odd}");
+            assert_eq!(job_triples(&job), vec![triple("codex", "", "claimed")]);
+        }
+
+        // The fallback label of an ingest names nobody, also on such a line.
+        let mut value = serde_json::to_value(project_job(MemoryJobMode::Quick, None)).unwrap();
+        value["agent_label"] = json!(MANUAL_INGEST_LABEL);
+        value["provenance"] = json!(17);
+        let job: MemoryJob = serde_json::from_str(&value.to_string()).unwrap();
+        let (config, _tmp) = isolated_config();
+        persist_quick_job(&config, &job, vec![docker_item()]).unwrap();
+        assert_eq!(all_contributors(&config), Vec::new());
+    }
+
+    /// Flushing the rewritten queue file is best-effort: a failed flush
+    /// leaves the rewrite, and with it the enqueue, successful.
+    #[test]
+    fn a_failed_flush_does_not_fail_the_queue_rewrite() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("memory_queue");
+        std::fs::write(&path, "old\n").unwrap();
+        let lines = vec!["new-1".to_string(), "new-2".to_string()];
+        rewrite_queue_lines_with(&path, &lines, |_| {
+            Err(std::io::Error::other("flush refused"))
+        })
+        .expect("the rewrite succeeds without the flush");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new-1\nnew-2\n");
+        assert!(!path.with_extension("tmp-replace").exists());
+    }
+
+    /// When the rewrite itself cannot be done, the extension replace
+    /// reports the error, as it did before contributors existed, and the
+    /// queue is intact.
+    #[test]
+    fn a_failed_rewrite_fails_the_extension_replace() {
+        let (config, _tmp) = isolated_config();
+        let (base, extended) = growing_text();
+        assert_eq!(
+            enqueue_full_hook_event(&config, "codex", Some(TEST_PROJECT), &base),
+            EnqueueOutcome::Enqueued
+        );
+        let before = std::fs::read_to_string(queue_path(&config)).unwrap();
+        std::fs::create_dir(queue_path(&config).with_extension("tmp-replace")).unwrap();
+        let result = queue_memory_job(
+            &config,
+            MemoryJobMode::Full,
+            "hook_stop",
+            "source:main-agent",
+            "codex".to_string(),
+            false,
+            95,
+            None,
+            extended,
+            Some(TEST_PROJECT.to_string()),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(queue_path(&config)).unwrap(),
+            before
+        );
     }
 
     /// The proxy relays traffic of clients the server process knows nothing

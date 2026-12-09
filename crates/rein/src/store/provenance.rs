@@ -26,8 +26,9 @@ const LABEL_TRIM_CHARS_SQL: &str = "char(9,10,11,12,13,32)";
 ///
 /// Trim, cut at the first `@` (a per-run subagent id such as
 /// `codex:default@019f63b6` becomes `codex:default`), trim again, ASCII
-/// lowercase, then cap at 64 characters. `None` when nothing is left or the
-/// label is `unknown-agent`.
+/// lowercase, cap at 64 characters, then trim once more (the cap can end on
+/// whitespace). `None` when nothing is left or the result is
+/// `unknown-agent`. Collapsing a collapsed label returns it unchanged.
 ///
 /// Lowercasing is ASCII-only on purpose: it must agree with SQLite's
 /// `lower()`, which the migration backfill uses (see
@@ -39,10 +40,12 @@ pub fn collapse_agent_label(label: &str) -> Option<String> {
         None => trimmed,
     };
     let lowered = cut.trim_matches(LABEL_TRIM_CHARS).to_ascii_lowercase();
-    if lowered.is_empty() || lowered == UNKNOWN_AGENT_LABEL {
+    let capped: String = lowered.chars().take(AGENT_LABEL_MAX_CHARS).collect();
+    let collapsed = capped.trim_matches(LABEL_TRIM_CHARS);
+    if collapsed.is_empty() || collapsed == UNKNOWN_AGENT_LABEL {
         return None;
     }
-    Some(lowered.chars().take(AGENT_LABEL_MAX_CHARS).collect())
+    Some(collapsed.to_string())
 }
 
 /// SQL expression equivalent to [`collapse_agent_label`] applied to the SQL
@@ -58,9 +61,10 @@ pub(crate) fn collapse_agent_label_sql(expr: &str) -> String {
          THEN substr({trimmed}, 1, instr({trimmed}, '@') - 1) ELSE {trimmed} END"
     );
     let lowered = format!("lower(trim({cut}, {ws}))");
+    let collapsed = format!("trim(substr({lowered}, 1, {AGENT_LABEL_MAX_CHARS}), {ws})");
     format!(
-        "CASE WHEN {lowered} = '' OR {lowered} = '{UNKNOWN_AGENT_LABEL}' THEN NULL \
-         ELSE substr({lowered}, 1, {AGENT_LABEL_MAX_CHARS}) END"
+        "CASE WHEN {collapsed} = '' OR {collapsed} = '{UNKNOWN_AGENT_LABEL}' THEN NULL \
+         ELSE {collapsed} END"
     )
 }
 
@@ -68,9 +72,9 @@ pub(crate) fn collapse_agent_label_sql(expr: &str) -> String {
 /// trust its agent and project.
 ///
 /// Serialized as its [`ProvenanceOrigin::as_str`] value. Reading accepts any
-/// string: one this build does not know becomes [`ProvenanceOrigin::Claimed`],
-/// the least trusted kind, so a single unexpected entry cannot make a whole
-/// queued job unreadable.
+/// JSON value: a string this build does not know, and anything that is not
+/// a string, becomes [`ProvenanceOrigin::Claimed`], the least trusted kind,
+/// so a single unexpected entry cannot make a whole queued job unreadable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProvenanceOrigin {
@@ -92,8 +96,11 @@ pub enum ProvenanceOrigin {
 
 impl<'de> serde::Deserialize<'de> for ProvenanceOrigin {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Ok(Self::parse(&value).unwrap_or(Self::Claimed))
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(value
+            .as_str()
+            .and_then(Self::parse)
+            .unwrap_or(Self::Claimed))
     }
 }
 
@@ -347,6 +354,32 @@ mod tests {
                     .unwrap();
             assert_eq!(parsed.origin, origin, "origin {text:?}");
         }
+    }
+
+    /// A queue line with an origin of another JSON type must stay readable.
+    #[test]
+    fn an_origin_that_is_not_a_string_deserializes_as_claimed() {
+        use serde_json::json;
+        for value in [
+            json!(null),
+            json!(7),
+            json!(1.5),
+            json!(true),
+            json!(["hook"]),
+            json!({"origin": "hook"}),
+        ] {
+            let parsed: Provenance =
+                serde_json::from_value(json!({ "agent": "codex", "origin": value }))
+                    .unwrap_or_else(|e| panic!("origin {value}: {e}"));
+            assert_eq!(
+                parsed,
+                who_from(Some("codex"), None, ProvenanceOrigin::Claimed),
+                "origin {value}"
+            );
+        }
+        let parsed: Provenance =
+            serde_json::from_str(r#"{"agent":"codex","origin":"local"}"#).unwrap();
+        assert_eq!(parsed.origin, ProvenanceOrigin::Local);
     }
 
     #[test]
@@ -627,7 +660,17 @@ mod tests {
         let store = SqliteStore::in_memory().unwrap();
         let long = "Long-Label-".repeat(10);
         let long_multibyte = "é".repeat(70);
+        // Whitespace where the 64-character cut falls.
+        let space_at_cut = format!("{} tail", "a".repeat(63));
+        let spaces_before_cut = format!("{}\t \n tail", "B".repeat(60));
+        let multibyte_space_at_cut = format!("{} é", "é".repeat(63));
+        // Only the cut and the trim after it leave the unknown label.
+        let unknown_after_cut = format!("unknown-agent{}x", " ".repeat(51));
         let labels: Vec<&str> = vec![
+            &space_at_cut,
+            &spaces_before_cut,
+            &multibyte_space_at_cut,
+            &unknown_after_cut,
             "",
             " ",
             "\t\n",
@@ -664,7 +707,31 @@ mod tests {
                 collapse_agent_label(label),
                 "label {label:?} collapses differently in SQL and Rust"
             );
+            // Collapsing a collapsed label changes nothing, in both forms.
+            let once = collapse_agent_label(label);
+            if let Some(once) = &once {
+                assert_eq!(
+                    collapse_agent_label(once).as_ref(),
+                    Some(once),
+                    "label {label:?} is not stable under a second collapse"
+                );
+                let again_sql: Option<String> = store
+                    .conn
+                    .query_row(&sql, rusqlite::params![once], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(again_sql.as_ref(), Some(once), "label {label:?} in SQL");
+            }
         }
+        assert_eq!(collapse_agent_label(&space_at_cut), Some("a".repeat(63)));
+        assert_eq!(
+            collapse_agent_label(&spaces_before_cut),
+            Some("b".repeat(60))
+        );
+        assert_eq!(
+            collapse_agent_label(&multibyte_space_at_cut),
+            Some("é".repeat(63))
+        );
+        assert_eq!(collapse_agent_label(&unknown_after_cut), None);
         // Spot checks so agreement cannot hide two equally wrong answers.
         assert_eq!(
             collapse_agent_label("\r\n codex:default @run").as_deref(),
