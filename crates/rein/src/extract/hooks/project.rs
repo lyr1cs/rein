@@ -1,12 +1,9 @@
 //! Which project a memory belongs to, derived from the git checkout a hook
-//! or command ran in. Stored as a `project:<id>` keyword next to the
-//! existing `agent:<label>` keyword.
+//! or command ran in. The id is recorded in `memory_provenance`
+//! (`store/provenance.rs`), never as a keyword.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-
-pub const AGENT_KEYWORD_PREFIX: &str = "agent:";
-pub const PROJECT_KEYWORD_PREFIX: &str = "project:";
 
 const MAX_PROJECT_CHARS: usize = 120;
 const MAX_ANCESTOR_DEPTH: usize = 40;
@@ -14,29 +11,6 @@ const MAX_ANCESTOR_DEPTH: usize = 40;
 /// treated as unreadable.
 const MAX_POINTER_BYTES: u64 = 64 * 1024;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-
-/// True for the keywords that say who wrote a memory and where.
-pub fn is_provenance_keyword(keyword: &str) -> bool {
-    keyword.starts_with(AGENT_KEYWORD_PREFIX) || keyword.starts_with(PROJECT_KEYWORD_PREFIX)
-}
-
-pub fn project_keyword(project: &str) -> String {
-    format!("{PROJECT_KEYWORD_PREFIX}{project}")
-}
-
-/// Append the project keyword unless it is blank or already present.
-pub fn push_project_keyword(keywords: &mut Vec<String>, project: Option<&str>) {
-    let Some(project) = project.map(str::trim) else {
-        return;
-    };
-    if project.is_empty() {
-        return;
-    }
-    let keyword = project_keyword(project);
-    if !keywords.iter().any(|k| k == &keyword) {
-        keywords.push(keyword);
-    }
-}
 
 fn sanitize(raw: &str) -> Option<String> {
     let lowered = raw.trim().trim_matches('/').to_lowercase();
@@ -456,29 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn push_project_keyword_adds_once() {
-        let mut keywords = vec!["agent:codex".to_string()];
-        push_project_keyword(&mut keywords, Some("github.com/acme/widgets"));
-        push_project_keyword(&mut keywords, Some("github.com/acme/widgets"));
-        push_project_keyword(&mut keywords, None);
-        assert_eq!(
-            keywords,
-            vec![
-                "agent:codex".to_string(),
-                "project:github.com/acme/widgets".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn is_provenance_keyword_matches_agent_and_project_only() {
-        assert!(is_provenance_keyword("agent:claude-code"));
-        assert!(is_provenance_keyword("project:github.com/acme/widgets"));
-        assert!(!is_provenance_keyword("source:subagent"));
-        assert!(!is_provenance_keyword("rust"));
-    }
-
-    #[test]
     fn a_slash_before_the_at_sign_is_refused() {
         for url in [
             "https://user:pa/ss@github.com/acme/widgets.git",
@@ -822,21 +773,5 @@ mod tests {
         config.push_str(&"# padding\n".repeat(110_000));
         std::fs::write(repo.join(".git/config"), config).unwrap();
         assert_eq!(detect_under(dir.path(), &repo).as_deref(), Some("big-one"));
-    }
-
-    #[test]
-    fn push_project_keyword_ignores_blank_projects() {
-        let mut keywords = vec!["agent:codex".to_string()];
-        push_project_keyword(&mut keywords, Some(""));
-        push_project_keyword(&mut keywords, Some("   "));
-        assert_eq!(keywords, vec!["agent:codex".to_string()]);
-    }
-
-    #[test]
-    fn push_project_keyword_trims_the_project() {
-        let mut keywords = Vec::new();
-        push_project_keyword(&mut keywords, Some(" x "));
-        push_project_keyword(&mut keywords, Some("x"));
-        assert_eq!(keywords, vec!["project:x".to_string()]);
     }
 }

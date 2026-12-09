@@ -1080,6 +1080,23 @@ impl SqliteStore {
             );
         }
 
+        // The replacement's id is fixed here, not left to `store()` (which
+        // mints one only for an empty id), because everything below that is
+        // re-attached to the replacement needs it.
+        let mut replacement = replacement;
+        if replacement.id.is_empty() {
+            replacement.id = ulid::Ulid::new().to_string();
+        }
+        let replacement_id = replacement.id.clone();
+
+        // Contributors of the sources become contributors of the
+        // replacement. `memory_provenance` has no foreign key, so the rows
+        // can be written before the replacement row exists; they must be,
+        // because the delete trigger removes each source's rows below.
+        for id in memory_ids {
+            self.copy_provenance(id, &replacement_id)?;
+        }
+
         // Delete only the specified IDs. For each id, scrub it out of related_ids
         // and episodes.memory_ids BEFORE the DELETE so we don't leave dangling refs.
         // Concepts.source_memory_ids are handled by the migration pass below (old_id
@@ -1128,11 +1145,9 @@ impl SqliteStore {
         // Insert replacement. Its `related_ids` were built from the sources
         // just deleted; drop those so the new canonical carries no dangling
         // references.
-        let mut replacement = replacement;
         replacement
             .related_ids
             .retain(|related| !memory_ids.contains(related));
-        let replacement_id = replacement.id.clone();
         self.store(replacement)?;
 
         for mut evidence in inherited_evidence {

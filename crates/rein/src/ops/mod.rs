@@ -508,17 +508,26 @@ struct ConflictMarker {
 /// Store a memory with full post-processing (shared by CLI and MCP paths).
 /// Runs: store_with_dedup → conflict marking → auto concept discovery → auto_link
 /// → activate_related_concepts → apply_evolution.
+///
+/// `who` is the contributor as the server knows it; it is recorded on the
+/// memory the write resolves to and is never taken from `memory.keywords`.
 pub fn store_memory(
     store: &crate::store::SqliteStore,
     config: &ReinConfig,
     memory: Memory,
+    who: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<String> {
     let original_id = memory.id.clone();
     // Resolve the hard-effective global threshold. `store_with_dedup`
     // resolves each candidate cluster through the same static floor; this is
     // the coarse pre-filter default.
     let dedup_sim = effective_dedup_threshold(store, config);
-    let id = store.store_with_dedup(memory, dedup_sim, config.search.dedup_time_window_days)?;
+    let id = store.store_with_dedup_from(
+        memory,
+        dedup_sim,
+        config.search.dedup_time_window_days,
+        who,
+    )?;
     let stored_memory = store.get(&id)?;
 
     if let Some(marker) = detect_conflict_marker(store, &stored_memory)? {
@@ -2962,7 +2971,13 @@ mod tests {
             "Storage model update: we no longer use append-only logs and switched to a B-tree index.",
             "Storage model update: we no longer use append-only logs and switched to a B-tree index.",
         );
-        let id = store_memory(&store, &config, memory).unwrap();
+        let id = store_memory(
+            &store,
+            &config,
+            memory,
+            &crate::store::provenance::Provenance::default(),
+        )
+        .unwrap();
         let stored = store.get(&id).unwrap();
 
         assert!(

@@ -2895,8 +2895,9 @@ mod tests {
         }
     }
 
-    /// Keyword lists of every memory in the config's database.
-    fn stored_keywords(config: &ReinConfig) -> Vec<Vec<String>> {
+    /// The one stored memory carries the job's agent and project as a
+    /// provenance row, the `agent:` search keyword, and no `project:` keyword.
+    fn assert_single_memory_has_project(config: &ReinConfig, project: Option<&str>) {
         use crate::types::traits::MemoryStore;
         let store = config.open_store().unwrap();
         let ids: Vec<String> = {
@@ -2904,20 +2905,14 @@ mod tests {
             let rows = stmt.query_map([], |r| r.get(0)).unwrap();
             rows.map(|r| r.unwrap()).collect()
         };
-        ids.iter()
-            .map(|id| store.get(id).unwrap().keywords)
-            .collect()
-    }
-
-    fn assert_single_memory_has_project(config: &ReinConfig, project: Option<&str>) {
-        let all = stored_keywords(config);
-        assert_eq!(all.len(), 1);
-        assert!(all[0].iter().any(|k| k == "agent:codex"));
-        let projects: Vec<&str> = all[0]
-            .iter()
-            .filter_map(|k| k.strip_prefix("project:"))
-            .collect();
-        assert_eq!(projects, project.into_iter().collect::<Vec<_>>());
+        assert_eq!(ids.len(), 1);
+        let keywords = store.get(&ids[0]).unwrap().keywords;
+        assert!(keywords.iter().any(|k| k == "agent:codex"));
+        assert!(!keywords.iter().any(|k| k.starts_with("project:")));
+        let rows = store.provenance_for(&ids[0]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].agent, "codex");
+        assert_eq!(rows[0].project, project.unwrap_or(""));
     }
 
     #[test]

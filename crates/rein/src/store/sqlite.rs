@@ -1941,11 +1941,33 @@ impl SqliteStore {
     /// - If a similar memory exists within the time window, merges content into it.
     /// - If a similar memory exists but is older, supersedes it with the new memory.
     /// - Otherwise, creates a new memory.
+    ///
+    /// Records no contributor; server paths that know who is writing use
+    /// [`Self::store_with_dedup_from`].
     pub fn store_with_dedup(
+        &self,
+        memory: Memory,
+        similarity_threshold: f32,
+        time_window_days: i64,
+    ) -> ReinResult<String> {
+        self.store_with_dedup_from(
+            memory,
+            similarity_threshold,
+            time_window_days,
+            &crate::store::provenance::Provenance::default(),
+        )
+    }
+
+    /// [`Self::store_with_dedup`], recording `who` as a contributor of the
+    /// memory the write resolved to: the new row, or the existing row it was
+    /// merged into, ignored in favour of, or that superseded others. The
+    /// record is written in the same transaction as the write itself.
+    pub fn store_with_dedup_from(
         &self,
         mut memory: Memory,
         similarity_threshold: f32,
         time_window_days: i64,
+        who: &crate::store::provenance::Provenance,
     ) -> ReinResult<String> {
         // Normalize topic to prevent fragmentation (case, hyphen, underscore variants)
         memory.topic = crate::ops::normalize_topic_name(&memory.topic);
@@ -2054,28 +2076,6 @@ impl SqliteStore {
                                         &candidate_id
                                     ],
                                 );
-                                // The incoming memory is dropped, but who wrote it and
-                                // in which project is kept on the existing one. Nothing
-                                // else of the row changes.
-                                if let Some(existing_mem) = existing.as_ref() {
-                                    let mut keywords = existing_mem.keywords.clone();
-                                    for kw in &memory.keywords {
-                                        if crate::extract::hooks::project::is_provenance_keyword(kw)
-                                            && !keywords.contains(kw)
-                                        {
-                                            keywords.push(kw.clone());
-                                        }
-                                    }
-                                    if keywords.len() != existing_mem.keywords.len() {
-                                        if let Ok(keywords_json) = serde_json::to_string(&keywords)
-                                        {
-                                            let _ = self.conn.execute(
-                                                "UPDATE memories SET keywords = ?1 WHERE id = ?2",
-                                                rusqlite::params![keywords_json, &candidate_id],
-                                            );
-                                        }
-                                    }
-                                }
                                 im_verdict_for_provenance = Some((
                                     candidate_id.clone(),
                                     sim,
@@ -2277,6 +2277,14 @@ impl SqliteStore {
 
             Ok(result_id)
         })();
+
+        // Whatever the write resolved to — including the early returns
+        // above — the contributor is recorded on that memory, still inside
+        // the transaction. A failure here rolls the write back with it.
+        let decision = decision.and_then(|result_id| {
+            self.record_provenance(&result_id, who)?;
+            Ok(result_id)
+        });
 
         match decision {
             Ok(result) => {
@@ -3145,6 +3153,10 @@ impl SqliteStore {
                 "UPDATE memory_canonical_state SET canonical_id = ?1 WHERE canonical_id = ?2",
                 rusqlite::params![canonical_id, old_id],
             )?;
+            // Whoever contributed to the superseded row contributed to the
+            // memory that now stands for it. The old row keeps its own rows
+            // until it is deleted.
+            self.copy_provenance(old_id, &canonical_id)?;
             Ok(())
         })();
         match result {
@@ -4599,7 +4611,7 @@ enabled = true
 
     #[test]
     #[serial_test::serial(global_state)]
-    fn ignore_verdict_keeps_incoming_provenance_keywords() {
+    fn ignore_verdict_records_the_incoming_contributor() {
         let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let _restore_config = EnvRestore {
             key: "REIN_CONFIG",
@@ -4631,11 +4643,16 @@ enabled = true
         let existing_content = "docker compose local development stack keeps api database cache queue search metrics logging stable safe deterministic reusable portable observable maintainable candidate old";
         let mut existing =
             test_memory_with_content("docker", "docker setup", existing_content, Importance::High);
-        existing.keywords = vec![
-            "agent:codex".to_string(),
-            "project:github.com/acme/widgets".to_string(),
-        ];
-        let existing_id = store.store_with_dedup(existing, 1.10, 7).unwrap();
+        existing.keywords = vec!["agent:codex".to_string(), "docker".to_string()];
+        let existing_keywords = existing.keywords.clone();
+        let existing_id = store
+            .store_with_dedup_from(
+                existing,
+                1.10,
+                7,
+                &who("codex", Some("github.com/acme/widgets")),
+            )
+            .unwrap();
 
         let mut incoming = test_memory_with_content(
             "docker",
@@ -4643,27 +4660,99 @@ enabled = true
             "docker compose local development stack keeps api database cache queue search metrics logging stable safe deterministic reusable portable observable maintainable candidate new",
             Importance::High,
         );
-        incoming.keywords = vec![
-            "agent:claude-code".to_string(),
-            "project:github.com/acme/widgets".to_string(),
-            "rust".to_string(),
-        ];
-        let result_id = store.store_with_dedup(incoming, 1.10, 7).unwrap();
+        incoming.keywords = vec!["agent:claude-code".to_string(), "rust".to_string()];
+        let result_id = store
+            .store_with_dedup_from(
+                incoming,
+                1.10,
+                7,
+                &who("claude-code", Some("github.com/acme/widgets")),
+            )
+            .unwrap();
 
         assert_eq!(result_id, existing_id);
         let kept = store.get(&existing_id).unwrap();
         assert_eq!(kept.access_count, 1, "the Ignore verdict was applied");
-        assert!(kept.keywords.iter().any(|k| k == "agent:codex"));
-        assert!(kept.keywords.iter().any(|k| k == "agent:claude-code"));
         assert_eq!(
-            kept.keywords
-                .iter()
-                .filter(|k| *k == "project:github.com/acme/widgets")
-                .count(),
-            1
+            contributors(&store, &existing_id),
+            vec![
+                pair("claude-code", "github.com/acme/widgets"),
+                pair("codex", "github.com/acme/widgets")
+            ]
         );
-        assert!(!kept.keywords.iter().any(|k| k == "rust"));
+        // Nothing of the dropped memory reaches the surviving row.
+        assert_eq!(kept.keywords, existing_keywords);
         assert_eq!(kept.content, existing_content);
+    }
+
+    #[test]
+    fn new_memory_records_its_contributor() {
+        let store = SqliteStore::in_memory().unwrap();
+        let memory = test_memory_with_content(
+            "rust",
+            "ownership rules",
+            "Rust ownership rules are fundamental to memory safety",
+            Importance::High,
+        );
+        let id = store
+            .store_with_dedup_from(memory, 0.85, 7, &who("codex", Some("github.com/acme/app")))
+            .unwrap();
+        assert_eq!(
+            contributors(&store, &id),
+            vec![pair("codex", "github.com/acme/app")]
+        );
+        assert!(store.get(&id).unwrap().keywords.is_empty());
+
+        // The plain entry point records nobody.
+        let other = test_memory_with_content(
+            "rust",
+            "async programming",
+            "Async programming in Rust uses futures and tokio runtime",
+            Importance::Medium,
+        );
+        let other_id = store.store_with_dedup(other, 0.85, 7).unwrap();
+        assert_ne!(other_id, id);
+        assert!(store.provenance_for(&other_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mechanical_merge_records_the_second_contributor() {
+        let store = SqliteStore::in_memory().unwrap();
+        let first = test_memory_with_content(
+            "rust",
+            "ownership rules",
+            "Rust ownership rules are fundamental to memory safety in systems programming",
+            Importance::High,
+        );
+        let first_id = store
+            .store_with_dedup_from(first, 0.85, 7, &who("codex", Some("github.com/acme/app")))
+            .unwrap();
+        let second = test_memory_with_content(
+            "rust",
+            "ownership rules updated",
+            "Rust ownership rules are fundamental to memory safety in Rust systems programming",
+            Importance::High,
+        );
+        let second_id = store
+            .store_with_dedup_from(
+                second,
+                0.85,
+                7,
+                &who("claude-code", Some("github.com/acme/lib")),
+            )
+            .unwrap();
+
+        assert_eq!(
+            second_id, first_id,
+            "the second write merged into the first"
+        );
+        assert_eq!(
+            contributors(&store, &first_id),
+            vec![
+                pair("claude-code", "github.com/acme/lib"),
+                pair("codex", "github.com/acme/app")
+            ]
+        );
     }
 
     #[test]
@@ -5208,6 +5297,181 @@ enabled = true
         assert!(!decision_id.is_empty());
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].relation, DedupRelation::Duplicate);
+    }
+
+    fn who(agent: &str, project: Option<&str>) -> crate::store::provenance::Provenance {
+        crate::store::provenance::Provenance {
+            agent: Some(agent.to_string()),
+            project: project.map(str::to_string),
+        }
+    }
+
+    /// `(agent, project)` pairs recorded for a memory, sorted.
+    fn contributors(store: &SqliteStore, id: &str) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = store
+            .provenance_for(id)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.agent, row.project))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    fn pair(agent: &str, project: &str) -> (String, String) {
+        (agent.to_string(), project.to_string())
+    }
+
+    #[test]
+    fn supersede_carries_the_old_contributor_forward() {
+        let store = SqliteStore::in_memory().unwrap();
+        let a = store
+            .store(test_memory("k", "revision A", Importance::High))
+            .unwrap();
+        let b = store
+            .store(test_memory("k", "revision B", Importance::High))
+            .unwrap();
+        store
+            .record_provenance(&a, &who("codex", Some("app")))
+            .unwrap();
+        store
+            .record_provenance(&b, &who("claude-code", Some("lib")))
+            .unwrap();
+
+        store.mark_superseded(&a, &b).unwrap();
+
+        assert_eq!(
+            contributors(&store, &b),
+            vec![pair("claude-code", "lib"), pair("codex", "app")]
+        );
+        // The superseded row keeps its own record until it is pruned.
+        assert_eq!(contributors(&store, &a), vec![pair("codex", "app")]);
+    }
+
+    #[test]
+    fn supersede_chain_carries_contributors_to_the_tip() {
+        let store = SqliteStore::in_memory().unwrap();
+        let a = store
+            .store(test_memory("k", "revision A", Importance::High))
+            .unwrap();
+        let b = store
+            .store(test_memory("k", "revision B", Importance::High))
+            .unwrap();
+        let c = store
+            .store(test_memory("k", "revision C", Importance::High))
+            .unwrap();
+        store.record_provenance(&a, &who("codex", None)).unwrap();
+        store
+            .record_provenance(&b, &who("claude-code", None))
+            .unwrap();
+        store
+            .record_provenance(&c, &who("grok-build", None))
+            .unwrap();
+
+        store.mark_superseded(&a, &b).unwrap();
+        store.mark_superseded(&b, &c).unwrap();
+
+        assert_eq!(
+            contributors(&store, &c),
+            vec![
+                pair("claude-code", ""),
+                pair("codex", ""),
+                pair("grok-build", "")
+            ]
+        );
+
+        // Superseding into a row that is itself superseded lands on the tip.
+        let d = store
+            .store(test_memory("k", "revision D", Importance::High))
+            .unwrap();
+        store.record_provenance(&d, &who("cursor", None)).unwrap();
+        store.mark_superseded(&d, &a).unwrap();
+        assert!(contributors(&store, &c).contains(&pair("cursor", "")));
+    }
+
+    #[test]
+    fn pruned_loser_does_not_take_provenance_with_it() {
+        let store = SqliteStore::in_memory().unwrap();
+        let a = store
+            .store(test_memory("k", "revision A", Importance::High))
+            .unwrap();
+        let b = store
+            .store(test_memory("k", "revision B", Importance::High))
+            .unwrap();
+        store
+            .record_provenance(&a, &who("codex", Some("app")))
+            .unwrap();
+        store
+            .record_provenance(&b, &who("claude-code", Some("app")))
+            .unwrap();
+        store.mark_superseded(&a, &b).unwrap();
+
+        store.delete(&a).unwrap();
+
+        assert!(store.provenance_for(&a).unwrap().is_empty());
+        assert_eq!(
+            contributors(&store, &b),
+            vec![pair("claude-code", "app"), pair("codex", "app")]
+        );
+    }
+
+    #[test]
+    fn consolidation_carries_contributors_to_the_replacement() {
+        let store = SqliteStore::in_memory().unwrap();
+        let first_id = store
+            .store(test_memory("topic-a", "first", Importance::Medium))
+            .unwrap();
+        let second_id = store
+            .store(test_memory("topic-a", "second", Importance::Medium))
+            .unwrap();
+        store
+            .record_provenance(&first_id, &who("codex", Some("github.com/acme/app")))
+            .unwrap();
+        store
+            .record_provenance(&second_id, &who("claude-code", Some("github.com/acme/lib")))
+            .unwrap();
+        // One source already carries a second contributor from an earlier merge.
+        store
+            .record_provenance(&second_id, &who("codex", Some("github.com/acme/lib")))
+            .unwrap();
+        let expected = vec![
+            pair("claude-code", "github.com/acme/lib"),
+            pair("codex", "github.com/acme/app"),
+            pair("codex", "github.com/acme/lib"),
+        ];
+
+        let replacement = test_memory("topic-a", "merged", Importance::High);
+        let replacement_id = replacement.id.clone();
+        store
+            .consolidate_by_ids_atomic(&[first_id.clone(), second_id.clone()], replacement)
+            .unwrap();
+
+        assert_eq!(contributors(&store, &replacement_id), expected);
+        assert!(store.provenance_for(&first_id).unwrap().is_empty());
+        assert!(store.provenance_for(&second_id).unwrap().is_empty());
+
+        // A replacement without an id gets one from the store; the rows must
+        // land on that id, not on the empty string.
+        let third_id = store
+            .store(test_memory("topic-a", "third", Importance::Medium))
+            .unwrap();
+        store
+            .record_provenance(&third_id, &who("grok-build", None))
+            .unwrap();
+        let mut unnamed = test_memory("topic-a", "merged again", Importance::High);
+        unnamed.id = String::new();
+        store
+            .consolidate_by_ids_atomic(&[replacement_id.clone(), third_id.clone()], unnamed)
+            .unwrap();
+        let survivors = store.get_by_topic("topic-a").unwrap();
+        assert_eq!(survivors.len(), 1);
+        assert!(!survivors[0].id.is_empty());
+        let mut expected_after = expected;
+        expected_after.push(pair("grok-build", ""));
+        expected_after.sort();
+        assert_eq!(contributors(&store, &survivors[0].id), expected_after);
+        assert!(store.provenance_for("").unwrap().is_empty());
+        assert!(store.provenance_for(&replacement_id).unwrap().is_empty());
     }
 
     #[test]

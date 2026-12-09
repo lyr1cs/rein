@@ -360,7 +360,8 @@ fn create_a12_input_epoch(conn: &Connection) -> ReinResult<()> {
 /// SQL twin of `collapse_agent_label`. Evidence rows count for the canonical
 /// they hang off. Keyword columns that are not a JSON array of strings are
 /// skipped rather than failing the open. `INSERT OR IGNORE` makes a re-run
-/// leave existing rows untouched.
+/// leave existing rows untouched. A memory superseded before this migration
+/// then hands its rows on to its canonical (second statement below).
 ///
 /// Runs inside `apply_migrations`' `BEGIN IMMEDIATE` per the `Migration`
 /// CONTRACT (no own transaction, no pragma toggles). It only reads `memories`
@@ -410,6 +411,34 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
          WHERE agent IS NOT NULL AND seen IS NOT NULL
          GROUP BY memory_id, agent;"
     ))?;
+
+    // Rows superseded before this table existed: the step above put their
+    // labels on the superseded row itself, and the canonical that replaced
+    // it never received them. Copy each such row's contributors onto its
+    // canonical, as `mark_superseded` does for live writes. One pass moves
+    // rows one hop, and chains written before supersede chains were
+    // flattened point one hop at a time, so repeat until a pass changes
+    // nothing. The conflict arm only fires when a timestamp actually moves:
+    // every change either adds a row or widens an interval towards a value
+    // already in the table, so the loop ends, pointer cycles included, and a
+    // re-run finds nothing to do.
+    while conn.execute(
+        "INSERT INTO memory_provenance (memory_id, agent, project, first_seen, last_seen)
+         SELECT s.canonical_id, p.agent, p.project, MIN(p.first_seen), MAX(p.last_seen)
+           FROM memory_canonical_state s
+           JOIN memory_provenance p ON p.memory_id = s.memory_id
+          WHERE s.canonical_id IS NOT NULL
+            AND s.canonical_id <> s.memory_id
+            AND EXISTS (SELECT 1 FROM memories WHERE id = s.memory_id)
+            AND EXISTS (SELECT 1 FROM memories WHERE id = s.canonical_id)
+          GROUP BY s.canonical_id, p.agent, p.project
+         ON CONFLICT(memory_id, agent, project) DO UPDATE SET
+             first_seen = MIN(first_seen, excluded.first_seen),
+             last_seen = MAX(last_seen, excluded.last_seen)
+          WHERE excluded.first_seen < first_seen OR excluded.last_seen > last_seen",
+        [],
+    )? > 0
+    {}
     Ok(())
 }
 
@@ -4298,5 +4327,91 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
             )
             .unwrap();
         assert_eq!(triggers, 1);
+    }
+
+    fn insert_canonical_pointer(conn: &Connection, memory_id: &str, canonical_id: Option<&str>) {
+        conn.execute(
+            "INSERT INTO memory_canonical_state (memory_id, canonical_id) VALUES (?1, ?2) \
+             ON CONFLICT(memory_id) DO UPDATE SET canonical_id = excluded.canonical_id",
+            rusqlite::params![memory_id, canonical_id],
+        )
+        .expect("insert canonical state");
+    }
+
+    /// A memory superseded before v5 keeps its `agent:` keyword on its own
+    /// row; the canonical that replaced it never received the label. The
+    /// backfill must carry it to the canonical, through unflattened chains
+    /// too, and a second run must change nothing.
+    #[test]
+    fn provenance_backfill_carries_superseded_labels_to_the_canonical() {
+        init_sqlite_vec();
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema_with_migrations(&conn, 4, &MIGRATIONS[..3]).expect("initialize through v4");
+        assert_eq!(schema_user_version(&conn).unwrap(), 4);
+
+        let t1 = "2026-01-01T00:00:00+00:00";
+        let t2 = "2026-02-01T00:00:00+00:00";
+        let t3 = "2026-03-01T00:00:00+00:00";
+        // A superseded by B.
+        insert_memory_with_keywords(&conn, "a", t1, r#"["agent:codex"]"#);
+        insert_memory_with_keywords(&conn, "b", t2, r#"["agent:claude-code"]"#);
+        insert_canonical_pointer(&conn, "a", Some("b"));
+        // Evidence that still hangs off the superseded row follows it.
+        insert_evidence_with_keywords(&conn, "e1", "a", t3, r#"["agent:grok-build"]"#);
+        // A chain written before supersede chains were flattened:
+        // x -> y -> z, each pointing one hop on. Both carry the same label
+        // as z at different times.
+        insert_memory_with_keywords(&conn, "x", t1, r#"["agent:codex"]"#);
+        insert_memory_with_keywords(&conn, "y", t2, r#"["agent:cursor"]"#);
+        insert_memory_with_keywords(&conn, "z", t3, r#"["agent:codex"]"#);
+        insert_canonical_pointer(&conn, "x", Some("y"));
+        insert_canonical_pointer(&conn, "y", Some("z"));
+        // Pointers that must not copy anything: to itself, to nothing.
+        insert_memory_with_keywords(&conn, "self", t1, r#"["agent:codex"]"#);
+        insert_canonical_pointer(&conn, "self", Some("self"));
+        insert_memory_with_keywords(&conn, "loose", t1, r#"["agent:codex"]"#);
+        insert_canonical_pointer(&conn, "loose", None);
+        // A two-row cycle must not hang the migration.
+        insert_memory_with_keywords(&conn, "p", t1, r#"["agent:codex"]"#);
+        insert_memory_with_keywords(&conn, "q", t2, r#"["agent:cursor"]"#);
+        insert_canonical_pointer(&conn, "p", Some("q"));
+        insert_canonical_pointer(&conn, "q", Some("p"));
+
+        init_schema(&conn, 4).expect("apply v5");
+
+        let row = |id: &str, agent: &str, first: &str, last: &str| {
+            (
+                id.to_string(),
+                agent.to_string(),
+                String::new(),
+                first.to_string(),
+                last.to_string(),
+            )
+        };
+        let expected = vec![
+            row("a", "codex", t1, t1),
+            row("a", "grok-build", t3, t3),
+            row("b", "claude-code", t2, t2),
+            row("b", "codex", t1, t1),
+            row("b", "grok-build", t3, t3),
+            row("loose", "codex", t1, t1),
+            row("p", "codex", t1, t1),
+            row("p", "cursor", t2, t2),
+            row("q", "codex", t1, t1),
+            row("q", "cursor", t2, t2),
+            row("self", "codex", t1, t1),
+            row("x", "codex", t1, t1),
+            row("y", "codex", t1, t1),
+            row("y", "cursor", t2, t2),
+            row("z", "codex", t1, t3),
+            row("z", "cursor", t2, t2),
+        ];
+        assert_eq!(provenance_rows(&conn), expected);
+
+        create_memory_provenance(&conn).expect("second run of the migration body");
+        assert_eq!(provenance_rows(&conn), expected);
+        set_schema_user_version(&conn, 4).unwrap();
+        init_schema(&conn, 4).expect("re-apply v5");
+        assert_eq!(provenance_rows(&conn), expected);
     }
 }

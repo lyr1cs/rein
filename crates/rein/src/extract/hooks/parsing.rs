@@ -182,8 +182,10 @@ pub fn runtime_label_is_codex(label: &str) -> bool {
 const MAX_AGENT_LABEL_CHARS: usize = 64;
 
 /// Reduce a free-form client name to an agent label: lowercase, whitespace
-/// runs become `-`, only `[a-z0-9._:@-]` is kept, at most 64 characters,
-/// no `-` at either end. `None` when nothing is left.
+/// runs become `-`, only `[a-z0-9._-]` is kept, at most 64 characters,
+/// no `-` at either end. `None` when nothing is left. `:` and `@` are
+/// dropped so a client cannot name itself like a hook subagent label
+/// (`codex:default@<run>`).
 pub fn normalize_agent_label(raw: &str) -> Option<String> {
     let label: String = raw
         .split_whitespace()
@@ -191,9 +193,7 @@ pub fn normalize_agent_label(raw: &str) -> Option<String> {
         .join("-")
         .to_lowercase()
         .chars()
-        .filter(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | ':' | '@' | '-')
-        })
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
         .take(MAX_AGENT_LABEL_CHARS)
         .collect();
     // A dash left at either end stood next to characters that were dropped.
@@ -700,10 +700,12 @@ mod tests {
             normalize_agent_label("  claude-code ").as_deref(),
             Some("claude-code")
         );
+        // A client cannot name itself like a hook subagent label.
         assert_eq!(
             normalize_agent_label("codex:default@019f").as_deref(),
-            Some("codex:default@019f")
+            Some("codexdefault019f")
         );
+        assert_eq!(normalize_agent_label(":@"), None);
         assert_eq!(
             normalize_agent_label("weird/name!").as_deref(),
             Some("weirdname")

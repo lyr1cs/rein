@@ -319,11 +319,17 @@ pub fn store_extracted_report(
         {
             item.keywords.push(format!("agent:{agent_label}"));
         }
-        super::project::push_project_keyword(&mut item.keywords, project);
         if is_subagent && !item.keywords.iter().any(|k| k == "source:subagent") {
             item.keywords.push("source:subagent".to_string());
         }
     }
+
+    // Who wrote these memories and where is recorded in `memory_provenance`
+    // by the store; the `agent:` keyword above is kept for search only.
+    let who = crate::store::provenance::Provenance {
+        agent: Some(agent_label.to_string()),
+        project: project.map(str::to_string),
+    };
 
     let mut stats = StoreExtractedStats::default();
     // Compute global baseline once per batch (avoids N redundant DB queries)
@@ -422,10 +428,11 @@ pub fn store_extracted_report(
             updated_at: chrono::Utc::now(),
             last_accessed: chrono::Utc::now(),
         };
-        match store.store_with_dedup(
+        match store.store_with_dedup_from(
             memory,
             config.search.dedup_similarity as f32,
             config.search.dedup_time_window_days,
+            &who,
         ) {
             Ok(id) => {
                 stats.stored_ids.push(id.clone());
@@ -880,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn store_extracted_report_tags_the_project() {
+    fn store_extracted_report_records_agent_and_project_and_adds_no_project_keyword() {
         let store = SqliteStore::in_memory().unwrap();
         let config = ReinConfig::default();
         let item = extracted_memory(
@@ -898,31 +905,46 @@ mod tests {
         );
         assert_eq!(stats.stored_count, 1);
         let memory = store.get(&stats.stored_ids[0]).unwrap();
-        assert!(memory.keywords.iter().any(|k| k == "agent:codex"));
+        // The search keyword is unchanged; the project is not a keyword.
         assert_eq!(
             memory
                 .keywords
                 .iter()
-                .filter(|k| k.starts_with("project:"))
+                .filter(|k| k.starts_with("agent:"))
                 .collect::<Vec<_>>(),
-            vec!["project:github.com/acme/widgets"]
+            vec!["agent:codex"]
         );
-    }
+        assert!(!memory.keywords.iter().any(|k| k.starts_with("project:")));
+        let rows = store.provenance_for(&stats.stored_ids[0]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].agent, "codex");
+        assert_eq!(rows[0].project, "github.com/acme/widgets");
 
-    #[test]
-    fn store_extracted_report_without_a_project_adds_no_project_keyword() {
-        let store = SqliteStore::in_memory().unwrap();
-        let config = ReinConfig::default();
-        let item = extracted_memory(
-            "docker",
-            "compose setup",
-            "Use docker compose for local development and testing",
+        // Without a project the agent alone is recorded.
+        let other = extracted_memory(
+            "postgres",
+            "vacuum schedule",
+            "Autovacuum on the orders table runs every night at two",
         );
-        let stats = store_extracted_report(&store, &config, vec![item], "codex", false, None);
+        let stats = store_extracted_report(
+            &store,
+            &config,
+            vec![other],
+            "Claude-Code@run1",
+            false,
+            None,
+        );
         assert_eq!(stats.stored_count, 1);
         let memory = store.get(&stats.stored_ids[0]).unwrap();
-        assert!(memory.keywords.iter().any(|k| k == "agent:codex"));
+        assert!(memory
+            .keywords
+            .iter()
+            .any(|k| k == "agent:Claude-Code@run1"));
         assert!(!memory.keywords.iter().any(|k| k.starts_with("project:")));
+        let rows = store.provenance_for(&stats.stored_ids[0]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].agent, "claude-code");
+        assert_eq!(rows[0].project, "");
     }
 
     #[test]
@@ -943,11 +965,9 @@ mod tests {
             Some("github.com/acme/widgets"),
         );
         assert_eq!(count, 1);
-        let memory = store.get(&ids[0]).unwrap();
-        assert!(memory
-            .keywords
-            .iter()
-            .any(|k| k == "project:github.com/acme/widgets"));
+        let rows = store.provenance_for(&ids[0]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].project, "github.com/acme/widgets");
     }
 
     #[test]

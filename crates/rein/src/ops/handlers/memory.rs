@@ -23,28 +23,33 @@ pub const MAX_MEMORY_CONTENT_BYTES: usize = 100_000;
 /// Number of results `rein_recall` returns when the caller gives no `limit`.
 pub const RECALL_DEFAULT_LIMIT: usize = 10;
 
-/// The agent label to tag a manual store with. A caller-supplied `agent:`
-/// keyword wins and nothing is added; otherwise the MCP client's label, then
-/// the label detected from the process environment unless it is unknown.
-fn manual_agent_label(
-    keywords: &[String],
+/// Who a manual store is recorded for, as the server knows it.
+///
+/// The agent is the MCP client's name; failing that, and only when this
+/// process was started by the caller (`local_process`: CLI or stdio MCP), the
+/// label of the process environment. The project is the caller's checkout,
+/// under the same condition. Over REST or the HTTP MCP server the process
+/// environment and working directory describe the server, not the caller.
+/// Keywords are never consulted.
+fn manual_provenance(
     client_label: Option<&str>,
+    local_process: bool,
     runtime_label: &str,
-) -> Option<String> {
-    if keywords
-        .iter()
-        .any(|k| k.starts_with(project::AGENT_KEYWORD_PREFIX))
-    {
-        return None;
-    }
-    let runtime_label = runtime_label.trim();
-    client_label
+    detected_project: Option<String>,
+) -> crate::store::provenance::Provenance {
+    let agent = client_label
         .map(str::trim)
         .filter(|label| !label.is_empty())
-        .or_else(|| {
-            (!runtime_label.is_empty() && runtime_label != "unknown-agent").then_some(runtime_label)
-        })
-        .map(str::to_string)
+        .or_else(|| local_process.then_some(runtime_label))
+        .map(str::to_string);
+    crate::store::provenance::Provenance {
+        agent,
+        project: if local_process {
+            detected_project
+        } else {
+            None
+        },
+    }
 }
 
 /// The bad-request error for content over [`MAX_MEMORY_CONTENT_BYTES`].
@@ -837,23 +842,26 @@ impl OpsRuntime {
                     .with_kind(crate::types::OpsErrorKind::BadRequest))
                 }
             };
-        let mut keywords = params.keywords.unwrap_or_default();
-        // Provenance: who stored this, and in which project.
-        let runtime_label = crate::extract::hooks::parsing::runtime_agent_label();
-        if let Some(label) =
-            manual_agent_label(&keywords, self.client_label.as_deref(), &runtime_label)
-        {
-            keywords.push(format!("{}{label}", project::AGENT_KEYWORD_PREFIX));
-        }
-        // The working directory names the caller's project only when the
-        // caller started this process there; an HTTP server's directory
-        // does not (`OpsRuntime::project_from_cwd`).
-        if self.project_from_cwd {
-            let detected = std::env::current_dir()
+        // Caller-supplied keywords are stored as given and never read as
+        // provenance; who stored this is decided here.
+        let keywords = params.keywords.unwrap_or_default();
+        // The process environment and working directory name the caller
+        // only when the caller started this process; an HTTP server's do
+        // not (`OpsRuntime::project_from_cwd`).
+        let local_process = self.project_from_cwd;
+        let detected_project = if local_process {
+            std::env::current_dir()
                 .ok()
-                .and_then(|dir| project::detect_project(&dir));
-            project::push_project_keyword(&mut keywords, detected.as_deref());
-        }
+                .and_then(|dir| project::detect_project(&dir))
+        } else {
+            None
+        };
+        let who = manual_provenance(
+            self.client_label.as_deref(),
+            local_process,
+            &crate::extract::hooks::parsing::runtime_agent_label(),
+            detected_project,
+        );
         let memory = crate::ops::build_memory(
             &self.config,
             params.topic,
@@ -865,7 +873,7 @@ impl OpsRuntime {
         let config = self.config.clone();
         let compact = self.compact();
         self.with_store(|store| {
-            let id = crate::ops::store_memory(store, &config, memory)?;
+            let id = crate::ops::store_memory(store, &config, memory, &who)?;
             Ok(StoreMemoryOutput { id, compact })
         })
     }
@@ -1285,17 +1293,21 @@ mod tests {
         store.get(id).expect("memory exists").keywords
     }
 
-    fn with_prefix<'a>(keywords: &'a [String], prefix: &str) -> Vec<&'a str> {
-        keywords
-            .iter()
-            .map(String::as_str)
-            .filter(|k| k.starts_with(prefix))
+    /// `(agent, project)` pairs recorded for a memory.
+    fn contributors(runtime: &OpsRuntime, id: &str) -> Vec<(String, String)> {
+        let store = runtime.config().open_store().expect("open store");
+        store
+            .provenance_for(id)
+            .expect("provenance rows")
+            .into_iter()
+            .map(|row| (row.agent, row.project))
             .collect()
     }
 
     #[test]
-    fn manual_store_records_the_client_as_agent_keyword() {
+    fn manual_store_records_client_label_without_adding_keywords() {
         let (runtime, _tmp) = labelled_runtime(Some("claude-desktop"));
+        let runtime = runtime.with_project_from_cwd(false);
         let out = runtime
             .store_memory(StoreMemoryParams {
                 topic: "editor".into(),
@@ -1304,40 +1316,16 @@ mod tests {
                 keywords: Some(vec!["toml".into()]),
             })
             .unwrap();
-        let keywords = stored_keywords(&runtime, &out.id);
+        assert_eq!(stored_keywords(&runtime, &out.id), vec!["toml"]);
         assert_eq!(
-            with_prefix(&keywords, "agent:"),
-            vec!["agent:claude-desktop"]
+            contributors(&runtime, &out.id),
+            vec![("claude-desktop".to_string(), String::new())]
         );
-        assert!(keywords.iter().any(|k| k == "toml"));
-        // The project comes from the process working directory, which a
-        // test does not control: only its count is asserted.
-        assert!(with_prefix(&keywords, "project:").len() <= 1);
     }
 
     #[test]
-    fn manual_store_without_the_cwd_flag_adds_no_project_keyword() {
+    fn manual_store_with_the_cwd_flag_records_one_contributor_and_no_project_keyword() {
         let (runtime, _tmp) = labelled_runtime(Some("claude-desktop"));
-        let runtime = runtime.with_project_from_cwd(false);
-        let out = runtime
-            .store_memory(StoreMemoryParams {
-                topic: "editor".into(),
-                content: "Shell scripts in this team are checked with shellcheck in CI.".into(),
-                importance: None,
-                keywords: Some(vec!["shell".into()]),
-            })
-            .unwrap();
-        let keywords = stored_keywords(&runtime, &out.id);
-        assert_eq!(with_prefix(&keywords, "project:"), Vec::<&str>::new());
-        assert_eq!(
-            with_prefix(&keywords, "agent:"),
-            vec!["agent:claude-desktop"]
-        );
-    }
-
-    #[test]
-    fn manual_store_with_the_cwd_flag_adds_at_most_one_project_keyword() {
-        let (runtime, _tmp) = labelled_runtime(None);
         let runtime = runtime.with_project_from_cwd(true);
         let out = runtime
             .store_memory(StoreMemoryParams {
@@ -1347,8 +1335,51 @@ mod tests {
                 keywords: None,
             })
             .unwrap();
-        let keywords = stored_keywords(&runtime, &out.id);
-        assert!(with_prefix(&keywords, "project:").len() <= 1);
+        assert_eq!(stored_keywords(&runtime, &out.id), Vec::<String>::new());
+        // The project comes from the process working directory, which a
+        // test does not control: only the agent column is asserted.
+        let rows = contributors(&runtime, &out.id);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "claude-desktop");
+    }
+
+    #[test]
+    fn manual_store_over_http_records_no_environment_agent() {
+        // The server process's own label says nothing about an HTTP caller.
+        // Whatever label this test process has (the environment is shared
+        // with other tests, so it is not set here), none may be recorded;
+        // `manual_provenance_prefers_the_client_…` pins the rule itself.
+        let (runtime, _tmp) = labelled_runtime(None);
+        let runtime = runtime.with_project_from_cwd(false);
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "Shell scripts in this team are checked with shellcheck in CI.".into(),
+                importance: None,
+                keywords: Some(vec!["shell".into()]),
+            })
+            .unwrap();
+        assert_eq!(stored_keywords(&runtime, &out.id), vec!["shell"]);
+        assert_eq!(contributors(&runtime, &out.id), Vec::new());
+    }
+
+    #[test]
+    fn manual_provenance_prefers_the_client_and_trusts_the_environment_only_locally() {
+        let project = || Some("github.com/acme/app".to_string());
+        let got = manual_provenance(Some("claude-desktop"), true, "codex", project());
+        assert_eq!(got.agent.as_deref(), Some("claude-desktop"));
+        assert_eq!(got.project, project());
+        let got = manual_provenance(Some("  "), true, "codex", None);
+        assert_eq!(got.agent.as_deref(), Some("codex"));
+        assert_eq!(got.project, None);
+        // Not a local process: neither the environment label nor a project.
+        let got = manual_provenance(None, false, "codex", project());
+        assert!(got.is_empty());
+        let got = manual_provenance(Some("claude-desktop"), false, "codex", project());
+        assert_eq!(got.agent.as_deref(), Some("claude-desktop"));
+        assert_eq!(got.project, None);
+        // An unidentified local process records nobody.
+        assert!(manual_provenance(None, true, "unknown-agent", None).is_empty());
     }
 
     #[test]
@@ -1365,44 +1396,28 @@ mod tests {
     }
 
     #[test]
-    fn manual_store_keeps_a_caller_supplied_agent_keyword() {
+    fn caller_supplied_agent_keyword_is_not_provenance() {
         let (runtime, _tmp) = labelled_runtime(Some("claude-desktop"));
+        let runtime = runtime.with_project_from_cwd(false);
         let out = runtime
             .store_memory(StoreMemoryParams {
                 topic: "editor".into(),
                 content: "Line length limit for Rust sources in this team is one hundred.".into(),
                 importance: None,
-                keywords: Some(vec!["agent:custom".into()]),
+                keywords: Some(vec![
+                    "agent:someone-else".into(),
+                    "project:github.com/someone/else".into(),
+                ]),
             })
             .unwrap();
-        let keywords = stored_keywords(&runtime, &out.id);
-        assert_eq!(with_prefix(&keywords, "agent:"), vec!["agent:custom"]);
-        assert!(with_prefix(&keywords, "project:").len() <= 1);
-    }
-
-    #[test]
-    fn manual_agent_label_prefers_caller_then_client_then_runtime() {
-        let none: Vec<String> = Vec::new();
-        let tagged = vec!["rust".to_string(), "agent:custom".to_string()];
         assert_eq!(
-            manual_agent_label(&none, Some("claude-desktop"), "codex").as_deref(),
-            Some("claude-desktop")
+            stored_keywords(&runtime, &out.id),
+            vec!["agent:someone-else", "project:github.com/someone/else"]
         );
         assert_eq!(
-            manual_agent_label(&none, None, "codex").as_deref(),
-            Some("codex")
+            contributors(&runtime, &out.id),
+            vec![("claude-desktop".to_string(), String::new())]
         );
-        assert_eq!(manual_agent_label(&none, None, "unknown-agent"), None);
-        assert_eq!(manual_agent_label(&none, None, "  "), None);
-        assert_eq!(
-            manual_agent_label(&none, Some("claude-desktop"), "unknown-agent").as_deref(),
-            Some("claude-desktop")
-        );
-        assert_eq!(
-            manual_agent_label(&tagged, Some("claude-desktop"), "codex"),
-            None
-        );
-        assert_eq!(manual_agent_label(&tagged, None, "codex"), None);
     }
 
     #[test]
