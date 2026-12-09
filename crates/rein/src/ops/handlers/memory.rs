@@ -52,6 +52,30 @@ fn manual_provenance(
     }
 }
 
+impl OpsRuntime {
+    /// Who a manual write through this runtime (store or update) is recorded
+    /// for; see [`manual_provenance`].
+    fn caller_provenance(&self) -> crate::store::provenance::Provenance {
+        // The process environment and working directory name the caller
+        // only when the caller started this process; an HTTP server's do
+        // not (`OpsRuntime::project_from_cwd`).
+        let local_process = self.project_from_cwd;
+        let detected_project = if local_process {
+            std::env::current_dir()
+                .ok()
+                .and_then(|dir| project::detect_project(&dir))
+        } else {
+            None
+        };
+        manual_provenance(
+            self.client_label.as_deref(),
+            local_process,
+            &crate::extract::hooks::parsing::runtime_agent_label(),
+            detected_project,
+        )
+    }
+}
+
 /// The bad-request error for content over [`MAX_MEMORY_CONTENT_BYTES`].
 fn content_too_large() -> crate::types::ReinError {
     crate::types::ReinError::Config("content too large (max 100KB)".to_string())
@@ -845,23 +869,7 @@ impl OpsRuntime {
         // Caller-supplied keywords are stored as given and never read as
         // provenance; who stored this is decided here.
         let keywords = params.keywords.unwrap_or_default();
-        // The process environment and working directory name the caller
-        // only when the caller started this process; an HTTP server's do
-        // not (`OpsRuntime::project_from_cwd`).
-        let local_process = self.project_from_cwd;
-        let detected_project = if local_process {
-            std::env::current_dir()
-                .ok()
-                .and_then(|dir| project::detect_project(&dir))
-        } else {
-            None
-        };
-        let who = manual_provenance(
-            self.client_label.as_deref(),
-            local_process,
-            &crate::extract::hooks::parsing::runtime_agent_label(),
-            detected_project,
-        );
+        let who = self.caller_provenance();
         let memory = crate::ops::build_memory(
             &self.config,
             params.topic,
@@ -889,6 +897,7 @@ impl OpsRuntime {
     pub fn update(&self, params: UpdateParams) -> ReinResult<UpdateOutput> {
         let base_lambda = self.config.decay.base_lambda;
         let id = params.id.clone();
+        let who = self.caller_provenance();
         // M2: validate importance early before opening a transaction.
         let new_importance: Option<crate::types::Importance> = match params.importance.as_deref() {
             None => None,
@@ -931,6 +940,9 @@ impl OpsRuntime {
                 }
                 memory.updated_at = chrono::Utc::now();
                 store.update(&memory)?;
+                // Whoever rewrote the content contributed to it; recorded
+                // in the same transaction as the rewrite.
+                store.record_provenance_with_tip(&id, &who)?;
                 Ok(UpdateOutput {
                     id: id.clone(),
                     updated: true,
@@ -1360,6 +1372,107 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored_keywords(&runtime, &out.id), vec!["shell"]);
+        assert_eq!(contributors(&runtime, &out.id), Vec::new());
+    }
+
+    /// A second runtime over the same database as `runtime`.
+    fn sibling_runtime(runtime: &OpsRuntime, label: Option<&str>) -> OpsRuntime {
+        OpsRuntime::for_mcp(Arc::new(runtime.config().clone()))
+            .with_client_label(label.map(str::to_string))
+            .with_project_from_cwd(false)
+    }
+
+    #[test]
+    fn update_records_the_caller_and_keeps_the_earlier_contributor() {
+        let (runtime, _tmp) = labelled_runtime(Some("codex"));
+        let runtime = runtime.with_project_from_cwd(false);
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "YAML files in this team use two-space indentation.".into(),
+                importance: None,
+                keywords: Some(vec!["yaml".into()]),
+            })
+            .unwrap();
+
+        let updater = sibling_runtime(&runtime, Some("claude-desktop"));
+        let updated = updater
+            .update(UpdateParams {
+                id: out.id.clone(),
+                content: "YAML files in this team use two-space indentation, never tabs.".into(),
+                importance: None,
+            })
+            .unwrap();
+        assert!(updated.updated);
+
+        let mut rows = contributors(&runtime, &out.id);
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("claude-desktop".to_string(), String::new()),
+                ("codex".to_string(), String::new()),
+            ]
+        );
+        assert_eq!(stored_keywords(&runtime, &out.id), vec!["yaml"]);
+    }
+
+    #[test]
+    fn update_of_a_superseded_memory_records_the_caller_on_the_live_tip_too() {
+        let (runtime, _tmp) = labelled_runtime(None);
+        let runtime = runtime.with_project_from_cwd(false);
+        let store_one = |content: &str| {
+            runtime
+                .store_memory(StoreMemoryParams {
+                    topic: format!("topic-{}", content.len()),
+                    content: content.into(),
+                    importance: None,
+                    keywords: None,
+                })
+                .unwrap()
+                .id
+        };
+        let old = store_one("Backups of the staging database run nightly at two.");
+        let new = store_one("The office printer queue is cleared every Friday afternoon by hand.");
+        assert_ne!(old, new);
+        {
+            let store = runtime.config().open_store().expect("open store");
+            store.mark_superseded(&old, &new).unwrap();
+        }
+
+        let updater = sibling_runtime(&runtime, Some("claude-desktop"));
+        updater
+            .update(UpdateParams {
+                id: old.clone(),
+                content: "Backups of the staging database run nightly at three.".into(),
+                importance: None,
+            })
+            .unwrap();
+
+        let expected = vec![("claude-desktop".to_string(), String::new())];
+        assert_eq!(contributors(&runtime, &old), expected);
+        assert_eq!(contributors(&runtime, &new), expected);
+    }
+
+    #[test]
+    fn update_over_http_without_a_client_label_records_nobody() {
+        let (runtime, _tmp) = labelled_runtime(None);
+        let runtime = runtime.with_project_from_cwd(false);
+        let out = runtime
+            .store_memory(StoreMemoryParams {
+                topic: "editor".into(),
+                content: "JSON fixtures in this team are sorted by key.".into(),
+                importance: None,
+                keywords: None,
+            })
+            .unwrap();
+        runtime
+            .update(UpdateParams {
+                id: out.id.clone(),
+                content: "JSON fixtures in this team are sorted by key and pretty-printed.".into(),
+                importance: None,
+            })
+            .unwrap();
         assert_eq!(contributors(&runtime, &out.id), Vec::new());
     }
 

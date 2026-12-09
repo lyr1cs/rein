@@ -2279,10 +2279,11 @@ impl SqliteStore {
         })();
 
         // Whatever the write resolved to — including the early returns
-        // above — the contributor is recorded on that memory, still inside
-        // the transaction. A failure here rolls the write back with it.
+        // above — the contributor is recorded on that memory and, if that
+        // memory is itself superseded, on its live tip, still inside the
+        // transaction. A failure here rolls the write back with it.
         let decision = decision.and_then(|result_id| {
-            self.record_provenance(&result_id, who)?;
+            self.record_provenance_with_tip(&result_id, who)?;
             Ok(result_id)
         });
 
@@ -5387,6 +5388,51 @@ enabled = true
         store.record_provenance(&d, &who("cursor", None)).unwrap();
         store.mark_superseded(&d, &a).unwrap();
         assert!(contributors(&store, &c).contains(&pair("cursor", "")));
+    }
+
+    #[test]
+    fn contributor_of_a_superseded_memory_is_also_recorded_on_its_live_tip() {
+        let store = SqliteStore::in_memory().unwrap();
+        let a = store
+            .store(test_memory("k", "revision A", Importance::High))
+            .unwrap();
+        let b = store
+            .store(test_memory("k", "revision B", Importance::High))
+            .unwrap();
+        store.record_provenance(&a, &who("codex", None)).unwrap();
+        store.mark_superseded(&a, &b).unwrap();
+
+        // A write that resolved to the superseded row A, after the supersede.
+        store
+            .record_provenance_with_tip(&a, &who("claude-code", Some("lib")))
+            .unwrap();
+
+        assert_eq!(
+            contributors(&store, &a),
+            vec![pair("claude-code", "lib"), pair("codex", "")]
+        );
+        assert_eq!(
+            contributors(&store, &b),
+            vec![pair("claude-code", "lib"), pair("codex", "")]
+        );
+
+        // Pruning A later loses nobody.
+        store.delete(&a).unwrap();
+        assert_eq!(
+            contributors(&store, &b),
+            vec![pair("claude-code", "lib"), pair("codex", "")]
+        );
+
+        // On a live memory it is one row on that memory and nothing else.
+        store
+            .record_provenance_with_tip(&b, &who("grok-build", None))
+            .unwrap();
+        assert_eq!(store.provenance_for(&b).unwrap().len(), 3);
+        // An unknown contributor records nothing anywhere.
+        store
+            .record_provenance_with_tip(&b, &crate::store::provenance::Provenance::default())
+            .unwrap();
+        assert_eq!(store.provenance_for(&b).unwrap().len(), 3);
     }
 
     #[test]

@@ -133,6 +133,27 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Record `who` on `memory_id` and, when that memory has been superseded,
+    /// on the live memory that now stands for it. A write can resolve to a
+    /// superseded row; recording only there would lose the contributor when
+    /// the row is pruned. Joins the caller's transaction like
+    /// `record_provenance`.
+    pub(crate) fn record_provenance_with_tip(
+        &self,
+        memory_id: &str,
+        who: &Provenance,
+    ) -> ReinResult<()> {
+        if who.is_empty() {
+            return Ok(());
+        }
+        self.record_provenance(memory_id, who)?;
+        let tip = self.canonical_id_for(memory_id)?;
+        if tip != memory_id {
+            self.record_provenance(&tip, who)?;
+        }
+        Ok(())
+    }
+
     /// Copy every row of `from` onto `to` (keeping the earlier `first_seen`
     /// and the later `last_seen` where a row already exists). `from` keeps
     /// its rows. Joins the caller's transaction like `record_provenance`.
