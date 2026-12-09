@@ -363,6 +363,12 @@ fn _queue_memory_job(
                     if is_full && matches!(existing.mode, MemoryJobMode::Quick) {
                         continue;
                     }
+                    // A pending job stands in for this event only when it
+                    // would be attributed the same way: same agent, same
+                    // project (unknown matches unknown only).
+                    if existing.agent_label != agent_label || existing.project != project {
+                        continue;
+                    }
                     if crate::extract::similarity(
                         &preview,
                         &existing.text.chars().take(500).collect::<String>(),
@@ -402,12 +408,14 @@ fn _queue_memory_job(
 }
 
 /// v1.2 audit F2: replace a still-pending job that the incoming text strictly
-/// extends (same agent + source, pending text is a byte prefix of the
-/// incoming text — the growing-transcript shape). Keeps the pending job's
-/// queue position and id but swaps in the longer text, the latest artifact id
-/// and session payload, and resets the retry counters (the content changed).
-/// Returns Ok(None) when nothing pending matches. Caller holds the queue
-/// advisory lock.
+/// extends (same agent + source + project, pending text is a byte prefix of
+/// the incoming text — the growing-transcript shape). Keeps the pending job's
+/// queue position, id and project but swaps in the longer text, the latest
+/// artifact id and session payload, and resets the retry counters (the
+/// content changed). A pending job from another project, or one whose
+/// project is unknown when the incoming one is known (and the reverse), is
+/// never replaced. Returns Ok(None) when nothing pending matches. Caller
+/// holds the queue advisory lock.
 #[allow(clippy::too_many_arguments)]
 fn try_replace_pending_extension(
     path: &std::path::Path,
@@ -431,7 +439,10 @@ fn try_replace_pending_extension(
         let Ok(existing) = serde_json::from_str::<MemoryJob>(&lines[idx]) else {
             continue;
         };
-        if existing.agent_label != agent_label || existing.source != source {
+        if existing.agent_label != agent_label
+            || existing.source != source
+            || existing.project.as_deref() != project
+        {
             continue;
         }
         if existing.text.len() < text.len() && text.starts_with(&existing.text) {
@@ -440,11 +451,6 @@ fn try_replace_pending_extension(
             updated.text = text.to_string();
             updated.artifact_id = artifact_id.clone();
             updated.session_json = session_json.clone();
-            // The longer snapshot comes from the same session; keep a project
-            // the pending job already has when this call knows none.
-            if let Some(project) = project {
-                updated.project = Some(project.to_string());
-            }
             updated.attempts = 0;
             updated.next_attempt_at = None;
             lines[idx] = serde_json::to_string(&updated)?;
@@ -3049,10 +3055,139 @@ mod tests {
         assert!(pending_jobs(&config).is_empty());
     }
 
+    const OTHER_PROJECT: &str = "github.com/acme/gadgets";
+    const PENDING_TEXT: &str = "The staging deploy job needs the VPN to be up before the runner \
+         starts, and the runner must hold the deploy lock for the whole rollout window.";
+    const SIMILAR_TEXT: &str = "The staging deploy job needs the VPN to be up before the runner \
+         starts, and the runner must hold the deploy lock for the whole rollout window today.";
+
+    /// Put one pending job from `agent` / `project` straight into the queue
+    /// file, then send a near-identical event from `incoming_agent` /
+    /// `incoming_project` through the real enqueue path. Seeding the file
+    /// keeps the recent-events suppressor out of the picture, so the outcome
+    /// is decided by the pending-queue check alone.
+    fn enqueue_similar_to_pending(
+        pending: (&str, Option<&str>),
+        incoming: (&str, Option<&str>),
+    ) -> (EnqueueOutcome, Vec<MemoryJob>) {
+        assert!(crate::extract::similarity(PENDING_TEXT, SIMILAR_TEXT) > 0.85);
+        let (config, _tmp) = isolated_config();
+        let mut job = project_job(MemoryJobMode::Quick, pending.1);
+        job.agent_label = pending.0.to_string();
+        job.text = PENDING_TEXT.to_string();
+        let path = queue_path(&config);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string(&job).unwrap() + "\n").unwrap();
+        let outcome = queue_memory_job(
+            &config,
+            MemoryJobMode::Quick,
+            "hook_post",
+            "source:main-agent",
+            incoming.0.to_string(),
+            false,
+            10,
+            None,
+            SIMILAR_TEXT.to_string(),
+            incoming.1.map(str::to_string),
+        )
+        .unwrap();
+        (outcome, pending_jobs(&config))
+    }
+
     #[test]
-    fn pending_extension_takes_a_known_project_and_keeps_one_otherwise() {
+    fn similar_events_from_different_projects_are_both_queued() {
+        for (pending, incoming) in [
+            (Some(TEST_PROJECT), Some(OTHER_PROJECT)),
+            (Some(TEST_PROJECT), None),
+            (None, Some(OTHER_PROJECT)),
+        ] {
+            let (outcome, jobs) =
+                enqueue_similar_to_pending(("codex", pending), ("codex", incoming));
+            assert_eq!(outcome, EnqueueOutcome::Enqueued);
+            assert_eq!(jobs.len(), 2);
+            assert_eq!(jobs[0].project.as_deref(), pending);
+            assert_eq!(jobs[0].text, PENDING_TEXT);
+            assert_eq!(jobs[1].project.as_deref(), incoming);
+            assert_eq!(jobs[1].text, SIMILAR_TEXT);
+        }
+    }
+
+    #[test]
+    fn similar_events_from_different_agents_are_both_queued() {
+        let (outcome, jobs) = enqueue_similar_to_pending(
+            ("codex", Some(TEST_PROJECT)),
+            ("claude-code", Some(TEST_PROJECT)),
+        );
+        assert_eq!(outcome, EnqueueOutcome::Enqueued);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].agent_label, "codex");
+        assert_eq!(jobs[1].agent_label, "claude-code");
+        assert_eq!(jobs[1].project.as_deref(), Some(TEST_PROJECT));
+    }
+
+    #[test]
+    fn similar_events_from_the_same_agent_and_project_are_still_collapsed() {
+        for project in [Some(TEST_PROJECT), None] {
+            let (outcome, jobs) =
+                enqueue_similar_to_pending(("codex", project), ("codex", project));
+            assert_eq!(outcome, EnqueueOutcome::CoveredByPending);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].text, PENDING_TEXT);
+        }
+    }
+
+    #[test]
+    fn extension_does_not_replace_a_job_from_another_project() {
+        let (config, _tmp) = isolated_config();
+        let base =
+            "User: we decided to use postgres for billing because sqlite locks.\n".repeat(40);
+        let extended = format!("{base}Assistant: noted, migration plan saved.\n");
+        let enqueue = |text: &str, project: &str| {
+            queue_memory_job(
+                &config,
+                MemoryJobMode::Full,
+                "hook_stop",
+                "source:main-agent",
+                "codex".to_string(),
+                false,
+                95,
+                None,
+                text.to_string(),
+                Some(project.to_string()),
+            )
+            .unwrap()
+        };
+        assert_eq!(enqueue(&base, TEST_PROJECT), EnqueueOutcome::Enqueued);
+        // Same agent and source, a strict extension of the pending text, but
+        // fired in another project: it is its own job.
+        assert_eq!(enqueue(&extended, OTHER_PROJECT), EnqueueOutcome::Enqueued);
+
+        let jobs = pending_jobs(&config);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].project.as_deref(), Some(TEST_PROJECT));
+        assert_eq!(jobs[0].text, base);
+        assert_eq!(jobs[1].project.as_deref(), Some(OTHER_PROJECT));
+        assert_eq!(jobs[1].text, extended);
+
+        // The same extension from the pending job's own project still
+        // replaces that job in place.
+        let extended_more = format!("{base}Assistant: noted.\nUser: also pin the MSRV.\n");
+        assert_eq!(
+            enqueue(&extended_more, TEST_PROJECT),
+            EnqueueOutcome::Replaced
+        );
+        let jobs = pending_jobs(&config);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].project.as_deref(), Some(TEST_PROJECT));
+        assert_eq!(jobs[0].text, extended_more);
+        assert_eq!(jobs[1].text, extended);
+    }
+
+    #[test]
+    fn pending_extension_replaces_only_a_job_with_the_same_project() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let path = tmp.path().join("memory_queue");
+        // Returns the outcome and the project the pending job ends up with.
         let replace = |pending: Option<&str>, incoming: Option<&str>| {
             let mut job = project_job(MemoryJobMode::Full, pending);
             job.text = "session transcript v1".into();
@@ -3068,20 +3203,29 @@ mod tests {
                 incoming,
             )
             .unwrap();
-            assert_eq!(outcome, Some(EnqueueOutcome::Replaced));
             let content = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(content.lines().count(), 1);
             let job: MemoryJob = serde_json::from_str(content.lines().next().unwrap()).unwrap();
-            job.project
+            assert_eq!(
+                job.text == "session transcript v1 plus a new turn",
+                outcome.is_some()
+            );
+            (outcome, job.project)
         };
+        let replaced = Some(EnqueueOutcome::Replaced);
+        let project = Some(TEST_PROJECT.to_string());
         assert_eq!(
-            replace(None, Some(TEST_PROJECT)).as_deref(),
-            Some(TEST_PROJECT)
+            replace(Some(TEST_PROJECT), Some(TEST_PROJECT)),
+            (replaced, project.clone())
         );
+        assert_eq!(replace(None, None), (replaced, None));
+        // Unknown equals only unknown; a different project never matches.
+        assert_eq!(replace(None, Some(TEST_PROJECT)), (None, None));
+        assert_eq!(replace(Some(TEST_PROJECT), None), (None, project.clone()));
         assert_eq!(
-            replace(Some(TEST_PROJECT), None).as_deref(),
-            Some(TEST_PROJECT)
+            replace(Some(TEST_PROJECT), Some(OTHER_PROJECT)),
+            (None, project)
         );
-        assert_eq!(replace(None, None), None);
     }
 
     #[test]
