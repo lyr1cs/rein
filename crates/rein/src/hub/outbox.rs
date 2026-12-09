@@ -500,16 +500,18 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
     })
 }
 
-/// After the hub took an id out: keep a tombstone while the memory row
-/// exists (a later forget must still reach the hub), drop the `hub_sent` row
-/// once it does not.
+/// After the hub took an id out: keep a tombstone while a later forget may
+/// still have to reach the hub, which is while the memory row exists, or
+/// when the id's outbox row is flagged forgotten right now (the forget
+/// arrived while this removal was in flight; that entry sends `forget` and
+/// then deletes the row). Otherwise drop the `hub_sent` row.
 fn mark_removed(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
         rusqlite::params![memory_id],
         |row| row.get(0),
     )?;
-    if exists {
+    if exists || flagged_forgotten(conn, memory_id)? {
         conn.execute(
             "UPDATE hub_sent
                 SET content_hash = '', sent_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -1588,6 +1590,101 @@ mod tests {
         let items = drain(&store);
         assert_eq!(items.len(), 1);
         assert_eq!(op(&items[0]), "withdraw");
+    }
+
+    /// A forget that arrives while the request removing the id is in flight
+    /// must still be sent: settling keeps a tombstone for it.
+    #[test]
+    fn an_id_forgotten_while_its_removal_is_in_flight_keeps_a_tombstone() {
+        // Replaced by a successor whose upsert is in flight.
+        let store = enabled_store();
+        let old = ltm(&store, "old");
+        drain(&store);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        let p = entry(&store, &new);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(
+            ids(&item_json(&new, &r).unwrap(), "supersedes"),
+            vec![old.clone()]
+        );
+        forget(&store, &old);
+        settle(&store, &p, &r, Some(PushStatus::Stored)).unwrap();
+        assert_eq!(
+            sent(&store, &old).as_deref(),
+            Some(""),
+            "tombstone, not gone"
+        );
+        let p = entry(&store, &old);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "forget");
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!(sent(&store, &old), None);
+        assert_eq!(seq_of(&store, &old), None);
+        assert!(drain(&store).is_empty());
+
+        // Not live, its withdraw in flight.
+        let store = enabled_store();
+        let id = ltm(&store, "text");
+        drain(&store);
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET status = 'deprecated' WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        let p = entry(&store, &id);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "withdraw");
+        forget(&store, &id);
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!(
+            sent(&store, &id).as_deref(),
+            Some(""),
+            "tombstone, not gone"
+        );
+        let p = entry(&store, &id);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "forget");
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
+
+        // Without a forget, the same two settles delete the row.
+        let store = enabled_store();
+        let old = ltm(&store, "old");
+        let gone = ltm(&store, "gone");
+        drain(&store);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        let p = entry(&store, &new);
+        let r = resolve(&store, &p, true).unwrap();
+        store.delete(&old).unwrap();
+        settle(&store, &p, &r, Some(PushStatus::Stored)).unwrap();
+        assert_eq!(
+            sent(&store, &old),
+            None,
+            "replaced, row missing, not forgotten"
+        );
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET status = 'deprecated' WHERE id = ?1",
+                rusqlite::params![gone],
+            )
+            .unwrap();
+        let p = entry(&store, &gone);
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "withdraw");
+        store.delete(&gone).unwrap();
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!(
+            sent(&store, &gone),
+            None,
+            "withdrawn, row missing, not forgotten"
+        );
+        assert!(drain(&store).is_empty());
+        assert_eq!(sent_rows(&store), 1);
     }
 
     /// Settling a "nothing" must not drop a tombstone whose entry was marked
