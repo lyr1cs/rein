@@ -493,20 +493,28 @@ pub fn handle_proxy_off() -> anyhow::Result<()> {
 }
 
 // The `rein hub` handlers only print: what they do, and every line of
-// text, is in `rein::hub::admin`, where it is tested.
+// text, is in `rein::hub::admin`, where it is tested. A local failure of
+// any of them is returned as a fixed sentence with the kind of the error
+// (`render_failure`, for a push `render_push_failure`), not the error's own
+// text, which can quote the database path.
 
 pub fn handle_hub_enable(
     store: &store::SqliteStore,
     config: &ReinConfig,
     opts: rein::hub::admin::EnableOptions,
 ) -> anyhow::Result<()> {
-    let outcome = rein::hub::admin::enable(store, config, &opts)?;
+    let outcome = match rein::hub::admin::enable(store, config, &opts) {
+        Ok(outcome) => outcome,
+        Err(error) => anyhow::bail!(rein::hub::admin::render_failure("enable", &error)),
+    };
     print!("{}", outcome.render());
     Ok(())
 }
 
 pub fn handle_hub_disable(store: &store::SqliteStore) -> anyhow::Result<()> {
-    rein::hub::admin::disable(store)?;
+    if let Err(error) = rein::hub::admin::disable(store) {
+        anyhow::bail!(rein::hub::admin::render_failure("disable", &error));
+    }
     print!("{}", rein::hub::admin::DISABLED_TEXT);
     Ok(())
 }
@@ -516,7 +524,10 @@ pub fn handle_hub_status(
     config: &ReinConfig,
     json: bool,
 ) -> anyhow::Result<()> {
-    let status = rein::hub::admin::status(store, config)?;
+    let status = match rein::hub::admin::status(store, config) {
+        Ok(status) => status,
+        Err(error) => anyhow::bail!(rein::hub::admin::render_failure("status", &error)),
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&status)?);
     } else {
@@ -888,6 +899,103 @@ pub fn handle_providers_vendors(json: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hub_options(url: &str) -> rein::hub::admin::EnableOptions {
+        rein::hub::admin::EnableOptions {
+            hub_url: url.to_string(),
+            allow_http: false,
+            push_after_gc: true,
+            moved: false,
+            reset: false,
+        }
+    }
+
+    /// A store with hub sync enabled for a loopback address nothing
+    /// listens on (no test here gets as far as a request), and one hub
+    /// table dropped under it.
+    fn hub_store_without(table: &str) -> store::SqliteStore {
+        let store = store::SqliteStore::in_memory().expect("in-memory store");
+        rein::hub::admin::enable(
+            &store,
+            &ReinConfig::default(),
+            &hub_options("http://127.0.0.1:9"),
+        )
+        .expect("enable");
+        store
+            .conn()
+            .execute_batch(&format!("DROP TABLE {table}"))
+            .expect("drop");
+        store
+    }
+
+    fn assert_kind_only(command: &str, failed: anyhow::Result<()>) {
+        let text = format!("{:#}", failed.expect_err("the handler fails"));
+        assert!(
+            text.starts_with(&format!("hub {command} failed with a local database")),
+            "{command}: {text}"
+        );
+        for raw in ["no such table", "hub_outbox", "hub_state", "database error"] {
+            assert!(!text.contains(raw), "{command}: {text}");
+        }
+    }
+
+    /// The four `rein hub` handlers report a local database failure as a
+    /// fixed sentence and a kind: the error's own text can quote the
+    /// database path.
+    #[test]
+    fn the_hub_handlers_report_a_failing_store_without_the_error_text() {
+        let config = ReinConfig::default();
+        assert_kind_only(
+            "enable",
+            handle_hub_enable(
+                &hub_store_without("hub_outbox"),
+                &config,
+                hub_options("http://127.0.0.1:9"),
+            ),
+        );
+        assert_kind_only(
+            "disable",
+            handle_hub_disable(&hub_store_without("hub_state")),
+        );
+        for json in [false, true] {
+            assert_kind_only(
+                "status",
+                handle_hub_status(&hub_store_without("hub_outbox"), &config, json),
+            );
+        }
+        // The push fails on its first read of the queue, before it builds
+        // a client: nothing is sent anywhere.
+        for dry_run in [false, true] {
+            assert_kind_only(
+                "push",
+                handle_hub_push(&hub_store_without("hub_outbox"), &config, dry_run, None),
+            );
+        }
+    }
+
+    /// What `rein hub enable` refuses with by its own decision is still
+    /// shown as it is, and the handlers succeed on a healthy store.
+    #[test]
+    fn the_hub_enable_handler_keeps_its_own_refusals_readable() {
+        let config = ReinConfig::default();
+        let store = store::SqliteStore::in_memory().expect("in-memory store");
+        let refused = handle_hub_enable(&store, &config, hub_options("ftp://127.0.0.1"))
+            .expect_err("not a usable URL");
+        assert!(
+            format!("{refused:#}").contains("the hub URL is not usable"),
+            "{refused:#}"
+        );
+        handle_hub_enable(&store, &config, hub_options("http://127.0.0.1:9")).expect("enable");
+        let refused = handle_hub_enable(&store, &config, hub_options("http://127.0.0.1:10"))
+            .expect_err("another address");
+        assert!(
+            format!("{refused:#}").contains("--moved")
+                && format!("{refused:#}").contains("--reset"),
+            "{refused:#}"
+        );
+        handle_hub_status(&store, &config, false).expect("status");
+        handle_hub_disable(&store).expect("disable");
+    }
 
     #[test]
     fn keys_set_names_the_right_check_for_keys_that_are_not_provider_keys() {

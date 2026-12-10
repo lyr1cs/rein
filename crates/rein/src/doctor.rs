@@ -3953,7 +3953,11 @@ fn format_judge_calibration_surface(
 /// hub table that is missing and says what that breaks
 /// (`hub::admin::missing_tables`). And whatever the switch says, a WARN for
 /// an `ever_enabled` that holds anything but the text `1`
-/// (`hub::admin::EVER_ENABLED_DAMAGED`).
+/// (`hub::admin::EVER_ENABLED_DAMAGED`), for the marker an open leaves when
+/// it recreates a hub table (`hub::admin::HUB_TABLES_RECREATED`, until `rein
+/// hub enable` runs), and for rows in `hub_sent` or `hub_outbox` while no
+/// setting says the hub was ever used
+/// (`hub::admin::HUB_ROWS_WITHOUT_SETTINGS`).
 fn check_hub_sync(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
     check_hub_sync_with(store, config, &crate::hub::push::TokenSource::Config)
 }
@@ -4460,6 +4464,85 @@ mod tests {
             true,
         );
         assert_eq!(off.status, CheckStatus::Ok, "{off:?}");
+    }
+
+    /// A hub table that an open recreated: the check warns for as long as
+    /// the marker is there, enabled or not, says what to run, and is quiet
+    /// again after `rein hub enable`.
+    #[test]
+    fn hub_sync_check_warns_while_a_recreated_table_is_marked() {
+        for table in ["hub_state", "hub_outbox", "hub_sent"] {
+            for ever_enabled in [true, false] {
+                let tempdir = tempfile::tempdir().unwrap();
+                let config = temp_config(&tempdir);
+                let token = crate::hub::push::TokenSource::Fixed(Some(
+                    "hubtok-TESTVALUE-0000-3f2a".to_string(),
+                ));
+                {
+                    let store = config.open_store().unwrap();
+                    if ever_enabled {
+                        hub_enable(&store, "https://hub.example/secret-base-path", false);
+                    }
+                    store
+                        .conn()
+                        .execute_batch(&format!("DROP TABLE {table}"))
+                        .unwrap();
+                }
+                // The next open recreates the table and leaves the marker.
+                let store = config.open_store().unwrap();
+                let check = check_hub_sync_with(&store, &config, &token);
+                assert_eq!(check.status, CheckStatus::Warn, "{table}: {check:?}");
+                assert!(
+                    check.message.contains("was recreated empty")
+                        && check.message.contains("rein hub enable")
+                        && check.message.contains("--reset"),
+                    "{table}: {}",
+                    check.message
+                );
+                assert!(!check.message.contains("is missing"), "{}", check.message);
+                for secret in ["TESTVALUE", "secret-base-path", "hub.example", "https"] {
+                    assert!(!check.message.contains(secret), "{}", check.message);
+                }
+                hub_enable(&store, "https://hub.example/secret-base-path", false);
+                let check = check_hub_sync_with(&store, &config, &token);
+                assert_eq!(check.status, CheckStatus::Ok, "{table}: {check:?}");
+            }
+        }
+    }
+
+    /// Rows in the hub's tables although nothing says hub sync was ever
+    /// enabled: the settings were lost, and the check says so.
+    #[test]
+    fn hub_sync_check_warns_about_hub_rows_without_settings() {
+        for rows in [
+            "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES ('m', 'h', 't')",
+            "INSERT INTO hub_outbox (memory_id, seq, enqueued_at) VALUES ('m', 1, 't')",
+        ] {
+            let check = hub_check(|store| store.conn().execute_batch(rows).unwrap(), true);
+            assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
+            assert!(
+                check
+                    .message
+                    .starts_with("disabled; the hub tables hold rows"),
+                "{}",
+                check.message
+            );
+            // With the switch on, or `ever_enabled` set, it is not said.
+            for key in ["enabled", "ever_enabled"] {
+                let check = hub_check(
+                    |store| {
+                        store.conn().execute_batch(rows).unwrap();
+                        hub_set(store, key, "1");
+                    },
+                    true,
+                );
+                assert!(
+                    !check.message.contains("the hub tables hold rows"),
+                    "{key}: {}",
+                    check.message
+                );
+            }
+        }
     }
 
     #[test]

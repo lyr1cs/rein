@@ -80,8 +80,9 @@ pub struct PushReport {
     /// contradicting statuses or for another `rev`. They stay pending, at
     /// the tail.
     pub unanswered: usize,
-    /// Entries skipped because of a local error while they were resolved.
-    /// They stay pending, at the tail.
+    /// Entries skipped because of a local error while they were resolved,
+    /// and outbox rows that could not be read. They stay pending, at the
+    /// tail (a row without a usable `memory_id` is deleted).
     pub errors: usize,
     pub deferred: usize,
     pub remaining: usize,
@@ -177,7 +178,9 @@ impl Default for Settings {
 ///
 /// A local error while one entry is resolved does not end the push: the
 /// entry moves to the tail, `errors` counts it and the result is `partial`
-/// unless something else stopped the push.
+/// unless something else stopped the push. The same holds for an outbox
+/// row that cannot be read ([`Pusher::set_aside`]; one without a usable
+/// `memory_id` is deleted).
 ///
 /// Sync on purpose. Inside a tokio runtime it must be a multi-thread one
 /// (`block_in_place`).
@@ -269,12 +272,16 @@ fn push_checked(
         return dry_run(store, max_items, page_size);
     }
 
+    let bridge = Bridge::new()?;
+    let mut pusher = Pusher::new(store, &client, &bridge, max_items);
+    // First: a `seq` that is not a number breaks the `seq` of every mark
+    // made after it, the reconciliation's included.
+    pusher.set_aside_unpaged()?;
+
     // Under the lock, like `rein hub enable`, and before the walk reads how
     // far the outbox goes: what this marks is walked by this push.
     reconcile_if_due(store, chrono::Utc::now());
 
-    let bridge = Bridge::new()?;
-    let mut pusher = Pusher::new(store, &client, &bridge, max_items);
     pusher.run(page_size)?;
     let mut report = pusher.report;
     report.result = outcome(pusher.stopped, pusher.sent_any, &report);
@@ -376,22 +383,30 @@ fn record(store: &SqliteStore, result: &str) -> ReinResult<()> {
 /// Walks the outbox the way a push does and counts what it would send.
 /// Reads only: no `rev` is drawn and no row is settled, not even one that
 /// resolves to nothing. An entry that cannot be resolved is counted in
-/// `errors`.
+/// `errors`, and so is a row that cannot be read (one a push would move to
+/// the tail or delete, [`Pusher::set_aside`]).
 fn dry_run(store: &SqliteStore, max_items: usize, page_size: usize) -> ReinResult<PushReport> {
     let mut report = PushReport::new("dry_run");
+    // Rows no page reaches: a push would set them aside first.
+    report.errors += outbox::unpaged(store)?.len();
     let bound = outbox::max_seq(store)?;
     // One walk, one record of which ids live rows list.
     let listed = outbox::Listed::new();
-    let mut after: Option<(i64, String)> = None;
+    let mut after: Option<outbox::Cursor> = None;
     let mut counted = 0usize;
     'walk: loop {
-        let cursor = after.as_ref().map(|(seq, id)| (*seq, id.as_str()));
-        let page = outbox::pending_after(store, cursor, bound, page_size)?;
+        let page = outbox::pending_after(store, after.as_ref(), bound, page_size)?;
         let last_page = page.len() < page_size;
-        for p in page {
+        for row in page {
             if counted >= max_items {
                 break 'walk;
             }
+            after = Some(row.cursor());
+            let Some(p) = row.entry() else {
+                // A row that cannot be read: a push would set it aside.
+                report.errors += 1;
+                continue;
+            };
             match outbox::resolve_listed(store, &p, false, &listed) {
                 Ok(Resolution::Upsert { .. }) => report.upserted += 1,
                 Ok(Resolution::Withdraw { .. }) => report.withdrawn += 1,
@@ -401,7 +416,6 @@ fn dry_run(store: &SqliteStore, max_items: usize, page_size: usize) -> ReinResul
                 Err(_) => report.errors += 1,
             }
             counted = report.upserted + report.withdrawn + report.forgotten;
-            after = Some((p.seq, p.memory_id));
         }
         if last_page {
             break;
@@ -602,18 +616,24 @@ impl<'a> Pusher<'a> {
         // the hub names in `not_removed`: `withdraw_unremoved`, below.)
         let bound = outbox::max_seq(self.store)?;
         let mut deferred: Vec<Pending> = Vec::new();
-        let mut after: Option<(i64, String)> = None;
+        let mut after: Option<outbox::Cursor> = None;
         'walk: loop {
-            let cursor = after.as_ref().map(|(seq, id)| (*seq, id.as_str()));
             // The page is read into memory: no statement stays open while
             // a request is in flight.
-            let page = outbox::pending_after(self.store, cursor, bound, page_size)?;
+            let page = outbox::pending_after(self.store, after.as_ref(), bound, page_size)?;
             let last_page = page.len() < page_size;
-            for p in page {
+            for row in page {
                 if self.stopped.is_some() || self.queued >= self.max_items {
                     break 'walk;
                 }
-                after = Some((p.seq, p.memory_id.clone()));
+                after = Some(row.cursor());
+                let p = match row {
+                    outbox::PendingRow::Entry(p) => p,
+                    outbox::PendingRow::Damaged(damaged) => {
+                        self.set_aside(&damaged)?;
+                        continue;
+                    }
+                };
                 if let Some(waiting) = self.look(p, false)? {
                     deferred.push(waiting);
                 }
@@ -746,6 +766,34 @@ impl<'a> Pusher<'a> {
         Ok(())
     }
 
+    /// An outbox row that cannot be read (a `memory_id`, `seq` or
+    /// `forgotten` of the wrong type): one such row must not end the push,
+    /// nor keep the rows on its page from being read. It is moved to the
+    /// tail, or deleted when it has no usable `memory_id`
+    /// ([`outbox::set_aside`]), and counted in `errors`. If that write
+    /// fails, the database is at fault and the error ends the push. The
+    /// WARN line names nothing.
+    fn set_aside(&mut self, damaged: &outbox::Damaged) -> ReinResult<()> {
+        outbox::set_aside(self.store, damaged)?;
+        self.report.errors += 1;
+        if damaged.nameless {
+            tracing::warn!("hub push deleted an outbox entry without a usable memory id");
+        } else {
+            tracing::warn!("hub push moved an outbox entry it could not read to the tail");
+        }
+        Ok(())
+    }
+
+    /// Sets aside the rows no page of the walk reaches
+    /// ([`outbox::unpaged`]). Before anything else in a push: while one of
+    /// them is there, no mark gets a fresh `seq`.
+    fn set_aside_unpaged(&mut self) -> ReinResult<()> {
+        for damaged in outbox::unpaged(self.store)? {
+            self.set_aside(&damaged)?;
+        }
+        Ok(())
+    }
+
     /// An entry that needs no send is done; it is settled with the others
     /// of its page ([`Pusher::settle_waiting`]).
     fn settle_unsent(&mut self, pending: Pending) {
@@ -762,13 +810,29 @@ impl<'a> Pusher<'a> {
     /// had been settled at once: no resolution reads another entry's
     /// outbox row except through the walk's record of listed ids, and an
     /// entry that needs nothing lists no id the hub holds.
+    ///
+    /// When the page's transaction fails, its rows are settled one by one
+    /// and those that still fail are moved to the tail and counted in
+    /// `errors` ([`outbox::settle_nothing`]): one row that cannot be
+    /// settled does not end the push. A database that is locked by another
+    /// connection does, as before: that error is returned.
     fn settle_waiting(&mut self) -> ReinResult<()> {
         if self.nothing.is_empty() {
             return Ok(());
         }
         let rows = std::mem::take(&mut self.nothing);
-        outbox::settle_nothing(self.store, &rows)?;
-        self.settled_any = true;
+        let failed = outbox::settle_nothing(self.store, &rows)?;
+        if failed.len() < rows.len() {
+            self.settled_any = true;
+        }
+        // Normally none. A row that cannot be settled goes to the tail
+        // like one that cannot be resolved; if that fails too, the
+        // database is at fault and the error ends the push.
+        for pending in failed {
+            outbox::reseq(self.store, pending)?;
+            self.report.errors += 1;
+            tracing::warn!("hub push skipped an entry it could not settle");
+        }
         Ok(())
     }
 
@@ -1367,10 +1431,8 @@ mod tests {
             let found = stmt
                 .query_map([], |r| {
                     let cells: Vec<String> = (0..5)
-                        .map(|i| {
-                            r.get::<_, rusqlite::types::Value>(i)
-                                .map(|v| format!("{v:?}"))
-                        })
+                        // As stored: text that is not UTF-8 included.
+                        .map(|i| r.get_ref(i).map(|v| format!("{v:?}")))
                         .collect::<Result<_, _>>()?;
                     Ok(cells.join("|"))
                 })
@@ -6614,6 +6676,335 @@ mod tests {
         let report = push(&store);
         assert_eq!(report.stale, 1);
         assert_eq!(withdrawals(&stub).len(), 1);
+    }
+
+    /// The pass that withdraws the ids named in `not_removed` does not run
+    /// in a push that stopped: here the request after the survivor's
+    /// upsert is refused with 401. The id is then still "may hold" and
+    /// pending, and nothing was sent for it. The next push, which
+    /// reconciles first (so the survivor lists the id again and the walk
+    /// defers it), still ends with the id withdrawn: its own item goes out
+    /// in the pass, without the defer rule. No loop.
+    #[test]
+    fn a_not_removed_id_whose_pass_was_cut_off_is_withdrawn_by_the_next_push() {
+        let mut refused = false;
+        let stub = StubServer::start_with(move |req| {
+            let big = items(req)
+                .iter()
+                .any(|item| item["content"].as_str().is_some_and(|c| c.len() > 100_000));
+            if big && !refused {
+                refused = true;
+                return (401, String::new());
+            }
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    if item["op"] == "upsert" {
+                        json!({"origin_id": item["origin_id"], "status": "stored",
+                               "rev": item["rev"], "not_removed": item["supersedes"]})
+                    } else {
+                        json!({"origin_id": item["origin_id"], "status": "removed",
+                               "rev": item["rev"]})
+                    }
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        // Too large to share a request: it goes out after the survivor's.
+        let big = ltm(&store, &"x".repeat(600 * 1024));
+
+        let before = stub.requests().len();
+        let report = push(&store);
+        assert_eq!(report.result, "unauthorized");
+        assert_eq!((report.upserted, report.withdrawn), (1, 0));
+        let sent_now = items_after(&stub, before);
+        assert_eq!(sent_now.len(), 2, "the survivor, then the refused one");
+        assert_eq!(sent_now[0]["origin_id"], new.as_str());
+        assert_eq!(sent_now[0]["supersedes"], json!([old]));
+        assert_eq!(sent_now[1]["origin_id"], big.as_str());
+        assert!(withdrawals(&stub).is_empty(), "the pass did not run");
+        assert!(held(&store, &new));
+        assert!(maybe(&store, &old), "still may hold");
+        let mut pending = outbox_ids(&store);
+        pending.sort();
+        let mut expected = vec![old.clone(), big.clone()];
+        expected.sort();
+        assert_eq!(pending, expected, "still pending");
+
+        // The reconciliation puts the id on the survivor's list again.
+        reconcile_is_due(&store);
+        let before = stub.requests().len();
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.deferred, 0);
+        let sent_now = items_after(&stub, before);
+        let upsert = sent_now
+            .iter()
+            .find(|item| item["origin_id"] == new.as_str())
+            .expect("the survivor is sent again");
+        assert_eq!(upsert["supersedes"], json!([old]), "it lists the id again");
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 1);
+        assert_eq!(sent_withdraws[0]["origin_id"], old.as_str());
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "withdrawn");
+        assert!(held(&store, &big));
+        assert!(outbox_ids(&store).is_empty(), "nothing is pending");
+
+        // And a further push, reconciled or not, sends nothing.
+        reconcile_is_due(&store);
+        let before = stub.requests().len();
+        assert_eq!(push(&store).result, "ok");
+        assert_eq!(stub.requests().len(), before);
+    }
+
+    /// An id the hub named in `not_removed` that is live again by the time
+    /// of the pass (another connection cleared its `superseded_by` while
+    /// the survivor's upsert was in flight) is uploaded, not withdrawn.
+    #[test]
+    fn a_not_removed_id_that_is_live_again_is_upserted_not_withdrawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let mut acted = false;
+        let stub = StubServer::start_with(move |req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    if item["op"] != "upsert" {
+                        return json!({"origin_id": item["origin_id"], "status": "removed"});
+                    }
+                    let listed = item["supersedes"].as_array().unwrap();
+                    if listed.is_empty() || acted {
+                        return json!({"origin_id": item["origin_id"], "status": "stored"});
+                    }
+                    acted = true;
+                    let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+                    other
+                        .conn()
+                        .execute(
+                            "UPDATE memories SET superseded_by = NULL WHERE id = ?1",
+                            rusqlite::params![listed[0].as_str().unwrap()],
+                        )
+                        .unwrap();
+                    json!({"origin_id": item["origin_id"], "status": "stored",
+                           "not_removed": item["supersedes"]})
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = file_store(&dir, &stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+
+        let before = stub.requests().len();
+        let report = push(&store);
+        assert_eq!(
+            (report.result, report.upserted, report.withdrawn),
+            ("ok", 2, 0)
+        );
+        let sent_now = items_after(&stub, before);
+        assert_eq!(sent_now.len(), 2, "{sent_now:?}");
+        assert_eq!(sent_now[0]["origin_id"], new.as_str());
+        assert_eq!(sent_now[1]["op"], "upsert");
+        assert_eq!(sent_now[1]["origin_id"], old.as_str());
+        assert!(withdrawals(&stub).is_empty());
+        assert!(held(&store, &old) && held(&store, &new));
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    // ── one damaged outbox row among good ones ──────────────────────────
+
+    fn push_paged(store: &SqliteStore, page_size: usize, dry_run: bool) -> PushReport {
+        let opts = PushOptions {
+            dry_run,
+            max_items: None,
+        };
+        let settings = Settings {
+            page_size,
+            ..settings()
+        };
+        run_push_with(store, &config(), opts, settings).unwrap()
+    }
+
+    /// A `seq` or `forgotten` of the wrong type on one row: the row is
+    /// moved to the tail and counted in `errors`, the push ends `partial`,
+    /// and the rows around it are sent. Before, the page it was on could
+    /// not be read (or, for a `seq` that is text or a BLOB, the bound of
+    /// the walk could not) and the push failed as a whole, every time.
+    #[test]
+    fn a_row_with_a_value_of_the_wrong_type_is_skipped_and_the_others_are_sent() {
+        for damage in [
+            "seq = 'abc'",
+            "seq = x'ff00'",
+            "seq = 1.5",
+            "seq = 1e300",
+            "forgotten = 'x'",
+            "forgotten = x'ff00'",
+            "forgotten = 0.5",
+        ] {
+            for page_size in [1, 2, PAGE_SIZE] {
+                let stub = accepting_stub();
+                let store = hub_store(&stub.url);
+                let ids = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
+                let shown = format!("{damage}, pages of {page_size}");
+                store
+                    .conn()
+                    .execute(
+                        &format!("UPDATE hub_outbox SET {damage} WHERE memory_id = ?1"),
+                        rusqlite::params![ids[1]],
+                    )
+                    .unwrap();
+
+                // A dry run counts it and moves nothing.
+                let before = hub_tables(&store);
+                let report = push_paged(&store, page_size, true);
+                assert_eq!(
+                    (report.result, report.upserted, report.errors),
+                    ("dry_run", 2, 1),
+                    "{shown}"
+                );
+                assert_eq!(hub_tables(&store), before, "{shown}");
+
+                let report = push_paged(&store, page_size, false);
+                assert_eq!((report.result, report.errors), ("partial", 1), "{shown}");
+                assert!(held(&store, &ids[0]) && held(&store, &ids[2]), "{shown}");
+                assert!(report.upserted >= 2, "{shown}");
+
+                if damage.starts_with("seq") {
+                    // Moving the row gave it a `seq` that can be read: the
+                    // next push sends it, if this one had not already.
+                    let report = push_paged(&store, page_size, false);
+                    assert_eq!((report.result, report.errors), ("ok", 0), "{shown}");
+                    assert!(held(&store, &ids[1]), "{shown}");
+                    assert!(outbox_ids(&store).is_empty(), "{shown}");
+                } else {
+                    // Nothing can say what the flag was: the row stays, at
+                    // the tail, and every push says so.
+                    let rows: i64 = store
+                        .conn()
+                        .query_row("SELECT COUNT(*) FROM hub_outbox", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(rows, 1, "{shown}");
+                    let later = ltm(&store, "later");
+                    let report = push_paged(&store, page_size, false);
+                    assert_eq!(
+                        (report.result, report.errors, report.upserted),
+                        ("partial", 1, 1),
+                        "{shown}"
+                    );
+                    assert!(held(&store, &later), "{shown}");
+                }
+            }
+        }
+    }
+
+    /// A row whose `memory_id` is not usable text identifies nothing: the
+    /// push deletes it, counts an error, and sends the rows around it.
+    #[test]
+    fn a_row_without_a_usable_memory_id_is_deleted_and_the_others_are_sent() {
+        for (id, seq) in [
+            ("NULL", "1"),
+            ("NULL", "3"),
+            ("x'ff00'", "2"),
+            ("CAST(x'ff' AS TEXT)", "2"),
+            ("NULL", "'abc'"),
+        ] {
+            for page_size in [1, 2, PAGE_SIZE] {
+                let stub = accepting_stub();
+                let store = hub_store(&stub.url);
+                let ids = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
+                let shown = format!("id {id}, seq {seq}, pages of {page_size}");
+                store
+                    .conn()
+                    .execute_batch(&format!(
+                        "INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+                         VALUES ({id}, {seq}, 't')"
+                    ))
+                    .unwrap();
+
+                let before = hub_tables(&store);
+                let report = push_paged(&store, page_size, true);
+                assert_eq!(
+                    (report.result, report.upserted, report.errors),
+                    ("dry_run", 3, 1),
+                    "{shown}"
+                );
+                assert_eq!(hub_tables(&store), before, "{shown}");
+
+                let report = push_paged(&store, page_size, false);
+                assert_eq!(
+                    (report.result, report.upserted, report.errors),
+                    ("partial", 3, 1),
+                    "{shown}"
+                );
+                assert!(ids.iter().all(|id| held(&store, id)), "{shown}");
+                assert_eq!(report.remaining, 0, "the row is gone: {shown}");
+
+                let report = push_paged(&store, page_size, false);
+                assert_eq!((report.result, report.errors), ("ok", 0), "{shown}");
+            }
+        }
+    }
+
+    /// The rows of a page that need nothing are settled in one
+    /// transaction. When that fails for one of them, every time, the push
+    /// must not fail as a whole, every time, with that row and every row
+    /// behind it still in the queue: the page is settled row by row, the
+    /// one that fails moves to the tail and is counted, and the walk goes
+    /// on.
+    #[test]
+    fn a_row_that_cannot_be_settled_does_not_hold_back_the_rows_around_it() {
+        for page_size in [2, PAGE_SIZE] {
+            let stub = accepting_stub();
+            let store = hub_store(&stub.url);
+            let ids: Vec<String> = (0..7)
+                .map(|n| ltm(&store, &format!("memory {n}")))
+                .collect();
+            assert_eq!(push(&store).upserted, 7);
+            // Every row comes back and needs nothing; one more memory is
+            // new.
+            reconcile_is_due(&store);
+            let before = stub.requests().len();
+            outbox::FAIL_SETTLE_OF.with(|id| *id.borrow_mut() = Some(ids[2].clone()));
+            let late = ltm(&store, "new");
+            // The reconciliation puts the seven rows one above this.
+            let tail = seq_of(&store, &late).unwrap() + 1;
+            let pushed = run_push_with(
+                &store,
+                &config(),
+                PushOptions::default(),
+                Settings {
+                    page_size,
+                    ..settings()
+                },
+            );
+            outbox::FAIL_SETTLE_OF.with(|id| *id.borrow_mut() = None);
+            let report = pushed.expect("the push does not fail as a whole");
+            assert_eq!(
+                (report.result, report.errors, report.upserted),
+                ("partial", 1, 1),
+                "pages of {page_size}"
+            );
+            assert_eq!(outbox_ids(&store), [ids[2].clone()], "only that row");
+            assert_eq!(report.remaining, 1);
+            assert!(held(&store, &late));
+            assert_eq!(items_after(&stub, before).len(), 1);
+            assert!(
+                seq_of(&store, &ids[2]).unwrap() > tail,
+                "moved to the tail: it cannot keep its place"
+            );
+
+            // Once it can be settled, the next push does.
+            let report = push(&store);
+            assert_eq!((report.result, report.errors), ("ok", 0));
+            assert!(outbox_ids(&store).is_empty());
+        }
     }
 
     // ── what the rows a reconciliation adds cost ────────────────────────

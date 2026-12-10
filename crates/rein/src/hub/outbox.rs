@@ -52,7 +52,9 @@ use rusqlite::{Connection, OptionalExtension};
 /// counter was repaired during that push: the id then keeps this value.
 pub const MAYBE_HASH: &str = "?";
 
-/// One `hub_outbox` row as read by [`pending_after`] and [`pending_entry`].
+/// One `hub_outbox` row as read by [`pending_after`] and [`pending_entry`],
+/// when its values are of the types they are written with
+/// ([`PendingRow::Entry`]).
 pub struct Pending {
     pub memory_id: String,
     pub seq: i64,
@@ -371,9 +373,10 @@ fn append_supersedes(conn: &Connection, target: &str, ids: &[String]) -> rusqlit
     Ok(())
 }
 
-/// Whether `rein hub enable` ever ran on this database
+/// Whether hub sync is or ever was in use on this database
 /// ([`state::ever_enabled`]: a row under `ever_enabled` with any value but
-/// the text `0`, so a damaged value reads as enabled). The notes below
+/// the text `0`, so a damaged value reads as enabled, or a switch that is
+/// on, so a lost row does too). The notes below
 /// keep what a later enable could not reconstruct, which only matters once
 /// the hub has been used; before that they record nothing, so a database
 /// that never uses the hub gets no outbox rows. False on any error,
@@ -441,8 +444,8 @@ pub fn note_resurrected(conn: &Connection, victim: &str, predecessor: &str) {
 /// every memory it had superseded becomes live again, and each is noted
 /// with [`note_resurrected`]. Call while the victim's row still exists.
 ///
-/// On a database where the hub was never enabled this reads one `hub_state`
-/// row and nothing else. Never fails: an error while looking for the
+/// On a database where the hub was never enabled this runs one statement on
+/// `hub_state` and nothing else. Never fails: an error while looking for the
 /// predecessors is dropped like any other note's, so the delete this rides
 /// on goes through.
 pub fn note_resurrections(conn: &Connection, victim: &str) {
@@ -469,9 +472,10 @@ pub fn note_resurrections(conn: &Connection, victim: &str) {
 /// [`hub_ever_enabled`] for the forget note, which must not be lost to an
 /// error: a database without the `hub_state` table was never enabled, and
 /// any other failure to read the row is returned. The row is read like
-/// everywhere ([`state::ever_enabled`]): a damaged value is enabled, and
-/// the flag is written. Two reads on a database that never enabled the hub
-/// (the schema, then the row).
+/// everywhere ([`state::ever_enabled`]): a damaged value is enabled, and so
+/// is a missing one while the switch is on, and the flag is written. Two
+/// reads on a database that never enabled the hub (the schema, then one
+/// statement for the two rows).
 fn hub_ever_enabled_or_error(conn: &Connection) -> rusqlite::Result<bool> {
     let has_table: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master
@@ -858,59 +862,175 @@ pub fn reconcile(store: &SqliteStore, at: &str) -> ReinResult<usize> {
     })
 }
 
-/// Up to `limit` outbox rows in `seq, memory_id` order. Only tests read
-/// the outbox this way; a push pages through it ([`pending_after`]).
+/// Up to `limit` outbox rows in `seq, memory_id` order, without the rows
+/// that cannot be read ([`PendingRow::Damaged`]). Only tests read the
+/// outbox this way; a push pages through it ([`pending_after`]).
 #[cfg(test)]
 pub fn pending(store: &SqliteStore, limit: usize) -> ReinResult<Vec<Pending>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = store.conn().prepare(
-        "SELECT memory_id, seq, forgotten, supersedes FROM hub_outbox
+        "SELECT memory_id, seq, forgotten, supersedes, rowid FROM hub_outbox
          ORDER BY seq, memory_id LIMIT ?1",
     )?;
     let rows = stmt
         .query_map(rusqlite::params![limit], read_pending)?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    Ok(rows.into_iter().filter_map(PendingRow::entry).collect())
 }
 
-fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pending> {
-    // Read as whatever is stored: one damaged value must not make the
-    // whole page unreadable.
+/// A stored value kept exactly as SQLite handed it out, to be bound to a
+/// statement again: text keeps its bytes also when they are not UTF-8, so
+/// it still compares as the text it is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cell {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+impl From<rusqlite::types::ValueRef<'_>> for Cell {
+    fn from(value: rusqlite::types::ValueRef<'_>) -> Self {
+        use rusqlite::types::ValueRef;
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(n) => Self::Integer(n),
+            ValueRef::Real(n) => Self::Real(n),
+            ValueRef::Text(bytes) => Self::Text(bytes.to_vec()),
+            ValueRef::Blob(bytes) => Self::Blob(bytes.to_vec()),
+        }
+    }
+}
+
+impl rusqlite::ToSql for Cell {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        use rusqlite::types::{ToSqlOutput, ValueRef};
+        Ok(ToSqlOutput::Borrowed(match self {
+            Self::Null => ValueRef::Null,
+            Self::Integer(n) => ValueRef::Integer(*n),
+            Self::Real(n) => ValueRef::Real(*n),
+            Self::Text(bytes) => ValueRef::Text(bytes),
+            Self::Blob(bytes) => ValueRef::Blob(bytes),
+        }))
+    }
+}
+
+/// Where a page of the outbox ended: the `seq` and the `memory_id` of its
+/// last row, as stored, whatever their types.
+pub type Cursor = (Cell, Cell);
+
+/// An outbox row whose `memory_id`, `seq` or `forgotten` is not of the
+/// type the column is written with, so that no [`Pending`] can be made of
+/// it. A push sets it aside ([`set_aside`]); it is never resolved.
+pub struct Damaged {
+    /// The row is addressed by this: its `memory_id` or `seq` may be a
+    /// value no comparison in a statement finds.
+    rowid: i64,
+    /// The `memory_id` is not text (or not UTF-8): the row identifies no
+    /// memory.
+    pub nameless: bool,
+    cursor: Cursor,
+}
+
+/// One outbox row as a page hands it out.
+pub enum PendingRow {
+    Entry(Pending),
+    Damaged(Damaged),
+}
+
+impl PendingRow {
+    /// The row when it could be read.
+    pub fn entry(self) -> Option<Pending> {
+        match self {
+            Self::Entry(pending) => Some(pending),
+            Self::Damaged(_) => None,
+        }
+    }
+
+    /// What [`pending_after`] takes to go on behind this row.
+    pub fn cursor(&self) -> Cursor {
+        match self {
+            Self::Entry(pending) => (
+                Cell::Integer(pending.seq),
+                Cell::Text(pending.memory_id.clone().into_bytes()),
+            ),
+            Self::Damaged(damaged) => damaged.cursor.clone(),
+        }
+    }
+}
+
+/// Reads the columns `memory_id, seq, forgotten, supersedes, rowid`. Every
+/// value is taken as SQLite hands it out (`Row::get_ref`): one damaged
+/// value must not make the whole page unreadable. A `memory_id` that is
+/// not UTF-8 text, a `seq` that is not an integer, or a `forgotten` that is
+/// not an integer makes the row [`PendingRow::Damaged`]; an unreadable
+/// `supersedes` reads as empty ([`read_supersedes`]). Only a `rowid` that
+/// is not an integer fails, and SQLite stores no such thing.
+fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
+    use rusqlite::types::ValueRef;
+    let memory_id = match row.get_ref(0)? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_string),
+        _ => None,
+    };
+    let seq = match row.get_ref(1)? {
+        ValueRef::Integer(seq) => Some(seq),
+        _ => None,
+    };
+    let forgotten = match row.get_ref(2)? {
+        ValueRef::Integer(flag) => Some(flag != 0),
+        _ => None,
+    };
+    let (Some(memory_id), Some(seq), Some(forgotten)) = (&memory_id, seq, forgotten) else {
+        return Ok(PendingRow::Damaged(Damaged {
+            rowid: row.get(4)?,
+            nameless: memory_id.is_none(),
+            cursor: (row.get_ref(1)?.into(), row.get_ref(0)?.into()),
+        }));
+    };
     let listed = read_supersedes(row.get_ref(3)?);
-    Ok(Pending {
-        memory_id: row.get(0)?,
-        seq: row.get(1)?,
-        forgotten: row.get::<_, i64>(2)? != 0,
+    Ok(PendingRow::Entry(Pending {
+        memory_id: memory_id.clone(),
+        seq,
+        forgotten,
         supersedes_unreadable: listed.is_none(),
         supersedes: listed.unwrap_or_default(),
-    })
+    }))
 }
 
 /// The statement behind [`pending_after`]. Its order is the order of the
 /// index `idx_hub_outbox_seq_id` on `(seq, memory_id)`, so a page is read
 /// off the index without a sort; after a reconciliation thousands of rows
 /// share one `seq`, and an index on `seq` alone would sort that tail again
-/// for every page.
-const PENDING_AFTER_SQL: &str = "SELECT memory_id, seq, forgotten, supersedes FROM hub_outbox
+/// for every page. `?2` and `?3` are the cursor, of whatever types the
+/// last row held. A `memory_id` that is NULL sorts first in its `seq` and
+/// compares with nothing, so the rows behind such a cursor are those of
+/// that `seq` with an id.
+const PENDING_AFTER_SQL: &str =
+    "SELECT memory_id, seq, forgotten, supersedes, rowid FROM hub_outbox
           WHERE seq <= ?1
-            AND (?2 IS NULL OR seq > ?2 OR (seq = ?2 AND memory_id > ?3))
+            AND (?2 IS NULL OR seq > ?2
+                 OR (seq = ?2 AND (memory_id > ?3 OR (?3 IS NULL AND memory_id IS NOT NULL))))
           ORDER BY seq, memory_id LIMIT ?4";
 
 /// One page of a walk over the outbox: up to `limit` rows in `seq,
 /// memory_id` order that come after `after` and whose `seq` is at most
 /// `max_seq`. A push reads `max_seq` once before it starts, so an entry
 /// marked again or moved to the tail while it runs is not met twice.
+///
+/// No stored value fails a page: a row that cannot be read comes back as
+/// [`PendingRow::Damaged`]. A row whose `seq` is text or a BLOB is on no
+/// page, because such a value is above every bound; [`unpaged`] finds
+/// those.
 pub fn pending_after(
     store: &SqliteStore,
-    after: Option<(i64, &str)>,
+    after: Option<&Cursor>,
     max_seq: i64,
     limit: usize,
-) -> ReinResult<Vec<Pending>> {
+) -> ReinResult<Vec<PendingRow>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let (after_seq, after_id) = match after {
-        Some((seq, id)) => (Some(seq), id),
-        None => (None, ""),
-    };
+    let none = (Cell::Null, Cell::Null);
+    let (after_seq, after_id) = after.unwrap_or(&none);
     let mut stmt = store.conn().prepare(PENDING_AFTER_SQL)?;
     let rows = stmt
         .query_map(
@@ -921,25 +1041,94 @@ pub fn pending_after(
     Ok(rows)
 }
 
-/// The outbox row of one memory id, if it has one.
+/// The rows no page reaches: those whose `seq` is above every integer,
+/// which in SQLite's order is every text and every BLOB (and a real number
+/// beyond the integers). All of them are [`PendingRow::Damaged`]. Read off
+/// the index, so it costs one probe while there is none.
+///
+/// Such a row does more than sit there: `MAX(seq)` is that value, and
+/// `MAX(seq) + 1`, which the triggers and every mark use for a fresh
+/// `seq`, is then the same small number each time. A push therefore sets
+/// these rows aside before anything else ([`set_aside`]).
+pub fn unpaged(store: &SqliteStore) -> ReinResult<Vec<Damaged>> {
+    let mut stmt = store.conn().prepare(
+        "SELECT memory_id, seq, forgotten, supersedes, rowid FROM hub_outbox
+          WHERE seq > ?1 ORDER BY seq, memory_id",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![i64::MAX], read_pending)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| match row {
+            PendingRow::Damaged(damaged) => Some(damaged),
+            PendingRow::Entry(_) => None,
+        })
+        .collect())
+}
+
+/// Takes a row that cannot be read out of the way of the walk. One without
+/// a usable `memory_id` is deleted: it identifies nothing, and nothing
+/// could ever be sent for it. Any other is moved to the tail with a fresh
+/// integer `seq`, which is also what repairs a `seq` of the wrong type; a
+/// row whose `forgotten` cannot be read stays damaged and is set aside
+/// again by every push. Addressed by `rowid`: a damaged `memory_id` or
+/// `seq` is not a value a statement can be given to compare with.
+pub fn set_aside(store: &SqliteStore, damaged: &Damaged) -> ReinResult<()> {
+    let conn = store.conn();
+    if damaged.nameless {
+        conn.execute(
+            "DELETE FROM hub_outbox WHERE rowid = ?1",
+            rusqlite::params![damaged.rowid],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE hub_outbox
+                SET seq = (SELECT CAST(COALESCE(MAX(seq), 0) AS INTEGER) + 1
+                             FROM hub_outbox WHERE seq <= ?2)
+              WHERE rowid = ?1",
+            rusqlite::params![damaged.rowid, i64::MAX],
+        )?;
+    }
+    Ok(())
+}
+
+/// The outbox row of one memory id, if it has one that can be read. A row
+/// whose `seq` or `forgotten` is damaged reads as none here: no caller
+/// could do anything with it, and the walk of the next push sets it aside.
 pub fn pending_entry(store: &SqliteStore, memory_id: &str) -> ReinResult<Option<Pending>> {
     Ok(store
         .conn()
         .query_row(
-            "SELECT memory_id, seq, forgotten, supersedes FROM hub_outbox WHERE memory_id = ?1",
+            "SELECT memory_id, seq, forgotten, supersedes, rowid FROM hub_outbox
+              WHERE memory_id = ?1",
             rusqlite::params![memory_id],
             read_pending,
         )
-        .optional()?)
+        .optional()?
+        .and_then(PendingRow::entry))
 }
 
-/// The largest `seq` in the outbox, 0 when it is empty.
+/// The largest `seq` a page can reach, 0 when there is none: the largest
+/// number in the column, rounded up when it is not an integer. Text and
+/// BLOBs are left out ([`unpaged`]). Read off the index, from its end.
 pub fn max_seq(store: &SqliteStore) -> ReinResult<i64> {
-    Ok(store
+    let top: Option<i64> = store
         .conn()
-        .query_row("SELECT COALESCE(MAX(seq), 0) FROM hub_outbox", [], |row| {
-            row.get(0)
-        })?)
+        .query_row(
+            "SELECT seq FROM hub_outbox WHERE seq <= ?1 ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![i64::MAX],
+            |row| {
+                Ok(match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Integer(seq) => seq,
+                    // Saturates; a row behind it is read as damaged.
+                    rusqlite::types::ValueRef::Real(seq) => seq.ceil() as i64,
+                    _ => 0,
+                })
+            },
+        )
+        .optional()?;
+    Ok(top.unwrap_or(0))
 }
 
 /// How many rows the outbox holds.
@@ -1259,13 +1448,15 @@ pub fn restore_marks(
 /// `seq` that was read, and, with `needs_live` (an upsert), its memory row
 /// is still live. Reads only, on the caller's connection.
 pub fn still_current(conn: &Connection, p: &Pending, needs_live: bool) -> ReinResult<bool> {
+    // A `seq` that is no longer an integer is not the one that was read.
     let seq: Option<i64> = conn
         .query_row(
             "SELECT seq FROM hub_outbox WHERE memory_id = ?1",
             rusqlite::params![p.memory_id],
-            |row| row.get(0),
+            |row| Ok(row.get_ref(0)?.as_i64().ok()),
         )
-        .optional()?;
+        .optional()?
+        .flatten();
     if seq != Some(p.seq) {
         return Ok(false);
     }
@@ -1670,6 +1861,16 @@ pub fn settle_with(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// When a test sets it: settling the outbox row of this memory id
+    /// fails on this thread ([`delete_settled`]), every time. Nothing in
+    /// SQLite makes one row's delete fail and the next one's succeed, so
+    /// this is the only way to see what a push does then.
+    pub(crate) static FAIL_SETTLE_OF: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Deletes `p`'s outbox row if it still has the `seq` that was read. With
 /// `needed_nothing` (the entry resolved to [`Resolution::Nothing`]) a
 /// tombstone whose memory row is gone goes with it: it has no use any
@@ -1677,6 +1878,10 @@ pub fn settle_with(
 /// may be a forget, which needs the tombstone to be sent. Runs on the
 /// caller's connection, inside the caller's transaction.
 fn delete_settled(conn: &Connection, p: &Pending, needed_nothing: bool) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    if FAIL_SETTLE_OF.with(|id| id.borrow().as_deref() == Some(p.memory_id.as_str())) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let deleted = conn.execute(
         "DELETE FROM hub_outbox WHERE memory_id = ?1 AND seq = ?2",
         rusqlite::params![p.memory_id, p.seq],
@@ -1698,17 +1903,60 @@ fn delete_settled(conn: &Connection, p: &Pending, needed_nothing: bool) -> rusql
 /// seq)` that was read, so one marked again since stays. The push settles
 /// the rows of one page this way: after a reconciliation nearly every row
 /// is one of these. No rows, no transaction.
-pub fn settle_nothing(store: &SqliteStore, rows: &[Pending]) -> ReinResult<()> {
+///
+/// Returns the rows that could not be settled; normally none. When the one
+/// transaction fails, it is rolled back and each row is settled in a
+/// transaction of its own, so that a row whose settling fails every time
+/// cannot keep the rows of its page, and with them every page behind it,
+/// in the queue for good. The rows that fail then are returned, and the
+/// caller moves them to the tail. Their errors are dropped: the text can
+/// quote what is stored.
+///
+/// A failure that says the database is held by another connection
+/// ([`is_contention`]) is returned as the error it is, at once: it is not
+/// about any row, and trying each row would wait out the busy timeout for
+/// every one of them.
+pub fn settle_nothing<'a>(
+    store: &SqliteStore,
+    rows: &'a [Pending],
+) -> ReinResult<Vec<&'a Pending>> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let conn = store.conn();
-    in_transaction(conn, || {
+    let together = in_transaction(conn, || {
         for p in rows {
             delete_settled(conn, p, true)?;
         }
         Ok(())
-    })
+    });
+    match together {
+        Ok(()) => return Ok(Vec::new()),
+        Err(error) if is_contention(&error) => return Err(error),
+        Err(_) => {}
+    }
+    let mut failed = Vec::new();
+    for p in rows {
+        match in_transaction(conn, || Ok(delete_settled(conn, p, true)?)) {
+            Ok(()) => {}
+            Err(error) if is_contention(&error) => return Err(error),
+            Err(_) => failed.push(p),
+        }
+    }
+    Ok(failed)
+}
+
+/// Whether a write failed because another connection holds the database:
+/// SQLite's `BUSY` or `LOCKED`. That says nothing about the rows.
+fn is_contention(error: &crate::types::error::ReinError) -> bool {
+    matches!(
+        error,
+        crate::types::error::ReinError::Database(rusqlite::Error::SqliteFailure(failure, _))
+            if matches!(
+                failure.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
 
 /// Moves an entry that could not be settled (rejected, stale, unanswered,
@@ -2244,6 +2492,21 @@ mod tests {
 
     const LONG: &str = "a long body that is well past the fifty characters kept as the summary";
 
+    /// [`pending_after`] behind an entry, as its readable rows.
+    fn entries_after(
+        store: &SqliteStore,
+        after: Option<(i64, &str)>,
+        max_seq: i64,
+        limit: usize,
+    ) -> ReinResult<Vec<Pending>> {
+        let cursor: Option<Cursor> =
+            after.map(|(seq, id)| (Cell::Integer(seq), Cell::Text(id.as_bytes().to_vec())));
+        Ok(pending_after(store, cursor.as_ref(), max_seq, limit)?
+            .into_iter()
+            .filter_map(PendingRow::entry)
+            .collect())
+    }
+
     #[test]
     fn the_outbox_is_read_in_pages_up_to_a_bound() {
         let store = enabled_store();
@@ -2263,6 +2526,7 @@ mod tests {
         assert_eq!(pending_count(&store).unwrap(), 5);
         let ids =
             |rows: Vec<Pending>| -> Vec<String> { rows.into_iter().map(|p| p.memory_id).collect() };
+        let pending_after = entries_after;
         assert_eq!(
             ids(pending_after(&store, None, 9, 10).unwrap()),
             ["a", "b", "c", "d", "e"]
@@ -2951,7 +3215,7 @@ mod tests {
             set_supersedes_sql(&store, &odd, &value);
             let shown: String = value.chars().take(40).collect();
 
-            let page = pending_after(&store, None, max_seq(&store).unwrap(), 10);
+            let page = entries_after(&store, None, max_seq(&store).unwrap(), 10);
             assert!(page.is_ok(), "{shown}: {:?}", page.err());
             let page = page.unwrap();
             let order: Vec<&str> = page.iter().map(|p| p.memory_id.as_str()).collect();
@@ -4949,6 +5213,48 @@ mod tests {
         }
     }
 
+    /// The `ever_enabled` row was removed while the switch is on (or holds
+    /// `0`, which nothing writes): the switch alone says the hub is in
+    /// use, and a forget of a held memory is still flagged.
+    #[test]
+    fn a_lost_ever_enabled_row_still_flags_a_forget_while_the_switch_is_on() {
+        for ever in [None, Some("0")] {
+            let store = enabled_store();
+            let conn = store.conn();
+            let held = ltm(&store, "held");
+            set_sent(&store, &held, "h");
+            conn.execute("DELETE FROM hub_state WHERE key = 'ever_enabled'", [])
+                .unwrap();
+            if let Some(value) = ever {
+                state::set(conn, state::KEY_EVER_ENABLED, value).unwrap();
+            }
+            assert!(state::ever_enabled(conn).unwrap(), "{ever:?}");
+
+            store.delete_forgetting(&held).unwrap();
+            let p = entry(&store, &held);
+            assert!(p.forgotten, "{ever:?}");
+            assert!(
+                matches!(
+                    resolve(&store, &p, false).unwrap(),
+                    Resolution::Forget { .. }
+                ),
+                "{ever:?}"
+            );
+            // The other notes are gated the same way.
+            let old = ltm(&store, "old");
+            set_sent(&store, &old, "h");
+            let survivor = stm(&store, "new");
+            note_superseded(conn, &old, &survivor);
+            assert_eq!(entry(&store, &survivor).supersedes, [old]);
+        }
+        // A switch that is not the text `1` says nothing.
+        for switch in ["0", "yes"] {
+            let store = SqliteStore::in_memory().unwrap();
+            state::set(store.conn(), state::KEY_ENABLED, switch).unwrap();
+            assert!(!state::ever_enabled(store.conn()).unwrap(), "{switch}");
+        }
+    }
+
     /// A page of the walk is read off the `(seq, memory_id)` index, in
     /// order, without sorting.
     #[test]
@@ -4996,7 +5302,7 @@ mod tests {
         mark_dirty(store.conn(), kept_tombstone).unwrap();
 
         IMMEDIATE_BEGINS.with(|count| count.set(0));
-        settle_nothing(&store, &read).unwrap();
+        assert!(settle_nothing(&store, &read).unwrap().is_empty());
         assert_eq!(IMMEDIATE_BEGINS.with(std::cell::Cell::get), 1);
         let mut left: Vec<String> = pending(&store, 100)
             .unwrap()
@@ -5016,7 +5322,49 @@ mod tests {
             Sent::Tombstone
         ));
         // Nothing to settle: no transaction.
-        settle_nothing(&store, &[]).unwrap();
+        assert!(settle_nothing(&store, &[]).unwrap().is_empty());
         assert_eq!(IMMEDIATE_BEGINS.with(std::cell::Cell::get), 1);
+    }
+
+    /// The write lock is held by another connection: the page's settle
+    /// fails for that, and so would every row's own. It is returned as the
+    /// error it is, after the one attempt, not retried row by row (each
+    /// retry would wait out the busy timeout) and not taken for rows that
+    /// cannot be settled.
+    #[test]
+    fn a_settle_that_finds_the_database_locked_is_not_retried_row_by_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memories.db");
+        let store = SqliteStore::new(&path, "test-model", 3072).unwrap();
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        for n in 0..5 {
+            ltm(&store, &format!("memory {n}"));
+        }
+        let read: Vec<Pending> = pending(&store, 100).unwrap();
+        assert_eq!(read.len(), 5);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store
+            .conn()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+
+        IMMEDIATE_BEGINS.with(|count| count.set(0));
+        let settled = settle_nothing(&store, &read);
+        assert!(
+            matches!(
+                &settled,
+                Err(crate::types::error::ReinError::Database(
+                    rusqlite::Error::SqliteFailure(failure, _)
+                )) if failure.code == rusqlite::ErrorCode::DatabaseBusy
+            ),
+            "{:?}",
+            settled.map(|failed| failed.len())
+        );
+        assert_eq!(IMMEDIATE_BEGINS.with(std::cell::Cell::get), 1);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(pending_count(&store).unwrap(), 5, "nothing was moved");
+        assert!(settle_nothing(&store, &read).unwrap().is_empty());
+        assert_eq!(pending_count(&store).unwrap(), 0);
     }
 }

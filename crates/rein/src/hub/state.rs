@@ -3,7 +3,7 @@
 //!
 //! Keys: `enabled` (`'1'` | `'0'`), `ever_enabled`, `hub_url`, `allow_http`,
 //! `push_after_gc`, `db_path`, `rev`, `last_push_at`, `last_push_result`,
-//! `last_reconcile_at`.
+//! `last_reconcile_at`, `healed_at`.
 //!
 //! Every function that reads or writes the table takes the caller's
 //! connection and joins whatever transaction or savepoint the caller holds.
@@ -18,14 +18,15 @@
 //! - [`with_full_sync`], always: it exists to run its body as one synced
 //!   write transaction.
 //!
-//! [`get`], [`read`], [`set`], [`is_enabled`], [`raise_rev`] and
+//! [`get`], [`read`], [`set`], [`remove`], [`is_enabled`], [`raise_rev`] and
 //! [`raise_rev_at`] open none.
 //!
 //! A value that is not text reads as missing ([`get`]), with two
 //! exceptions: the `rev` counter has its own test for what can be read
 //! ([`draw_rev_at`]), and `ever_enabled` is read by [`ever_enabled`], for
-//! which a row with any value but the text `0` means enabled: missing is
-//! the unsafe side there.
+//! which a row with any value but the text `0` means enabled (missing is
+//! the unsafe side there), and which also takes a switch that is on for
+//! enabled.
 
 use crate::store::SqliteStore;
 use crate::types::error::{ReinError, ReinResult};
@@ -38,7 +39,9 @@ pub const KEY_ALLOW_HTTP: &str = "allow_http";
 pub const KEY_DB_PATH: &str = "db_path";
 pub const KEY_PUSH_AFTER_GC: &str = "push_after_gc";
 /// `'1'` once `rein hub enable` has run on this database; never cleared.
-/// Read through [`ever_enabled`] only.
+/// Whether the hub was ever used is asked through [`ever_enabled`] only
+/// ([`ever_enabled_is_damaged`] reads the row for `rein doctor`'s report of
+/// a damaged value and decides nothing).
 pub const KEY_EVER_ENABLED: &str = "ever_enabled";
 pub const KEY_LAST_PUSH_AT: &str = "last_push_at";
 pub const KEY_LAST_PUSH_RESULT: &str = "last_push_result";
@@ -47,6 +50,13 @@ pub const KEY_LAST_PUSH_RESULT: &str = "last_push_result";
 /// marking, for `rein hub enable` and for the push that finds it due
 /// ([`reconcile_due`]).
 pub const KEY_LAST_RECONCILE_AT: &str = "last_reconcile_at";
+/// When an open of the database last recreated a hub table that was
+/// missing (RFC 3339), written by `heal_hub_tables` in `store/schema.rs` in
+/// the transaction that recreated it. While the row exists, what this
+/// device knew about the hub may be gone: `rein doctor` says so
+/// (`crate::hub::admin::HUB_TABLES_RECREATED`), and `rein hub enable`
+/// removes the row.
+pub const KEY_HEALED_AT: &str = "healed_at";
 
 /// How long a reconciliation stands before a push runs the next one: 24
 /// hours. A constant, not configuration.
@@ -108,31 +118,47 @@ pub fn set(conn: &Connection, key: &str, value: &str) -> ReinResult<()> {
     Ok(())
 }
 
-/// Whether `rein hub enable` ever ran on this database, as every reader of
-/// [`KEY_EVER_ENABLED`] decides it: no row means never; a row means
-/// enabled, whatever it holds (a BLOB, text that is not UTF-8, any other
-/// text), except the text `0`. `rein hub enable` writes `1` and nothing
-/// writes `0`, so in practice a row means enabled.
+/// Remove the row for `key`, if there is one.
+pub fn remove(conn: &Connection, key: &str) -> ReinResult<()> {
+    conn.execute(
+        "DELETE FROM hub_state WHERE key = ?1",
+        rusqlite::params![key],
+    )?;
+    Ok(())
+}
+
+/// Whether hub sync is or ever was in use on this database, as every
+/// reader decides it. Two rows say so, and either is enough:
 ///
-/// A damaged value must read as enabled: the notes are gated on this
-/// (`crate::hub::outbox`), and a forget whose flag is not written reaches
-/// the hub as a plain `withdraw`. An error (a database without the
-/// `hub_state` table included) is returned; each caller says what it makes
-/// of one.
+/// - [`KEY_EVER_ENABLED`]: no row means never; a row means enabled,
+///   whatever it holds (a BLOB, text that is not UTF-8, any other text),
+///   except the text `0`. `rein hub enable` writes `1` and nothing writes
+///   `0`, so in practice a row means enabled.
+/// - [`KEY_ENABLED`] holding the text `1`: the switch is on, so the hub is
+///   in use even when the row above was lost.
+///
+/// A damaged or lost `ever_enabled` must read as enabled: the notes are
+/// gated on this (`crate::hub::outbox`), and a forget whose flag is not
+/// written reaches the hub as a plain `withdraw`. One statement, on the
+/// table's primary key. An error (a database without the `hub_state` table
+/// included) is returned; each caller says what it makes of one.
 pub(crate) fn ever_enabled(conn: &Connection) -> rusqlite::Result<bool> {
-    let stored: Option<bool> = conn
-        .query_row(
-            "SELECT value FROM hub_state WHERE key = ?1",
-            rusqlite::params![KEY_EVER_ENABLED],
-            |row| {
-                Ok(!matches!(
-                    row.get_ref(0)?,
-                    rusqlite::types::ValueRef::Text(b"0")
-                ))
-            },
-        )
-        .optional()?;
-    Ok(stored.unwrap_or(false))
+    let mut stmt = conn.prepare("SELECT key, value FROM hub_state WHERE key IN (?1, ?2)")?;
+    let mut rows = stmt.query(rusqlite::params![KEY_EVER_ENABLED, KEY_ENABLED])?;
+    let mut used = false;
+    while let Some(row) = rows.next()? {
+        let is_switch = matches!(
+            row.get_ref(0)?,
+            rusqlite::types::ValueRef::Text(key) if key == KEY_ENABLED.as_bytes()
+        );
+        let value = row.get_ref(1)?;
+        used |= if is_switch {
+            matches!(value, rusqlite::types::ValueRef::Text(b"1"))
+        } else {
+            !matches!(value, rusqlite::types::ValueRef::Text(b"0"))
+        };
+    }
+    Ok(used)
 }
 
 /// Whether [`KEY_EVER_ENABLED`] has a row whose value is not the text `1`

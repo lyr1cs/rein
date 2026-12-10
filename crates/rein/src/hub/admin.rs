@@ -64,6 +64,27 @@ knows the hub holds and what is waiting to be sent) or --reset (a different hub:
 this device believes the hub holds and upload everything again; removals still waiting for the \
 old hub are dropped)";
 
+const MOVED_AND_RESET: &str = "--moved and --reset cannot be used together";
+const URL_NOT_USABLE: &str = "the hub URL is not usable: give an https:// URL without \
+credentials, query or fragment (http:// only for a loopback host, or with --allow-http)";
+const DB_PATH_UNRESOLVED: &str = "the database path cannot be resolved; hub sync was not enabled";
+const PUSH_IS_RUNNING: &str = "a hub push is running on this database; nothing was changed. Run \
+`rein hub enable` again when it has finished";
+const PUSH_LOCK_NOT_TAKEN: &str =
+    "the push lock next to the database could not be taken; nothing was changed";
+
+/// Every sentence `rein hub enable` refuses with by its own decision. Each
+/// is fixed text that names no URL, path or stored value;
+/// [`render_failure`] shows these, and only these, as they are.
+pub const ENABLE_REFUSALS: [&str; 6] = [
+    MOVED_AND_RESET,
+    URL_NOT_USABLE,
+    DB_PATH_UNRESOLVED,
+    PUSH_IS_RUNNING,
+    PUSH_LOCK_NOT_TAKEN,
+    CHOOSE_MOVED_OR_RESET,
+];
+
 /// Switches hub sync on for this database.
 ///
 /// The URL is checked by the client's policy before anything is written.
@@ -82,7 +103,8 @@ old hub are dropped)";
 /// `reset` empties both in the same transaction before the marking, so
 /// everything is uploaded again, and reports how many removals the old hub
 /// will not hear about ([`Dropped`]). `reset` with an unchanged endpoint is allowed.
-/// The `rev` counter goes on in every case.
+/// The `rev` counter goes on in every case. The marker of a recreated hub
+/// table (`hub_state.healed_at`) is removed in the same transaction.
 pub fn enable(
     store: &SqliteStore,
     config: &ReinConfig,
@@ -98,54 +120,36 @@ pub(crate) fn enable_with(
     token: &TokenSource,
 ) -> ReinResult<EnableOutcome> {
     if opts.moved && opts.reset {
-        return Err(ReinError::Config(
-            "--moved and --reset cannot be used together".into(),
-        ));
+        return Err(ReinError::Config(MOVED_AND_RESET.into()));
     }
-    let endpoint = client::endpoint(&opts.hub_url, opts.allow_http).map_err(|_| {
-        ReinError::Config(
-            "the hub URL is not usable: give an https:// URL without credentials, query or \
-             fragment (http:// only for a loopback host, or with --allow-http)"
-                .into(),
-        )
-    })?;
+    let endpoint = client::endpoint(&opts.hub_url, opts.allow_http)
+        .map_err(|_| ReinError::Config(URL_NOT_USABLE.into()))?;
     let host = endpoint.host_str().unwrap_or_default().to_string();
     // An in-memory database has no path; a push does not ask it for one.
     let db_path = if state::is_in_memory(store) {
         None
     } else {
-        Some(state::canonical_db_path(store).ok_or_else(|| {
-            ReinError::Config(
-                "the database path cannot be resolved; hub sync was not enabled".into(),
-            )
-        })?)
+        Some(
+            state::canonical_db_path(store)
+                .ok_or_else(|| ReinError::Config(DB_PATH_UNRESOLVED.into()))?,
+        )
     };
     // A push reads `hub_sent` and the outbox between its requests; this
     // must not empty or re-mark them under it.
-    let _lock =
-        if db_path.is_none() {
-            None
-        } else {
-            let path =
-                crate::ops::adaptive::database_lock_path(store.db_path(), push::PUSH_LOCK_SUFFIX);
-            match crate::ops::adaptive::SingleFlightLock::try_acquire(
-                &path,
-                std::time::SystemTime::now(),
-            ) {
-                Ok(Some(lock)) => Some(lock),
-                Ok(None) => {
-                    return Err(ReinError::Config(
-                        "a hub push is running on this database; nothing was changed. Run `rein \
-                     hub enable` again when it has finished"
-                            .into(),
-                    ))
-                }
-                Err(_) => return Err(ReinError::Config(
-                    "the push lock next to the database could not be taken; nothing was changed"
-                        .into(),
-                )),
-            }
-        };
+    let _lock = if db_path.is_none() {
+        None
+    } else {
+        let path =
+            crate::ops::adaptive::database_lock_path(store.db_path(), push::PUSH_LOCK_SUFFIX);
+        match crate::ops::adaptive::SingleFlightLock::try_acquire(
+            &path,
+            std::time::SystemTime::now(),
+        ) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => return Err(ReinError::Config(PUSH_IS_RUNNING.into())),
+            Err(_) => return Err(ReinError::Config(PUSH_LOCK_NOT_TAKEN.into())),
+        }
+    };
     let flag = |on: bool| if on { "1" } else { "0" };
     let conn = store.conn();
     let (changed, reset) = outbox::in_transaction(conn, || {
@@ -176,6 +180,9 @@ pub(crate) fn enable_with(
         };
         state::set(conn, state::KEY_ENABLED, "1")?;
         state::set(conn, state::KEY_EVER_ENABLED, "1")?;
+        // The user has run `enable` again, which is what the marker of a
+        // recreated table asks for.
+        state::remove(conn, state::KEY_HEALED_AT)?;
         state::set(conn, state::KEY_HUB_URL, opts.hub_url.trim())?;
         state::set(conn, state::KEY_ALLOW_HTTP, flag(opts.allow_http))?;
         state::set(conn, state::KEY_PUSH_AFTER_GC, flag(opts.push_after_gc))?;
@@ -368,7 +375,9 @@ impl HubStatus {
 }
 
 /// The status plus what is wrong with an enabled setup. While hub sync is
-/// disabled `warnings` holds at most [`EVER_ENABLED_DAMAGED`].
+/// disabled `warnings` holds at most the three that do not depend on the
+/// switch: [`EVER_ENABLED_DAMAGED`], [`HUB_TABLES_RECREATED`] and
+/// [`HUB_ROWS_WITHOUT_SETTINGS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubDiagnosis {
     pub status: HubStatus,
@@ -411,8 +420,23 @@ pub(crate) fn diagnose_with(
         }
     }
     // Whatever the switch says: the notes are gated on this value.
-    if state::ever_enabled_is_damaged(store.conn())? {
+    let conn = store.conn();
+    if state::ever_enabled_is_damaged(conn)? {
         warnings.push(EVER_ENABLED_DAMAGED.into());
+    }
+    // A row is a marker, whatever it holds.
+    if state::read(conn, state::KEY_HEALED_AT)?.is_some() {
+        warnings.push(HUB_TABLES_RECREATED.into());
+    }
+    if !state::ever_enabled(conn)? {
+        let rows: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM hub_sent) OR EXISTS (SELECT 1 FROM hub_outbox)",
+            [],
+            |row| row.get(0),
+        )?;
+        if rows {
+            warnings.push(HUB_ROWS_WITHOUT_SETTINGS.into());
+        }
     }
     Ok(HubDiagnosis { status, warnings })
 }
@@ -420,7 +444,23 @@ pub(crate) fn diagnose_with(
 /// The warning for an `ever_enabled` that holds anything but the text `1`.
 pub const EVER_ENABLED_DAMAGED: &str = "the setting `ever_enabled` holds a value other than `1`: \
 any value but `0` is read as \"hub sync was enabled on this database\", `0` as never enabled \
-(`rein hub enable` writes it again)";
+unless hub sync is switched on (`rein hub enable` writes it again)";
+
+/// The warning while `hub_state.healed_at` exists
+/// ([`state::KEY_HEALED_AT`]): an open of the database recreated a hub table
+/// that was missing, empty. `rein hub enable` removes the marker.
+pub const HUB_TABLES_RECREATED: &str = "a missing hub table was recreated empty when the database \
+was opened: what this device knew about the hub (its settings, what the hub holds, what was \
+waiting to be sent) may be gone. Run `rein hub enable --hub <url>` again, with `--reset` if the \
+record of what the hub holds was lost; that also clears this warning";
+
+/// The warning for rows in `hub_sent` or `hub_outbox` on a database where
+/// neither `ever_enabled` nor the switch says hub sync was used
+/// ([`state::ever_enabled`]): the rows were written by a hub sync whose
+/// settings are gone.
+pub const HUB_ROWS_WITHOUT_SETTINGS: &str = "the hub tables hold rows, but no setting says hub \
+sync was ever enabled on this database: its settings were lost, and forgets are not recorded \
+for the hub until `rein hub enable --hub <url>` is run again (with `--reset` if the hub changed)";
 
 /// The hub tables this database cannot do without and does not have:
 /// `hub_state`, `hub_outbox`, `hub_sent`, in that order. Empty when all
@@ -440,7 +480,8 @@ any value but `0` is read as \"hub sync was enabled on this database\", `0` as n
 ///
 /// The next open of the database recreates what is missing
 /// (`store/schema.rs`, `heal_hub_tables`), so this is seen only by a
-/// process that opened the database before the table went.
+/// process that opened the database before the table went. After that
+/// open the report is [`HUB_TABLES_RECREATED`].
 pub fn missing_tables(store: &SqliteStore) -> ReinResult<Vec<&'static str>> {
     let conn = store.conn();
     let mut missing = Vec::new();
@@ -514,6 +555,32 @@ pub fn render_push_failure(error: &ReinError) -> String {
     format!(
         "hub push failed with a local {} error before it could finish; what it had settled \
          stays settled, and the rest is still pending. `rein doctor` checks the hub tables",
+        failure_kind(error)
+    )
+}
+
+/// What `rein hub enable`, `rein hub disable` and `rein hub status` report
+/// for a local failure, like [`render_push_failure`] for a push: a fixed
+/// sentence and the kind of the error, never the error's own text, which
+/// can quote the database path or what is stored. `command` is the
+/// subcommand's name. The text is logged at debug level.
+///
+/// The exception is what `rein hub enable` says itself when it refuses
+/// ([`ENABLE_REFUSALS`]): those sentences are fixed, quote nothing, and are
+/// what the user has to read, so they are returned as they are.
+pub fn render_failure(command: &'static str, error: &ReinError) -> String {
+    if command == "enable" {
+        if let ReinError::Config(text) = error {
+            if ENABLE_REFUSALS.contains(&text.as_str()) {
+                // As the command printed it before: the variant's prefix
+                // and the sentence.
+                return error.to_string();
+            }
+        }
+    }
+    tracing::debug!(command, error = %error, "hub command failed locally");
+    format!(
+        "hub {command} failed with a local {} error. `rein doctor` checks the hub tables",
         failure_kind(error)
     )
 }
@@ -1913,6 +1980,195 @@ mod tests {
         assert_eq!(shown.hub_host.as_deref(), Some("hub.example"));
         assert!(shown.push_after_gc);
         assert!(shown.last_reconcile_at.is_some());
+    }
+
+    /// `rein hub enable` removes the marker an open left when it recreated
+    /// a hub table, and the diagnosis warns for as long as it is there,
+    /// whatever the switch says.
+    #[test]
+    fn the_recreated_marker_warns_until_enable_clears_it() {
+        let warned = |store: &SqliteStore| {
+            diagnose(store, &with_token())
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|w| w == HUB_TABLES_RECREATED)
+        };
+        // Never enabled, then enabled, then disabled.
+        let store = SqliteStore::in_memory().unwrap();
+        assert!(!warned(&store));
+        state::set(
+            store.conn(),
+            state::KEY_HEALED_AT,
+            "2026-12-10T00:00:00+00:00",
+        )
+        .unwrap();
+        assert!(warned(&store), "never enabled");
+        enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+        assert_eq!(get(&store, state::KEY_HEALED_AT), None, "enable clears it");
+        assert!(!warned(&store));
+        state::set(
+            store.conn(),
+            state::KEY_HEALED_AT,
+            "2026-12-10T00:00:00+00:00",
+        )
+        .unwrap();
+        assert!(warned(&store), "enabled");
+        disable(&store).unwrap();
+        assert!(warned(&store), "disabled");
+        // A refused enable changes nothing, the marker included.
+        assert!(enable(&store, &with_token(), &opts("https://other.example")).is_err());
+        assert!(warned(&store));
+        enable(&store, &with_token(), &reset("https://other.example")).unwrap();
+        assert!(!warned(&store));
+        // A marker that is not text is one all the same.
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_state (key, value) VALUES ('healed_at', x'ff00')",
+                [],
+            )
+            .unwrap();
+        assert!(warned(&store), "not text");
+    }
+
+    /// A database opened after one of its hub tables went missing: the
+    /// open recreates the table and leaves the marker, the diagnosis says
+    /// so, and `rein hub enable` ends it.
+    #[test]
+    fn a_table_recreated_by_an_open_is_reported_until_the_next_enable() {
+        for table in ["hub_state", "hub_outbox", "hub_sent"] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = file_store(&dir);
+                enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+                store
+                    .conn()
+                    .execute_batch(&format!("DROP TABLE {table}"))
+                    .unwrap();
+            }
+            let store = file_store(&dir);
+            let diagnosis = diagnose(&store, &with_token()).unwrap();
+            assert!(
+                diagnosis.warnings.iter().any(|w| w == HUB_TABLES_RECREATED),
+                "{table}: {:?}",
+                diagnosis.warnings
+            );
+            assert_eq!(diagnosis.status.enabled, table != "hub_state", "{table}");
+            enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+            let diagnosis = diagnose(&store, &with_token()).unwrap();
+            assert!(diagnosis.warnings.is_empty(), "{table}: {diagnosis:?}");
+        }
+    }
+
+    /// Rows in `hub_sent` or `hub_outbox` while no setting says the hub
+    /// was ever used: the settings were lost. Either setting ends it.
+    #[test]
+    fn hub_rows_without_a_setting_that_says_the_hub_was_used_are_a_warning() {
+        let warned = |store: &SqliteStore| {
+            diagnose(store, &with_token())
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|w| w == HUB_ROWS_WITHOUT_SETTINGS)
+        };
+        for rows in [
+            "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES ('m', 'h', 't')",
+            "INSERT INTO hub_outbox (memory_id, seq, enqueued_at) VALUES ('m', 1, 't')",
+        ] {
+            let store = SqliteStore::in_memory().unwrap();
+            assert!(!warned(&store), "empty tables");
+            store.conn().execute_batch(rows).unwrap();
+            assert!(warned(&store), "{rows}");
+            state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
+            assert!(!warned(&store), "ever enabled: {rows}");
+            store
+                .conn()
+                .execute("DELETE FROM hub_state WHERE key = 'ever_enabled'", [])
+                .unwrap();
+            state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+            assert!(!warned(&store), "switched on: {rows}");
+            state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+            assert!(warned(&store), "switched off and never enabled: {rows}");
+        }
+        // The message names nothing of the database.
+        assert!(!HUB_ROWS_WITHOUT_SETTINGS.contains("memories.db"));
+    }
+
+    /// A local failure of `enable`, `disable` or `status` is shown like a
+    /// push's: a fixed sentence and a kind, never the error's own text.
+    /// What `enable` refuses with by its own decision is shown as it is.
+    #[test]
+    fn a_local_failure_of_another_hub_command_is_reported_without_the_error_text() {
+        let path = "/Users/somebody/.rein/memories.db";
+        for command in ["enable", "disable", "status"] {
+            let cases = [
+                (
+                    ReinError::Database(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                        Some(format!("unable to open database file: {path}")),
+                    )),
+                    "database (CannotOpen)",
+                ),
+                (
+                    ReinError::Io(std::io::Error::other(format!("cannot write {path}"))),
+                    "io",
+                ),
+                (
+                    ReinError::Config(format!("bad setting in {path}")),
+                    "config",
+                ),
+            ];
+            for (error, kind) in cases {
+                assert_eq!(
+                    render_failure(command, &error),
+                    format!(
+                        "hub {command} failed with a local {kind} error. `rein doctor` checks \
+                         the hub tables"
+                    )
+                );
+            }
+        }
+        for refusal in ENABLE_REFUSALS {
+            let error = ReinError::Config(refusal.to_string());
+            assert_eq!(
+                render_failure("enable", &error),
+                format!("config error: {refusal}")
+            );
+            // Only for `enable`, and only as the whole text.
+            assert!(render_failure("status", &error).starts_with("hub status failed"));
+            let longer = ReinError::Config(format!("{refusal} {path}"));
+            assert!(render_failure("enable", &longer).starts_with("hub enable failed"));
+        }
+        // What the refusals of a real `enable` are.
+        let store = SqliteStore::in_memory().unwrap();
+        let config = with_token();
+        let both = EnableOptions {
+            moved: true,
+            ..reset("https://hub.example")
+        };
+        for refused in [
+            enable(&store, &config, &both),
+            enable(&store, &config, &opts("ftp://hub.example")),
+        ] {
+            let error = refused.unwrap_err();
+            assert_eq!(render_failure("enable", &error), error.to_string());
+        }
+        enable(&store, &config, &opts("https://hub.example")).unwrap();
+        let error = enable(&store, &config, &opts("https://other.example")).unwrap_err();
+        assert_eq!(
+            render_failure("enable", &error),
+            format!("config error: {CHOOSE_MOVED_OR_RESET}")
+        );
+        // And a database failure inside it.
+        store.conn().execute_batch("DROP TABLE hub_outbox").unwrap();
+        let error = enable(&store, &config, &opts("https://hub.example")).unwrap_err();
+        assert!(error.to_string().contains("hub_outbox"), "{error}");
+        assert_eq!(
+            render_failure("enable", &error),
+            "hub enable failed with a local database (Unknown) error. `rein doctor` checks the \
+             hub tables"
+        );
     }
 
     /// A local failure is shown as a fixed sentence and a kind. Its own
