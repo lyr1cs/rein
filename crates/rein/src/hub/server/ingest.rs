@@ -54,6 +54,26 @@ pub const MAX_KEYWORD_BYTES: usize = 256;
 /// Longest `agent`, `project` or `origin` of a contributor, in bytes.
 pub const MAX_CONTRIBUTOR_FIELD_BYTES: usize = 256;
 
+/// Most items a request may hold. More is not a device's request: a device
+/// ends a request at `hub::push::MAX_REQUEST_ITEMS` items and at
+/// `hub::push::MAX_REQUEST_BYTES` bytes, and the smallest item there is (a
+/// forget of a one-byte id) takes 40 bytes of a request, so not even a
+/// device that splits by bytes alone sends this many
+/// (`a_request_a_device_can_send_is_never_over_the_item_bound`). A request
+/// over it is refused as a whole ([`TOO_MANY_ITEMS`]): each item is a
+/// transaction, and a body of the size the server accepts could hold tens
+/// of thousands.
+///
+/// How many keywords, contributors or `supersedes` one item carries is not
+/// limited: a device's memory can legitimately have any number of each,
+/// and an item the hub refuses is one the device can never deliver. They
+/// are bounded by the size of the body.
+pub const MAX_REQUEST_ITEMS: usize = 16_384;
+
+/// What [`apply_request`] says for a request with more than
+/// [`MAX_REQUEST_ITEMS`] items (kind `BadRequest`).
+pub const TOO_MANY_ITEMS: &str = "the request holds more items than one push request may";
+
 /// What [`apply_request`] says for a request whose `protocol` this hub
 /// does not speak (kind `BadRequest`).
 pub const UNSUPPORTED_PROTOCOL: &str = "this hub does not speak the request's protocol version";
@@ -677,7 +697,8 @@ pub fn scrub_after_forget(store: &SqliteStore) -> bool {
 /// What was applied before stays applied and answered.
 ///
 /// Fails as a whole, with nothing applied, when the request's `protocol`
-/// is not [`HUB_PROTOCOL_VERSION`] ([`UNSUPPORTED_PROTOCOL`]) or the
+/// is not [`HUB_PROTOCOL_VERSION`] ([`UNSUPPORTED_PROTOCOL`]), it holds
+/// more than [`MAX_REQUEST_ITEMS`] items ([`TOO_MANY_ITEMS`]), or the
 /// database is not a hub ([`NOT_A_HUB`]).
 ///
 /// Side indexes are not touched: pass the returned `changed` to
@@ -692,6 +713,9 @@ pub fn apply_request(
         return Err(
             ReinError::Config(UNSUPPORTED_PROTOCOL.into()).with_kind(OpsErrorKind::BadRequest)
         );
+    }
+    if request.items.len() > MAX_REQUEST_ITEMS {
+        return Err(ReinError::Config(TOO_MANY_ITEMS.into()).with_kind(OpsErrorKind::BadRequest));
     }
     if !super::is_hub_for_write(store.conn())? {
         return Err(not_a_hub());

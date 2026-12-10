@@ -800,8 +800,9 @@ pub(crate) fn push_unavailable() -> BoxedResponse {
 /// 1. no authenticated device → 401, the mutation marker missing → 403
 ///    ([`require_push_device`]; `handle_api_request` has run it before
 ///    reading the body, where a body over the cap is a 413);
-/// 2. a body that is not a push request → 400, and one in another protocol
-///    version → 400;
+/// 2. a body that is not a push request → 400, one in another protocol
+///    version → 400, and one with more than `ingest::MAX_REQUEST_ITEMS`
+///    items → 400 (no device sends that many);
 /// 3. a database that is not a hub, or lacks a hub server table → 503;
 /// 4. the items are applied (`ingest::receive`) and the answer is 200 with
 ///    one result per item that was applied or refused, never cached. A
@@ -828,6 +829,9 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
     };
     if request.protocol != HUB_PROTOCOL_VERSION {
         return error_response(StatusCode::BAD_REQUEST, ingest::UNSUPPORTED_PROTOCOL);
+    }
+    if request.items.len() > ingest::MAX_REQUEST_ITEMS {
+        return error_response(StatusCode::BAD_REQUEST, ingest::TOO_MANY_ITEMS);
     }
     let unavailable = push_unavailable;
     // Error texts can name paths and stored values: the kind is logged,

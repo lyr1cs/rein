@@ -39,6 +39,14 @@ pub const HUB_TOKEN_SECRET: &str = "REIN_HUB_TOKEN";
 /// A request body stays under this size; one larger item is sent alone.
 pub const MAX_REQUEST_BYTES: usize = 512 * 1024;
 
+/// A request holds at most this many items. The hub applies each item in a
+/// transaction of its own, so the time a request takes grows with its
+/// items and not with its bytes: a request of this many is answered well
+/// inside the time a device waits for it. The hub refuses a request with
+/// more than `hub::server::ingest::MAX_REQUEST_ITEMS`, which is far above
+/// this and above what fits into [`MAX_REQUEST_BYTES`].
+pub const MAX_REQUEST_ITEMS: usize = 500;
+
 /// Suffix of the single-flight lock file next to the database.
 pub(crate) const PUSH_LOCK_SUFFIX: &str = ".hub_push.lock";
 
@@ -886,7 +894,12 @@ impl<'a> Pusher<'a> {
                     rev: *rev,
                 })?,
             };
-            if !self.batch.is_empty() && self.batch_bytes + 1 + item.len() > MAX_REQUEST_BYTES {
+            // The request being filled ends here: this item would take it
+            // past its bytes, or it holds as many items as a request may.
+            if !self.batch.is_empty()
+                && (self.batch_bytes + 1 + item.len() > MAX_REQUEST_BYTES
+                    || self.batch.len() >= MAX_REQUEST_ITEMS)
+            {
                 let conn = self.store.conn();
                 let repaired = self.repaired.get();
                 outbox::in_transaction(conn, || {
@@ -2064,6 +2077,23 @@ mod tests {
             assert!(req.body.len() <= MAX_REQUEST_BYTES, "{}", req.body.len());
             assert!(req.body.len() > size, "the text went out whole");
         }
+        assert!(ids.iter().all(|id| held(&store, id)));
+    }
+
+    /// I4: a request also ends at an item count, however small the items.
+    #[test]
+    fn items_past_the_item_limit_go_out_in_several_requests() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let count = MAX_REQUEST_ITEMS * 2 + 7;
+        let ids: Vec<String> = (0..count)
+            .map(|n| ltm(&store, &format!("a short fact, number {n}")))
+            .collect();
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.upserted, count);
+        let sizes: Vec<usize> = stub.requests().iter().map(|req| items(req).len()).collect();
+        assert_eq!(sizes, [MAX_REQUEST_ITEMS, MAX_REQUEST_ITEMS, 7]);
         assert!(ids.iter().all(|id| held(&store, id)));
     }
 
@@ -4902,15 +4932,18 @@ mod tests {
 
     /// Right after `rein hub enable` the outbox holds every id the hub was
     /// ever sent. Which ids live rows list is worked out once for the
-    /// walk, once for each request that carries a withdraw (here one) and
-    /// once more for a second look that needs it, however many rows there
-    /// are.
+    /// walk, once for each request that carries a withdraw and once more
+    /// for a second look that needs it: per request, and a request holds
+    /// up to [`MAX_REQUEST_ITEMS`] items, never per row.
     #[test]
-    fn the_listed_ids_are_computed_a_constant_number_of_times_per_push() {
+    fn the_listed_ids_are_computed_once_per_request_and_not_per_row() {
         let (few, _) = listings_of_a_push(20, false);
+        assert!((1..=2).contains(&few), "{few}");
+        // 3 000 withdraws and two upserts: seven requests where 20 rows
+        // took one.
         let (many, _) = listings_of_a_push(3_000, false);
-        assert_eq!(few, many, "not proportional to the rows");
-        assert!((1..=2).contains(&many), "{many}");
+        let requests = (3_000usize + 2).div_ceil(MAX_REQUEST_ITEMS);
+        assert_eq!(many, few + requests - 1, "one more per further request");
         let (few, _) = listings_of_a_push(20, true);
         let (many, _) = listings_of_a_push(3_000, true);
         assert_eq!((few, many), (1, 1), "a dry run: once");

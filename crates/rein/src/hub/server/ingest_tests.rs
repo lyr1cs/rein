@@ -2517,3 +2517,53 @@ fn a_removed_derived_memory_leaves_no_reference_behind() {
         clean(&store);
     }
 }
+
+// ── how much one request may hold ──────────────────────────────────────
+
+/// I4: a request with more items than a device ever sends is refused as a
+/// whole, with nothing applied.
+#[test]
+fn a_request_over_the_item_bound_is_refused_whole() {
+    let store = hub();
+    let items = |count: usize| -> Vec<PushItem> {
+        (0..count as u64)
+            .map(|n| withdraw(&format!("w{n}"), n + 1))
+            .collect()
+    };
+    let error = apply_request(&store, &config(), A, &request(items(MAX_REQUEST_ITEMS + 1)))
+        .expect_err("too many items");
+    assert_eq!(error.kind(), OpsErrorKind::BadRequest);
+    assert!(error.to_string().contains(TOO_MANY_ITEMS), "{error}");
+    assert_eq!(rows(&store, "SELECT origin_id FROM hub_uploads").len(), 0);
+}
+
+/// I4: the bound is never met by a device. The smallest item a device can
+/// send is a forget or a withdraw of a one-byte id at a one-digit `rev`;
+/// as many of those as fit into the bytes a device puts into one request
+/// are fewer than the bound, so a device that splits by bytes alone is
+/// not refused either, and the count a device now splits at is far below.
+#[test]
+fn a_request_a_device_can_send_is_never_over_the_item_bound() {
+    let smallest = [
+        serde_json::to_vec(&forget("a", 1)).unwrap().len(),
+        serde_json::to_vec(&withdraw("a", 1)).unwrap().len(),
+    ]
+    .into_iter()
+    .min()
+    .unwrap();
+    // Each item but the first also costs the comma before it.
+    let most_by_bytes = crate::hub::push::MAX_REQUEST_BYTES / (smallest + 1) + 1;
+    assert!(
+        most_by_bytes < MAX_REQUEST_ITEMS,
+        "{most_by_bytes} items of {smallest} bytes fit into a device's request"
+    );
+    const { assert!(crate::hub::push::MAX_REQUEST_ITEMS * 4 <= MAX_REQUEST_ITEMS) };
+
+    // And a request of exactly the bound is applied.
+    let store = hub();
+    let items: Vec<PushItem> = (0..MAX_REQUEST_ITEMS as u64)
+        .map(|n| withdraw(&format!("w{n}"), n + 1))
+        .collect();
+    let outcome = apply_request(&store, &config(), A, &request(items)).unwrap();
+    assert_eq!(outcome.response.results.len(), MAX_REQUEST_ITEMS);
+}

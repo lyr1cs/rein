@@ -215,6 +215,26 @@ impl HubServer {
         devices::add(&self.store(), name).unwrap()
     }
 
+    /// Waits until the scrub a forget's answer left for later has run:
+    /// its record in `hub_state` is gone.
+    fn wait_for_the_scrub(&self) {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let pending = self.rows(
+                "SELECT COUNT(*) FROM hub_state WHERE key = 'scrub_pending'",
+                &[],
+            );
+            if pending[0][0] == "0" {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the scrub never ran after the answer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     fn drop_next_answers(&self, count: usize) {
         *self.drop_answers.lock().unwrap() = count;
     }
@@ -1404,6 +1424,9 @@ fn s10_two_devices_pushing_at_once_leave_a_hub_that_verifies() {
     // exist, nothing marked the index for a rebuild, and what both devices
     // forgot (rounds 0 and 1, the first text and the edited one) has left
     // no term in any segment.
+    // The scrub of the last forgets runs after their answers, on a thread
+    // of its own: it is done when its record is gone.
+    hub.wait_for_the_scrub();
     let db_path = hub.config.resolve_db_path();
     let index =
         crate::store::tantivy_fts::TantivyFts::open_existing(&db_path.with_extension("tantivy"))
@@ -1555,21 +1578,7 @@ fn s14_a_forget_is_answered_before_its_scrub_which_then_runs_on_its_own() {
     w.a.forget(&id);
     let report = w.a.push();
     assert_eq!(report.forgotten, 1, "{report:?}");
-    let pending = || {
-        w.hub.rows(
-            "SELECT COUNT(*) FROM hub_state WHERE key = 'scrub_pending'",
-            &[],
-        )[0][0]
-            .clone()
-    };
-    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while pending() != "0" {
-        assert!(
-            std::time::Instant::now() < give_up,
-            "the scrub never ran after the answer"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    w.hub.wait_for_the_scrub();
     assert_eq!(
         w.hub.rows(
             "SELECT COUNT(*) FROM hub_state WHERE key LIKE 'reindex:%'",

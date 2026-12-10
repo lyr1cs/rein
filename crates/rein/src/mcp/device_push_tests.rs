@@ -1587,3 +1587,27 @@ async fn a_lookup_that_waits_does_not_hold_the_serving_thread() {
         "other tasks ran while the lookup waited"
     );
 }
+
+/// I4: a request with more items than one may hold is a 400, with nothing
+/// received; a device's own request is never that long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_more_items_than_one_may_hold_is_answered_400() {
+    let hub = hub();
+    let items: Vec<Value> = (0..crate::hub::server::ingest::MAX_REQUEST_ITEMS + 1)
+        .map(|n| json!({"op": "withdraw", "origin_id": format!("w{n}"), "rev": n + 1}))
+        .collect();
+    let (served, _) = serve(
+        AuthPolicy::BearerRequired,
+        &hub.config,
+        false,
+        request(
+            Method::POST,
+            "/api/sync/push",
+            &[marker(), bearer(&hub.token)],
+            push_body(items),
+        ),
+    )
+    .await;
+    assert_eq!(served.status(), StatusCode::BAD_REQUEST, "{served:?}");
+    assert!(uploads(&hub.config).is_empty());
+}
