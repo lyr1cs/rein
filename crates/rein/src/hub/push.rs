@@ -1674,7 +1674,10 @@ mod tests {
         );
         assert_eq!(stub.requests().len(), 2, "nothing settled, no second look");
         assert_eq!(outbox_ids(&store), [old.clone(), new, extra]);
-        assert!(held(&store, &old));
+        assert!(
+            maybe(&store, &old),
+            "the unanswered upsert named it: the hub may have dropped it"
+        );
     }
 
     // ── checks before anything is sent ──────────────────────────────────
@@ -2030,9 +2033,15 @@ mod tests {
     ) -> Vec<Value> {
         let before = stub.requests().len();
         *losing.lock().unwrap() = true;
-        let transport = Transport {
-            timeout: std::time::Duration::from_millis(150),
-            ..Transport::for_test()
+        // Only the timeout shape needs a short one; under load any other
+        // shape must not time out before the stub has the request.
+        let transport = if shape == Lost::Timeout {
+            Transport {
+                timeout: std::time::Duration::from_millis(150),
+                ..Transport::for_test()
+            }
+        } else {
+            Transport::for_test()
         };
         let quick = Settings {
             transport,
@@ -2045,6 +2054,11 @@ mod tests {
             "{shape:?}: nothing was acknowledged"
         );
         *losing.lock().unwrap() = false;
+        if shape == Lost::Timeout {
+            // Let the stub finish its late answer: it serves one request
+            // at a time.
+            std::thread::sleep(std::time::Duration::from_millis(450));
+        }
         let seen = stub.requests();
         assert_eq!(seen.len(), before + 1, "{shape:?}: the hub got the request");
         items(&seen[before])
@@ -2184,7 +2198,11 @@ mod tests {
             assert_eq!(lost[0]["supersedes"], json!([m]));
             let lost_rev = rev_of(&lost[0]);
             assert_eq!(sent(&store, &n).as_deref(), Some(outbox::MAYBE_HASH));
-            assert_eq!(sent(&store, &m), Some(m_hash), "{shape:?}: still held");
+            assert_ne!(m_hash, outbox::MAYBE_HASH);
+            assert!(
+                maybe(&store, &m),
+                "{shape:?}: the lost request may have dropped it at the hub"
+            );
 
             // The replacement is deleted, the old memory is live again.
             store.delete(&n).unwrap();
@@ -2209,6 +2227,89 @@ mod tests {
             assert!(held(&store, &m), "{shape:?}");
             assert_eq!(sent(&store, &n), None, "{shape:?}");
             assert!(outbox_ids(&store).is_empty(), "{shape:?}");
+        }
+    }
+
+    /// The lost request named another id in `supersedes`: the hub may have
+    /// dropped that id. If the memory is live again it has to be sent
+    /// again, whatever became of the successor.
+    #[test]
+    fn a_memory_a_lost_upsert_replaced_is_sent_again_when_its_successor_is_forgotten() {
+        for shape in LOST {
+            for one_item_per_push in [false, true] {
+                let (stub, losing) = losing_stub(shape);
+                let store = hub_store(&stub.url);
+                let m = ltm(&store, "held, replaced by a request whose answer was lost");
+                assert_eq!(push(&store).upserted, 1);
+                let n = stm(&store, "the replacement, forgotten later");
+                store.mark_superseded(&m, &n).unwrap();
+                let lost = lost_push(&store, &stub, &losing, shape);
+                assert_eq!(lost[0]["supersedes"], json!([m]), "{shape:?}");
+
+                store.delete_forgetting(&n).unwrap();
+                assert!(store.get(&m).unwrap().superseded_by.is_none());
+                if one_item_per_push {
+                    // The forget settles before the old memory is looked at.
+                    for _ in 0..3 {
+                        assert_eq!(push_limited(&store, 1).result, "ok");
+                    }
+                } else {
+                    assert_eq!(push(&store).result, "ok");
+                }
+                let now = items_after(&stub, 2);
+                let kinds: Vec<(&str, &str)> = now
+                    .iter()
+                    .map(|i| (i["op"].as_str().unwrap(), i["origin_id"].as_str().unwrap()))
+                    .collect();
+                assert!(
+                    kinds.contains(&("forget", n.as_str())),
+                    "{shape:?}/{one_item_per_push}: {kinds:?}"
+                );
+                assert!(
+                    kinds.contains(&("upsert", m.as_str())),
+                    "{shape:?}/{one_item_per_push}: the hub may have dropped it: {kinds:?}"
+                );
+                assert!(held(&store, &m));
+                assert_eq!(sent(&store, &n), None);
+                assert!(outbox_ids(&store).is_empty());
+            }
+        }
+    }
+
+    /// A withdraw whose answer was lost may have been applied. If the
+    /// memory is live again afterwards it has to be sent again.
+    #[test]
+    fn a_memory_whose_withdraw_was_lost_is_sent_again_when_it_is_live_again() {
+        for shape in LOST {
+            let (stub, losing) = losing_stub(shape);
+            let store = hub_store(&stub.url);
+            let m = ltm(&store, "held, withdrawn, then live again");
+            assert_eq!(push(&store).upserted, 1);
+            let set_status = |status: &str| {
+                store
+                    .conn()
+                    .execute(
+                        "UPDATE memories SET status = ?2 WHERE id = ?1",
+                        rusqlite::params![m, status],
+                    )
+                    .unwrap();
+            };
+            set_status("deprecated");
+            let lost = lost_push(&store, &stub, &losing, shape);
+            assert_eq!(lost[0]["op"], "withdraw", "{shape:?}");
+            // Still not live: the withdraw is simply sent again.
+            let again = lost_push(&store, &stub, &losing, shape);
+            assert_eq!(again[0]["op"], "withdraw", "{shape:?}");
+            assert!(rev_of(&again[0]) > rev_of(&lost[0]));
+
+            set_status("active");
+            let report = push(&store);
+            assert_eq!((report.result, report.upserted), ("ok", 1), "{shape:?}");
+            let now = items_after(&stub, 3);
+            assert_eq!(now.len(), 1, "{shape:?}: {now:?}");
+            assert_eq!(now[0]["op"], "upsert");
+            assert!(rev_of(&now[0]) > rev_of(&again[0]));
+            assert!(held(&store, &m));
         }
     }
 

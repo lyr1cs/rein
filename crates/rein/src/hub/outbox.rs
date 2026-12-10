@@ -39,11 +39,15 @@ pub struct Pending {
 /// What a push does for one pending entry.
 pub enum Resolution {
     /// Send the memory. `hash` is what `hub_sent` holds afterwards;
-    /// `replaced` are the ids listed in the item's `supersedes`.
+    /// `replaced` are the ids listed in the item's `supersedes`. Those of
+    /// them the hub only may have held when this was resolved (an upsert or
+    /// a withdraw of their own had gone unanswered) are in `unsettled`:
+    /// they need an item of their own after this one is acknowledged.
     Upsert {
         item: Box<PushItem>,
         hash: String,
         replaced: Vec<String>,
+        unsettled: Vec<String>,
     },
     /// Tell the hub the memory is no longer offered by this device.
     Withdraw { rev: u64 },
@@ -592,32 +596,71 @@ fn draw(conn: &Connection, draw_rev: bool) -> ReinResult<u64> {
     }
 }
 
-/// The `rev` for an upsert of `memory_id`, and in the same transaction the
-/// record that the hub may hold the id from now on ([`MAYBE_HASH`]): the
-/// item is about to be put on the wire, and whether it arrives is not
-/// something the device always learns. A hash recorded earlier is replaced
-/// too, because the hub may now hold the newer version. Settling an
-/// acknowledged upsert puts the real hash back.
-fn draw_for_upsert(conn: &Connection, memory_id: &str, draw_rev: bool) -> ReinResult<u64> {
-    if !draw_rev {
-        return Ok(0);
-    }
-    in_transaction(conn, || {
-        let rev = state::next_rev(conn)?;
+/// Records, for an item about to be put on the wire, that the hub's copy of
+/// `memory_id` is no longer known ([`MAYBE_HASH`]). Only a row that says
+/// held is changed, unless `create` is set.
+fn mark_maybe(conn: &Connection, memory_id: &str, create: bool) -> rusqlite::Result<()> {
+    if create {
         conn.execute(
             "INSERT INTO hub_sent (memory_id, content_hash, sent_at)
              VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT(memory_id) DO UPDATE SET content_hash = excluded.content_hash",
             rusqlite::params![memory_id, MAYBE_HASH],
         )?;
+    } else {
+        conn.execute(
+            "UPDATE hub_sent SET content_hash = ?2 WHERE memory_id = ?1 AND content_hash <> ''",
+            rusqlite::params![memory_id, MAYBE_HASH],
+        )?;
+    }
+    Ok(())
+}
+
+/// The `rev` for an upsert of `memory_id` that names `replaced` in its
+/// `supersedes`, and in the same transaction the record of what the request
+/// may do at the hub without the device ever learning it ([`MAYBE_HASH`]):
+/// the hub may hold `memory_id` from now on, with this version or an older
+/// one, and it may have dropped each replaced id. A hash recorded earlier is
+/// replaced. Settling the acknowledged upsert puts the real hash back and
+/// takes the replaced ids out.
+fn draw_for_upsert(
+    conn: &Connection,
+    memory_id: &str,
+    replaced: &[String],
+    draw_rev: bool,
+) -> ReinResult<u64> {
+    if !draw_rev {
+        return Ok(0);
+    }
+    in_transaction(conn, || {
+        let rev = state::next_rev(conn)?;
+        mark_maybe(conn, memory_id, true)?;
+        for old in replaced {
+            mark_maybe(conn, old, false)?;
+        }
+        Ok(rev)
+    })
+}
+
+/// The `rev` for a withdraw of a memory whose row still exists, and in the
+/// same transaction the record that the hub may have dropped it: the row
+/// can become live again, and must then be sent whatever hash was recorded.
+fn draw_for_withdraw_of_row(conn: &Connection, memory_id: &str, draw_rev: bool) -> ReinResult<u64> {
+    if !draw_rev {
+        return Ok(0);
+    }
+    in_transaction(conn, || {
+        let rev = state::next_rev(conn)?;
+        mark_maybe(conn, memory_id, false)?;
         Ok(rev)
     })
 }
 
 /// The decision table for one pending entry. Reads only, except that with
 /// `draw_rev` an item to be sent takes the next value of the `rev` counter,
-/// and an upsert also records, in the same short transaction, that the hub
-/// may hold the id ([`draw_for_upsert`]). Do not call with `draw_rev` inside
+/// and an upsert, or a withdraw of a row that still exists, also records in
+/// the same short transaction what the request may change at the hub
+/// ([`draw_for_upsert`], [`draw_for_withdraw_of_row`]). Do not call with `draw_rev` inside
 /// a transaction that may roll back. Without `draw_rev` nothing is written
 /// and `rev` is 0, for a dry run.
 pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<Resolution> {
@@ -646,7 +689,7 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
     if !live {
         return Ok(if sent.is_held() {
             Resolution::Withdraw {
-                rev: draw(conn, draw_rev)?,
+                rev: draw_for_withdraw_of_row(conn, id, draw_rev)?,
             }
         } else {
             Resolution::Nothing
@@ -684,12 +727,16 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
     // The listed ids the hub still holds. One whose own entry is flagged
     // forgotten is left out: that entry sends `forget` for it.
     let mut replaced: Vec<String> = Vec::new();
+    let mut unsettled: Vec<String> = Vec::new();
     for listed in &p.supersedes {
-        if listed != id
-            && !replaced.contains(listed)
-            && sent_state(conn, listed)?.is_held()
-            && !flagged_forgotten(conn, listed)?
-        {
+        if listed == id || replaced.contains(listed) || flagged_forgotten(conn, listed)? {
+            continue;
+        }
+        let state = sent_state(conn, listed)?;
+        if state.is_held() {
+            if state.is_maybe() {
+                unsettled.push(listed.clone());
+            }
             replaced.push(listed.clone());
         }
     }
@@ -702,7 +749,7 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
 
     let item = PushItem::Upsert {
         origin_id: p.memory_id.clone(),
-        rev: draw_for_upsert(conn, id, draw_rev)?,
+        rev: draw_for_upsert(conn, id, &replaced, draw_rev)?,
         content_hash: hash.clone(),
         supersedes: replaced.clone(),
         topic: row.topic,
@@ -720,6 +767,7 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
         item: Box::new(item),
         hash,
         replaced,
+        unsettled,
     })
 }
 
@@ -793,7 +841,12 @@ pub fn settle(
     let id = p.memory_id.as_str();
     in_transaction(conn, || {
         match r {
-            Resolution::Upsert { hash, replaced, .. } => {
+            Resolution::Upsert {
+                hash,
+                replaced,
+                unsettled,
+                ..
+            } => {
                 conn.execute(
                     "INSERT INTO hub_sent (memory_id, content_hash, sent_at)
                      VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -802,12 +855,13 @@ pub fn settle(
                     rusqlite::params![id, hash],
                 )?;
                 for old in replaced {
-                    if sent_state(conn, old)?.is_maybe() {
-                        // An upsert for `old` may still be on its way. The
-                        // hub dropped the id through this item's
-                        // `supersedes`, but only an item for `old` itself
-                        // carries a `rev` the late one cannot pass: keep
-                        // the record and let its own entry send that.
+                    if unsettled.contains(old) {
+                        // An item for `old` itself went unanswered before
+                        // and may still be on its way. The hub dropped the
+                        // id through this item's `supersedes`, but only an
+                        // item for `old` itself carries a `rev` the late
+                        // one cannot pass: keep the record and let its own
+                        // entry send that.
                         keep_entry(conn, old)?;
                     } else {
                         mark_removed(conn, old)?;
