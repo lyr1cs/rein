@@ -872,7 +872,7 @@ mod tests {
         assert!(text.contains("rein keys set REIN_HUB_TOKEN"), "{text}");
 
         assert_eq!(render_list(&[]), "No devices.\n");
-        // M2: a stored name is printed with its control characters escaped.
+        // A stored name is printed with its control characters escaped.
         let odd = DeviceInfo {
             device_id: "01J0000000000000000000000B".into(),
             name: "desk\u{1b}[2J\nlaptop  active".into(),
@@ -886,6 +886,32 @@ mod tests {
             listed.starts_with("desk\\u{1b}[2J\\u{a}laptop  active  active"),
             "{listed:?}"
         );
+        // So is every other stored value of a row: a time is text too.
+        let hostile = "x\u{1b}[2J\ny\u{202e}";
+        for field in 0..3 {
+            let mut row = DeviceInfo {
+                device_id: "01J0000000000000000000000C".into(),
+                name: "desk".into(),
+                created_at: "t".into(),
+                last_push_at: Some("t".into()),
+                revoked_at: Some("t".into()),
+            };
+            match field {
+                0 => row.created_at = hostile.into(),
+                1 => row.last_push_at = Some(hostile.into()),
+                _ => row.revoked_at = Some(hostile.into()),
+            }
+            let listed = render_list(&[row]);
+            assert_eq!(listed.lines().count(), 1, "field {field}: {listed:?}");
+            assert!(
+                listed.contains("x\\u{1b}[2J\\u{a}y\\u{202e}"),
+                "field {field}: {listed:?}"
+            );
+            assert!(
+                !listed.contains('\u{1b}') && !listed.contains('\u{202e}'),
+                "field {field}: {listed:?}"
+            );
+        }
         let devices = [
             DeviceInfo {
                 device_id: "01J0000000000000000000000A".into(),

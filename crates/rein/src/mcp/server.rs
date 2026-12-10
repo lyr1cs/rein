@@ -3193,7 +3193,7 @@ rein_update: props[content,id,importance] req[content,id]";
         assert_eq!(req.uri().path(), "/mcp");
     }
 
-    /// I2: `run_http` refuses to start on a hub database under
+    /// `run_http` refuses to start on a hub database under
     /// `loopback_only` or `public`, before it binds or starts anything.
     #[tokio::test]
     async fn the_http_server_does_not_start_on_a_hub_under_loopback_only_or_public() {
@@ -3223,7 +3223,7 @@ rein_update: props[content,id,importance] req[content,id]";
         }
     }
 
-    // ── M7: a client that connects and does not send ─────────────────────
+    // ── a client that connects and does not send ─────────────────────
 
     /// A server on a loopback port that answers every request with `ok`,
     /// served through [`serve_http_connection`] with short timeouts.

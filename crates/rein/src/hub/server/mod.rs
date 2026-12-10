@@ -1552,7 +1552,7 @@ mod tests {
         assert!(got.warnings[0].contains("answered 503"));
     }
 
-    /// R2: `hub_state` lost and recreated empty by the next open. The role
+    /// `hub_state` lost and recreated empty by the next open. The role
     /// is gone with it; the rows of the hub tables keep every guard up.
     #[test]
     fn a_hub_whose_settings_table_was_recreated_still_refuses_ordinary_writes() {
@@ -1693,7 +1693,7 @@ mod tests {
         (config, tmp)
     }
 
-    /// I2: on a hub the HTTP server starts only under a policy that asks
+    /// On a hub the HTTP server starts only under a policy that asks
     /// every caller for a credential.
     #[test]
     fn a_hub_is_not_served_under_loopback_only_or_public() {
@@ -1783,7 +1783,7 @@ mod tests {
         }
     }
 
-    /// I2: `rein doctor` reports the same for a hub whose config resolves
+    /// `rein doctor` reports the same for a hub whose config resolves
     /// to one of the two policies.
     #[test]
     fn diagnose_fails_a_hub_whose_config_does_not_ask_for_a_credential() {

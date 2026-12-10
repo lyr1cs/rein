@@ -572,7 +572,7 @@ mod tests {
             .contains("No upload record stands behind it"));
     }
 
-    /// M2: what a device supplied is printed so that it cannot move the
+    /// What a device supplied is printed so that it cannot move the
     /// cursor, start a line of its own or reorder the text around it.
     #[test]
     fn device_supplied_text_is_printed_with_its_control_characters_escaped() {

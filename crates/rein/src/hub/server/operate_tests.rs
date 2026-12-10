@@ -851,7 +851,7 @@ fn the_operators_commands_leave_a_database_that_is_not_a_hub_as_it_was() {
     assert_eq!(fts_mode(&store), before, "disable --purge");
 }
 
-/// M5: a command that refuses on a hub leaves the full-text index's
+/// A command that refuses on a hub leaves the full-text index's
 /// delete mode as it was; one that removes something sets it.
 #[test]
 fn a_refused_command_does_not_store_the_delete_mode() {

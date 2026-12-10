@@ -352,11 +352,14 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
             }
         }
         overwrite_deleted_text(conn);
+        // Memories an index refresh is recorded for below.
+        let mut reindexed = 0usize;
         if has("hub_groups") {
             let removed: Vec<String> = conn
                 .prepare("SELECT memory_id FROM hub_groups ORDER BY memory_id")?
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
+            reindexed += removed.len();
             for memory_id in removed {
                 if store.remove_derived_memory(&memory_id)? {
                     purged.memories_removed += 1;
@@ -369,7 +372,6 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
                     },
                 )?;
             }
-            ingest::note_scrub(conn)?;
             conn.execute("DELETE FROM hub_groups", [])?;
         }
         if has("hub_uploads") {
@@ -384,15 +386,17 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
             purged.uploads_held =
                 conn.execute("DELETE FROM hub_uploads WHERE state = 'held'", [])?;
             purged.removal_records = conn.execute("DELETE FROM hub_uploads", [])?;
-            if purged.uploads_held + purged.removal_records > 0 {
-                ingest::note_scrub(conn)?;
-            }
         }
         if has("hub_upload_contributors") {
             conn.execute("DELETE FROM hub_upload_contributors", [])?;
         }
         if has("hub_devices") {
             purged.devices = conn.execute("DELETE FROM hub_devices", [])?;
+        }
+        // Once, for everything above: whenever an index refresh was
+        // recorded or an upload record went, the scrub is to follow.
+        if reindexed + purged.uploads_held + purged.removal_records > 0 {
+            ingest::note_scrub(conn)?;
         }
         crate::hub::state::remove(conn, crate::hub::state::KEY_ROLE)?;
         let left: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;

@@ -5627,7 +5627,7 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         );
     }
 
-    /// M4: a migration lock that cannot be created is reported without
+    /// A migration lock that cannot be created is reported without
     /// the path of the database.
     #[cfg(unix)]
     #[test]
@@ -5844,7 +5844,7 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         rows
     }
 
-    /// I5: the v8 triggers remove from the full-text table exactly the
+    /// The v8 triggers remove from the full-text table exactly the
     /// rows the old ones removed, for a delete and for an update, whatever
     /// the id is: checked after every single statement against a database
     /// that has the old triggers.
@@ -5948,21 +5948,25 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         );
     }
 
-    /// I5: with the full-text table set to remove entries on delete
+    /// With the full-text table set to remove entries on delete
     /// (`secure-delete`, which a hub sets), a delete through the v8
-    /// trigger leaves no term of the row in the index, like the old one.
+    /// trigger leaves no term of the row in the index and none of its
+    /// bytes in the index's pages, like the old trigger. Without the
+    /// setting the bytes stay, which is what shows the search for them
+    /// would find them.
     #[test]
     fn the_v8_fts_triggers_keep_secure_delete() {
-        for old_form in [true, false] {
+        for (old_form, secure) in [(true, true), (false, true), (true, false), (false, false)] {
             let conn = fts_fixture(old_form);
-            conn.execute_batch(
-                "INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1); \
+            conn.execute_batch(&format!(
+                "INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', {}); \
                  CREATE VIRTUAL TABLE temp.terms USING fts5vocab(main, memories_fts, 'row'); \
                  INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, \
                  source, decay_lambda, created_at, updated_at, last_accessed) \
                  VALUES ('01KPSECURE', 'LTM', 't', 's', 'quokkaword', '[]', 'medium', 'manual', \
                          0.02, 't', 't', 't');",
-            )
+                i32::from(secure)
+            ))
             .unwrap();
             let terms = |term: &str| -> i64 {
                 conn.query_row(
@@ -5972,12 +5976,33 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
                 )
                 .unwrap()
             };
-            assert_eq!(terms("quokkaword"), 1);
-            assert_eq!(terms("01kpsecure"), 1);
+            // Pages of the index that hold the bytes of `text`.
+            let pages_with = |text: &str| -> i64 {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM memories_fts_data
+                      WHERE instr(block, CAST(?1 AS BLOB)) > 0",
+                    rusqlite::params![text],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            let arm = format!("old form: {old_form}, secure-delete: {secure}");
+            assert_eq!(terms("quokkaword"), 1, "{arm}");
+            assert_eq!(terms("01kpsecure"), 1, "{arm}");
+            assert!(pages_with("quokkaword") > 0, "{arm}");
             conn.execute("DELETE FROM memories WHERE id = '01KPSECURE'", [])
                 .unwrap();
-            assert_eq!(terms("quokkaword"), 0, "old form: {old_form}");
-            assert_eq!(terms("01kpsecure"), 0, "old form: {old_form}");
+            if secure {
+                assert_eq!(terms("quokkaword"), 0, "{arm}");
+                assert_eq!(terms("01kpsecure"), 0, "{arm}");
+                assert_eq!(pages_with("quokkaword"), 0, "{arm}");
+                assert_eq!(pages_with("01kpsecure"), 0, "{arm}");
+            } else {
+                assert!(
+                    pages_with("quokkaword") > 0,
+                    "{arm}: without the setting the bytes stay"
+                );
+            }
         }
     }
 

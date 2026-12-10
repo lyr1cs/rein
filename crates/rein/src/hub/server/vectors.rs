@@ -277,7 +277,7 @@ mod tests {
         hub.assert_verified();
     }
 
-    /// R14: after a gc, with its backfill, the hub is still exactly what
+    /// After a gc, with its backfill, the hub is still exactly what
     /// its upload records derive to.
     #[test]
     fn verify_is_clean_after_a_gc_with_its_backfill() {
@@ -418,7 +418,7 @@ mod tests {
         (out, log)
     }
 
-    /// M4: what the backfill logs about a memory it could not give a
+    /// What the backfill logs about a memory it could not give a
     /// vector names no memory: no id, no text, no path.
     #[test]
     fn the_backfill_logs_no_memory_id_text_or_path() {

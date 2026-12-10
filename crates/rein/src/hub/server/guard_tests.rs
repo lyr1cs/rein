@@ -240,7 +240,7 @@ fn every_store_write_entry_point_works_on_an_ordinary_database() {
     }
 }
 
-/// R2: the role row is lost, the upload records are still there.
+/// The role row is lost, the upload records are still there.
 #[test]
 fn upload_rows_without_a_role_still_refuse() {
     for rows in [
@@ -942,7 +942,7 @@ async fn the_qmd_import_is_refused_on_a_hub() {
     );
 }
 
-/// M9: the two concept maintenance paths that a hub still runs
+/// The two concept maintenance paths that a hub still runs
 /// (`dedup_concepts`, and the concept prune inside `gc`) rewrite
 /// `memories.concept_ids` on an ordinary database. On a hub they leave
 /// every memory row as it is, also one that names a concept, which no hub

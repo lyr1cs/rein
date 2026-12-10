@@ -2404,7 +2404,7 @@ mod tests {
         assert!(ids.iter().all(|id| held(&store, id)));
     }
 
-    /// I4: a request also ends at an item count, however small the items.
+    /// A request also ends at an item count, however small the items.
     #[test]
     fn items_past_the_item_limit_go_out_in_several_requests() {
         let stub = accepting_stub();
@@ -7241,7 +7241,7 @@ mod tests {
                     assert!(held(&store, &ids[1]), "{shown}");
                     assert!(outbox_ids(&store).is_empty(), "{shown}");
                 } else {
-                    // M10: moving the row also wrote the flag again, from
+                    // Moving the row also wrote the flag again, from
                     // whether the memory is still there (it is: not
                     // forgotten). The next push sends it and is `ok`; the
                     // row is not set aside by every push for ever.
@@ -7259,7 +7259,7 @@ mod tests {
         }
     }
 
-    /// M10: a row whose `forgotten` cannot be read and whose memory is
+    /// A row whose `forgotten` cannot be read and whose memory is
     /// gone is sent as a forget: the stronger of the two removals it can
     /// have stood for.
     #[test]
@@ -7292,7 +7292,7 @@ mod tests {
         assert!(outbox_ids(&store).is_empty());
     }
 
-    /// M10: a row with more than one damaged value is one error, in a push
+    /// A row with more than one damaged value is one error, in a push
     /// and in a dry run.
     #[test]
     fn a_row_with_two_damaged_values_is_counted_once() {
@@ -7321,7 +7321,7 @@ mod tests {
         }
     }
 
-    /// M10: a row whose `seq` is the largest integer there is. `MAX(seq) +
+    /// A row whose `seq` is the largest integer there is. `MAX(seq) +
     /// 1`, which every later mark takes, is then no integer any more. The
     /// push moves that row down and the queue goes on: what is marked
     /// afterwards has an integer `seq` and is sent.
@@ -7372,7 +7372,7 @@ mod tests {
         assert!(outbox_ids(&store).is_empty());
     }
 
-    /// M10: a damaged row is set aside only while it is still the row that
+    /// A damaged row is set aside only while it is still the row that
     /// was read: another row that has taken its rowid since is left alone.
     #[test]
     fn set_aside_leaves_a_row_that_took_the_damaged_rows_place() {

@@ -1485,7 +1485,7 @@ fn with_before_item<T>(
     out
 }
 
-/// I1: the operator revokes and purges a device while one of its requests
+/// The operator revokes and purges a device while one of its requests
 /// is being applied. The hub answers 401, the device reports
 /// `unauthorized` and keeps everything pending, and the hub holds nothing
 /// of the device afterwards.
@@ -1526,7 +1526,7 @@ fn s12_a_device_revoked_and_purged_during_its_push_leaves_nothing_behind() {
     }
 }
 
-/// I8: another connection holds the hub's database when the second item
+/// Another connection holds the hub's database when the second item
 /// of a request is applied. The hub answers with the first item's result
 /// after one wait for the lock; the device keeps the rest pending and the
 /// next push delivers it.
@@ -1568,24 +1568,62 @@ fn s13_a_busy_hub_answers_what_it_applied_and_the_device_keeps_the_rest() {
     w.hub.assert_verified();
 }
 
-/// M11: the answer to a forget does not wait for the scrub. The scrub is
-/// recorded when the answer leaves and done shortly after, on its own.
+/// The answer to a forget does not wait for the scrub. While the scrub
+/// is held back the device has its answer, the scrub is still recorded,
+/// and the forgotten document's terms are still in the index's files;
+/// once it runs, the record and the terms are gone.
 #[test]
 fn s14_a_forget_is_answered_before_its_scrub_which_then_runs_on_its_own() {
     let w = world(AuthPolicy::BearerRequired);
-    let id = w.a.ltm("s14: a memory device a will forget");
-    assert_eq!(w.a.push().upserted, 1);
+    let id =
+        w.a.ltm("s14: a memory device a will forget, the zebrafinch one");
+    // In the same request, so in the same index segment: a segment whose
+    // every document is deleted is dropped without any scrub.
+    w.a.ltm("s14: a memory that stays");
+    assert_eq!(w.a.push().upserted, 2);
+    let db_path = w.hub.store().db_path().to_path_buf();
+    let index =
+        crate::store::tantivy_fts::TantivyFts::open_existing(&db_path.with_extension("tantivy"))
+            .unwrap();
+    // In every field that holds the word (the content and the summary
+    // made from it).
+    let indexed = index.term_doc_freq("zebrafinch").unwrap();
+    assert!(indexed > 0);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    ingest::BEFORE_SCRUB.lock().unwrap().insert(
+        db_path,
+        Box::new(move || {
+            let _ = released.recv_timeout(std::time::Duration::from_secs(20));
+        }),
+    );
+
     w.a.forget(&id);
     let report = w.a.push();
     assert_eq!(report.forgotten, 1, "{report:?}");
+    assert_eq!(
+        w.hub.rows(
+            "SELECT COUNT(*) FROM hub_state WHERE key = 'scrub_pending'",
+            &[]
+        )[0][0],
+        "1",
+        "the answer came while the scrub was still to run"
+    );
+    assert!(index.search("zebrafinch", None, 10).unwrap().is_empty());
+    assert_eq!(
+        index.term_doc_freq("zebrafinch").unwrap(),
+        indexed,
+        "deleted, and not yet out of the segment's files"
+    );
+
+    release.send(()).unwrap();
     w.hub.wait_for_the_scrub();
+    assert_eq!(index.term_doc_freq("zebrafinch").unwrap(), 0);
     assert_eq!(
         w.hub.rows(
             "SELECT COUNT(*) FROM hub_state WHERE key LIKE 'reindex:%'",
             &[]
         )[0][0],
-        "0",
-        "the indexes were up to date when the answer left"
+        "0"
     );
     w.hub.assert_verified();
 }
@@ -1728,7 +1766,7 @@ fn s14c_a_device_has_one_push_in_flight_and_a_second_is_told_to_try_later() {
     assert_eq!(post(&a.token, "second").0, 200, "and is taken afterwards");
 }
 
-/// M3: a push without a device's token gets the one JSON 401 of the push
+/// A push without a device's token gets the one JSON 401 of the push
 /// from the server itself, whatever the policy and the peer: not the plain
 /// text 401 of a policy, and not the 403 `public` has for a remote
 /// mutation.

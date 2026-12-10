@@ -1258,7 +1258,7 @@ fn push(store: &SqliteStore, device: &str, items: Vec<PushItem>) -> PushResponse
     .unwrap()
 }
 
-/// R8: a membership change that leaves topic, summary and content as they
+/// A membership change that leaves topic, summary and content as they
 /// were keeps the vector row, the HNSW entry and the access columns; a
 /// change of the lead's topic drops the vector and starts them fresh.
 #[test]
@@ -1514,7 +1514,7 @@ fn work_of_an_edit(preloaded: u64) -> u64 {
     work
 }
 
-/// I5: replacing or removing a derived memory scans no table. An edit of
+/// Replacing or removing a derived memory scans no table. An edit of
 /// 500 uploads does about the same work on a hub that holds 5 000 other
 /// memories as on one that holds none; with a scan of `memories` or of the
 /// full-text table per removed row it does several times more.
@@ -1526,6 +1526,63 @@ fn an_edit_costs_no_more_on_a_hub_that_holds_5000_memories() {
     assert!(
         large * 10 <= small * 13,
         "an edit of 500 uploads: {small} ticks on an empty hub, {large} with 5000 memories"
+    );
+}
+
+/// The SQLite work of one whole request as the HTTP handler runs it (its
+/// items, the index work after them and the look at what is left
+/// recorded), on a hub on a file that holds `preloaded` other memories.
+fn work_of_a_whole_request(preloaded: u64) -> u64 {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    let mut next = 0u64;
+    while next < preloaded {
+        let items: Vec<PushItem> = (next..next + 500)
+            .map(|n| {
+                upsert(
+                    &format!("p{n}"),
+                    n + 1,
+                    &format!("preloaded fact {n} zebra"),
+                )
+            })
+            .collect();
+        assert_eq!(push(&store, B, items).results.len(), 500);
+        next += 500;
+    }
+    let first: Vec<PushItem> = (0..20u64)
+        .map(|n| upsert(&format!("a{n}"), n + 1, &format!("walrus fact {n}")))
+        .collect();
+    assert_eq!(push(&store, A, first).results.len(), 20);
+    // An edit of each, and a forget of the last.
+    let mut edit: Vec<PushItem> = (0..19u64)
+        .map(|n| upsert(&format!("a{n}"), n + 100, &format!("giraffe fact {n}")))
+        .collect();
+    edit.push(forget("a19", 200));
+    let counter = WorkCounter::start(store.conn());
+    let received = receive_answering_first(&store, &config(), A, &request(edit)).unwrap();
+    let work = counter.ticks();
+    drop(counter);
+    assert_eq!(received.response.results.len(), 20);
+    assert_eq!(received.left.reindex_pending, 0);
+    assert!(received.left.scrub_pending, "left for after the answer");
+    assert_eq!(memory_ids(&store).len() as u64, preloaded + 19);
+    work
+}
+
+/// What a request costs in the database does not grow with the hub: the
+/// same request does about the same SQLite work, from its first item to
+/// its answer, on a hub that holds 5 000 other memories as on one that
+/// holds none. Counted in steps of SQLite's virtual machine, not in time.
+/// (The work in the Tantivy and HNSW files is not counted by this; the
+/// index is written through one writer and one commit per request.)
+#[test]
+fn a_whole_request_costs_no_more_in_the_database_on_a_hub_that_holds_5000_memories() {
+    let small = work_of_a_whole_request(0);
+    let large = work_of_a_whole_request(5000);
+    assert!(small > 0, "the counter counted");
+    assert!(
+        large * 10 <= small * 13,
+        "a request of 20 items: {small} ticks on an empty hub, {large} with 5000 memories"
     );
 }
 
@@ -2184,7 +2241,7 @@ fn request(items: Vec<PushItem>) -> PushRequest {
     }
 }
 
-/// I1: the device is revoked and purged while its request is being
+/// The device is revoked and purged while its request is being
 /// applied. The items after that store nothing, the request ends as
 /// unauthorized, and nothing of the device is left.
 #[test]
@@ -2233,7 +2290,7 @@ fn a_device_revoked_and_purged_during_its_request_stores_nothing_more() {
     assert!(is_device_not_active(&error), "{error}");
 }
 
-/// I8: another connection takes the write lock while a request is being
+/// Another connection takes the write lock while a request is being
 /// applied. The first item that finds the database busy ends the request:
 /// no further item waits for the lock.
 #[test]
@@ -2273,7 +2330,7 @@ fn the_first_busy_item_ends_the_request() {
     assert_eq!(outcome.changed.len(), 1);
 }
 
-/// M8: a time that parses and whose one spelling does not parse again
+/// A time that parses and whose one spelling does not parse again
 /// (the year leaves four digits in UTC) is invalid. Stored, it would make
 /// its group underivable.
 #[test]
@@ -2294,7 +2351,7 @@ fn a_time_whose_normal_spelling_cannot_be_read_back_is_invalid() {
     assert!(memory_ids(&store).is_empty());
 }
 
-/// M1: the scrub measures run only for a request in which a forget was
+/// The scrub measures run only for a request in which a forget was
 /// applied to an upload that held text or had been withdrawn.
 #[test]
 fn only_a_forget_that_removed_text_runs_the_scrub() {
@@ -2365,7 +2422,7 @@ fn removal_without_index_refresh(
     (store, id)
 }
 
-/// I6: the next request, of any device and about anything, finishes what
+/// The next request, of any device and about anything, finishes what
 /// a killed request left in the side indexes.
 #[test]
 fn the_next_request_finishes_an_index_refresh_that_never_ran() {
@@ -2380,7 +2437,7 @@ fn the_next_request_finishes_an_index_refresh_that_never_ran() {
     assert_eq!(dirty_markers(&dir), Vec::<String>::new());
 }
 
-/// I6: so does a server start, and an operator command.
+/// So does a server start, and an operator command.
 #[test]
 fn a_start_or_an_operator_command_finishes_an_index_refresh_that_never_ran() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -2405,7 +2462,7 @@ fn a_start_or_an_operator_command_finishes_an_index_refresh_that_never_ran() {
     assert!(!in_hnsw(&dir, &id));
 }
 
-/// I6: a forget that was committed and never scrubbed is scrubbed by the
+/// A forget that was committed and never scrubbed is scrubbed by the
 /// next request, which holds no forget itself.
 #[test]
 fn the_next_request_runs_a_scrub_that_never_ran() {
@@ -2426,7 +2483,7 @@ fn wal_bytes(dir: &tempfile::TempDir) -> u64 {
         .unwrap_or(0)
 }
 
-/// I7: a reader on another connection keeps the checkpoint after a forget
+/// A reader on another connection keeps the checkpoint after a forget
 /// from emptying the write-ahead log. That is recorded, and the next
 /// request that ends without the reader empties it.
 #[test]
@@ -2493,7 +2550,7 @@ fn a_request_waits_for_a_tantivy_writer_another_handle_holds() {
     );
 }
 
-/// M11: the receive path of the HTTP handler brings the indexes up to
+/// The receive path of the HTTP handler brings the indexes up to
 /// date and leaves the scrub recorded, for a run after the answer.
 #[test]
 fn the_handlers_receive_leaves_the_scrub_for_after_the_answer() {
@@ -2580,7 +2637,7 @@ fn pending_index_refreshes_are_done_a_pass_at_a_time() {
     assert_eq!(dirty_markers(&dir), Vec::<String>::new());
 }
 
-/// I5: a derived memory that goes takes with it what the concept graph
+/// A derived memory that goes takes with it what the concept graph
 /// and the episodes say about it and its canonical-state row, also on a
 /// connection without foreign keys; and no row of `memories` can name a
 /// derived memory, which is why its removal does not look through them.
@@ -2650,7 +2707,7 @@ fn a_removed_derived_memory_leaves_no_reference_behind() {
 
 // ── how much one request may hold ──────────────────────────────────────
 
-/// I4: a request with more items than a device ever sends is refused as a
+/// A request with more items than a device ever sends is refused as a
 /// whole, with nothing applied.
 #[test]
 fn a_request_over_the_item_bound_is_refused_whole() {
@@ -2667,7 +2724,7 @@ fn a_request_over_the_item_bound_is_refused_whole() {
     assert_eq!(rows(&store, "SELECT origin_id FROM hub_uploads").len(), 0);
 }
 
-/// I4: the bound is never met by a device. The smallest item a device can
+/// The bound is never met by a device. The smallest item a device can
 /// send is a forget or a withdraw of a one-byte id at a one-digit `rev`;
 /// as many of those as fit into the bytes a device puts into one request
 /// are fewer than the bound, so a device that splits by bytes alone is

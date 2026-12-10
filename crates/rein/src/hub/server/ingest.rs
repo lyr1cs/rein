@@ -77,6 +77,16 @@ pub const TOO_MANY_ITEMS: &str = "the request holds more items than one push req
 /// What [`apply_request`] says for a request whose `protocol` this hub
 /// does not speak (kind `BadRequest`).
 pub const UNSUPPORTED_PROTOCOL: &str = "this hub does not speak the request's protocol version";
+/// The fixed sentence of a request [`apply_request`] refused whole
+/// (`error` of kind `BadRequest`), for the caller that answers with it.
+pub fn refusal_text(error: &ReinError) -> &'static str {
+    match error {
+        ReinError::Kinded { inner, .. } => refusal_text(inner),
+        ReinError::Config(text) if text == TOO_MANY_ITEMS => TOO_MANY_ITEMS,
+        _ => UNSUPPORTED_PROTOCOL,
+    }
+}
+
 /// What the ingest says on a database that is not a hub (kind `Conflict`).
 pub const NOT_A_HUB: &str = "this database is not a hub (`rein hub server enable` makes it \
 one): nothing was received";
@@ -761,6 +771,16 @@ fn settle_indexes(store: &SqliteStore, pass: usize) -> bool {
 /// when the scrub was done and it still holds that value.
 fn settle_scrub(store: &SqliteStore, token: Option<&str>) {
     let conn = store.conn();
+    #[cfg(test)]
+    {
+        let hook = BEFORE_SCRUB
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(store.db_path());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     if !scrub_after_forget(store) {
         return;
     }
@@ -800,6 +820,13 @@ type BeforeItem = Box<dyn FnMut(usize) + Send>;
 #[cfg(test)]
 pub(crate) static BEFORE_ITEM: std::sync::Mutex<BTreeMap<std::path::PathBuf, BeforeItem>> =
     std::sync::Mutex::new(BTreeMap::new());
+
+// Per database file: called once, by the next scrub of a [`settle`],
+// before it does anything, for the test that holds a scrub back.
+#[cfg(test)]
+pub(crate) static BEFORE_SCRUB: std::sync::Mutex<
+    BTreeMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>,
+> = std::sync::Mutex::new(BTreeMap::new());
 
 // Per database file: called once, by the next [`settle`], between its
 // index work and its scrub, for the tests that commit a change at that
@@ -1016,7 +1043,8 @@ pub(super) fn keep_no_deleted_text(conn: &Connection) {
 /// whether both were done. A checkpoint another connection keeps from
 /// finishing (it waits a quarter of a second for it) and a rewrite that
 /// could not get the index writer leave `false`, and [`settle`] keeps the
-/// scrub recorded and runs it again at the end of the next request.
+/// scrub recorded: the background settle tries it again
+/// ([`settle_later`]), and so does every later `settle`.
 ///
 /// Not removed by this, and not by a forget at all: the vector's bytes in
 /// the HNSW file (the entry is gone; the file keeps the bytes until the

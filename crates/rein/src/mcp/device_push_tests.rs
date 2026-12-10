@@ -971,7 +971,7 @@ async fn a_database_that_cannot_receive_answers_503_to_a_device_and_401_to_anyon
     }
 }
 
-/// R13: a first upload of 500 items and an edit of all of them are each
+/// A first upload of 500 items and an edit of all of them are each
 /// answered far inside the 30 seconds a device waits, through the whole
 /// path below the socket.
 #[tokio::test(flavor = "multi_thread")]
@@ -1009,7 +1009,7 @@ async fn five_hundred_items_are_answered_well_inside_the_device_timeout() {
         )
         .await;
         let took = started.elapsed();
-        eprintln!("R13 {name}: 500 items answered in {took:?}");
+        eprintln!("{name}: 500 items answered in {took:?}");
         assert_eq!(served.status(), StatusCode::OK, "{name}");
         let results = served.json()["results"].clone();
         assert_eq!(results.as_array().unwrap().len(), 500, "{name}");
@@ -1064,7 +1064,7 @@ fn refused_pushes_are_reported_once_per_peer_and_window_with_a_count() {
     assert_eq!(log.tracked(), 2);
 }
 
-/// M6: the peers there is no room for are counted together, and that
+/// The peers there is no room for are counted together, and that
 /// count is reported once per window like a peer's.
 #[test]
 fn the_failure_log_holds_a_bounded_number_of_peers_and_counts_the_rest_as_one() {
@@ -1463,7 +1463,7 @@ async fn a_failed_lookup_is_reported_once_per_peer_and_window_without_a_path_or_
 
 // ── what a lookup costs ────────────────────────────────────────────────
 
-/// I3: the lookup reads through a connection of its own that is opened
+/// The lookup reads through a connection of its own that is opened
 /// read-only and initialises nothing. It takes no migration lock, and a
 /// missing hub table that every initialising open recreates stays missing.
 #[tokio::test(flavor = "multi_thread")]
@@ -1508,7 +1508,7 @@ async fn the_lookup_opens_read_only_and_initialises_nothing() {
     assert!(!nowhere.exists());
 }
 
-/// I3: no more than a few lookups run at once. A push that arrives while
+/// No more than a few lookups run at once. A push that arrives while
 /// all of them are taken is answered 503 without the database, whatever
 /// its token; one without a token of a device's form is refused as ever,
 /// without taking a place.
@@ -1576,7 +1576,7 @@ async fn a_push_beyond_the_lookups_allowed_at_once_is_answered_503() {
     assert_eq!(one.available_permits(), 1);
 }
 
-/// I3: the lookup does not run on the thread that serves the request: on
+/// The lookup does not run on the thread that serves the request: on
 /// a runtime with one thread, other work goes on while a lookup waits for
 /// a database another connection holds.
 #[tokio::test(flavor = "current_thread")]
@@ -1611,7 +1611,7 @@ async fn a_lookup_that_waits_does_not_hold_the_serving_thread() {
     );
 }
 
-/// I4: a request with more items than one may hold is a 400, with nothing
+/// A request with more items than one may hold is a 400, with nothing
 /// received; a device's own request is never that long.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_with_more_items_than_one_may_hold_is_answered_400() {
@@ -1632,5 +1632,14 @@ async fn a_request_with_more_items_than_one_may_hold_is_answered_400() {
     )
     .await;
     assert_eq!(served.status(), StatusCode::BAD_REQUEST, "{served:?}");
+    let Served::Rest(_, body, _) = &served else {
+        panic!("the REST layer answers: {served:?}");
+    };
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        body["error"],
+        crate::hub::server::ingest::TOO_MANY_ITEMS,
+        "the answer says what is wrong with the request"
+    );
     assert!(uploads(&hub.config).is_empty());
 }

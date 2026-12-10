@@ -800,8 +800,11 @@ pub(crate) fn push_unauthorized() -> BoxedResponse {
 
 /// The one 503 of the device push: this server cannot receive it now. The
 /// same answer for a database that is not a hub, one that lacks a hub
-/// table, and (from the server, before dispatch) a token that could not be
-/// looked up. A device reports it as `unreachable` and tries again.
+/// table, a device that has a push in flight, a hub that is applying as
+/// many pushes as it takes at a time, and (from the server, before
+/// dispatch) a token that could not be looked up. A device reports it as
+/// `unreachable`, stops that push, and sends what is pending with its
+/// next one.
 pub(crate) fn push_unavailable() -> BoxedResponse {
     json_response_no_store(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -866,14 +869,15 @@ fn take_push_slot(path: &std::path::Path, device_id: &str, most: usize) -> Optio
 /// 1. no authenticated device → 401, the mutation marker missing → 403
 ///    ([`require_push_device`]; `handle_api_request` has run it before
 ///    reading the body, where a body over the cap is a 413);
-/// 2. a body that is not a push request → 400, one in another protocol
-///    version → 400, and one with more than `ingest::MAX_REQUEST_ITEMS`
-///    items → 400 (no device sends that many);
+/// 2. a body that is not a push request → 400;
 /// 3. the device has a push in flight already, or as many pushes are in
 ///    flight on this database as it takes at a time
 ///    ([`take_push_slot`]) → 503, nothing applied;
 /// 4. a database that is not a hub, or lacks a hub server table → 503;
-/// 5. the items are applied (`ingest::receive_answering_first`) and the
+/// 5. a request in another protocol version, or with more than
+///    `ingest::MAX_REQUEST_ITEMS` items (no device sends that many) → 400,
+///    nothing applied (`ingest::apply_request` refuses it whole);
+/// 6. the items are applied (`ingest::receive_answering_first`) and the
 ///    answer is 200 with one result per item that was applied or refused,
 ///    never cached. A request that stopped at an item that found the
 ///    database busy is answered the same way, with the results up to
@@ -889,7 +893,7 @@ fn take_push_slot(path: &std::path::Path, device_id: &str, most: usize) -> Optio
 /// is settled before any answer that says what this database is. The
 /// device is the one the token named; nothing in the body is read for it.
 fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) -> BoxedResponse {
-    use crate::hub::protocol::{PushRequest, HUB_PROTOCOL_VERSION};
+    use crate::hub::protocol::PushRequest;
     use crate::hub::server::{devices, ingest};
 
     let device_id = match require_push_device(req) {
@@ -899,13 +903,9 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
     let Some(Ok(request)) = body.map(serde_json::from_slice::<PushRequest>) else {
         return error_response(StatusCode::BAD_REQUEST, "the body is not a push request");
     };
-    if request.protocol != HUB_PROTOCOL_VERSION {
-        return error_response(StatusCode::BAD_REQUEST, ingest::UNSUPPORTED_PROTOCOL);
-    }
-    if request.items.len() > ingest::MAX_REQUEST_ITEMS {
-        return error_response(StatusCode::BAD_REQUEST, ingest::TOO_MANY_ITEMS);
-    }
-    let unavailable = push_unavailable;
+    // A request in another protocol version, or with more items than one
+    // may hold, is refused whole by the ingest before it applies anything
+    // (`ingest::apply_request`): answered 400 below.
     // Error texts can name paths and stored values: the kind is logged,
     // the text at debug.
     let failed = |step: &'static str, error: &crate::types::error::ReinError| {
@@ -922,7 +922,7 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
         &device_id,
         most_pushes_in_flight(),
     ) else {
-        return unavailable();
+        return push_unavailable();
     };
     tokio::task::block_in_place(|| {
         let store = match config.open_store() {
@@ -932,19 +932,22 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
         let conn = store.conn();
         match crate::hub::server::missing_tables(conn) {
             Ok(missing) if missing.is_empty() => {}
-            Ok(_) => return unavailable(),
+            Ok(_) => return push_unavailable(),
             Err(error) => return failed("tables", &error),
         }
         match crate::hub::server::is_hub_for_write(conn) {
             Ok(true) => {}
-            Ok(false) => return unavailable(),
+            Ok(false) => return push_unavailable(),
             Err(error) => return failed("role", &error),
         }
         let received = match ingest::receive_answering_first(&store, config, &device_id, &request) {
             Ok(received) => received,
             // The role went between the check and the first item.
             Err(error) if error.kind() == crate::types::OpsErrorKind::Conflict => {
-                return unavailable()
+                return push_unavailable()
+            }
+            Err(error) if error.kind() == crate::types::OpsErrorKind::BadRequest => {
+                return error_response(StatusCode::BAD_REQUEST, ingest::refusal_text(&error));
             }
             Err(error) => return failed("receive", &error),
         };

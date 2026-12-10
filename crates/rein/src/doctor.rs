@@ -4359,7 +4359,7 @@ mod tests {
             "hub: 1 active and 1 revoked devices, 0 held uploads, 0 groups"
         );
 
-        // I2: a hub whose config resolves to a policy that asks no caller
+        // A hub whose config resolves to a policy that asks no caller
         // for a credential is a failure, not a warning.
         config.server.auth = Some(crate::config::AuthPolicyConfig::LoopbackOnly);
         let check = check_hub_server(&store, &config);
