@@ -355,6 +355,22 @@ enum HubAction {
         #[command(subcommand)]
         action: HubDeviceAction,
     },
+    /// On a hub: act on one upload of a device
+    Upload {
+        #[command(subcommand)]
+        action: HubUploadAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubUploadAction {
+    /// Forget one upload on the hub: its text goes, its id and revision stay
+    Forget {
+        /// Name of the device that uploaded it
+        device: String,
+        /// The upload's id: the memory's id on that device
+        origin_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -371,6 +387,8 @@ enum HubDeviceAction {
     },
     /// Refuse a device's token from the next request on; what it uploaded stays
     Revoke { name: String },
+    /// Remove everything a revoked device uploaded
+    Purge { name: String },
 }
 
 #[derive(Subcommand)]
@@ -716,6 +734,14 @@ async fn main() -> anyhow::Result<()> {
                     HubDeviceAction::Revoke { name } => {
                         commands::handle_hub_device_revoke(&store, &name)?
                     }
+                    HubDeviceAction::Purge { name } => {
+                        commands::handle_hub_device_purge(&store, &config, &name)?
+                    }
+                },
+                HubAction::Upload { action } => match action {
+                    HubUploadAction::Forget { device, origin_id } => {
+                        commands::handle_hub_upload_forget(&store, &config, &device, &origin_id)?
+                    }
                 },
             }
         }
@@ -912,6 +938,19 @@ mod tests {
             device(&["rein", "hub", "device", "revoke", "laptop"]),
             HubDeviceAction::Revoke { name } if name == "laptop"
         ));
+        assert!(matches!(
+            device(&["rein", "hub", "device", "purge", "laptop"]),
+            HubDeviceAction::Purge { name } if name == "laptop"
+        ));
+        assert!(Cli::try_parse_from(["rein", "hub", "device", "purge"]).is_err());
+        assert!(matches!(
+            parse(&["rein", "hub", "upload", "forget", "laptop", "01JABC"]),
+            HubAction::Upload {
+                action: HubUploadAction::Forget { device, origin_id }
+            } if device == "laptop" && origin_id == "01JABC"
+        ));
+        assert!(Cli::try_parse_from(["rein", "hub", "upload"]).is_err());
+        assert!(Cli::try_parse_from(["rein", "hub", "upload", "forget", "laptop"]).is_err());
         assert!(Cli::try_parse_from(["rein", "hub", "device"]).is_err());
         assert!(Cli::try_parse_from(["rein", "hub", "device", "add"]).is_err());
         assert!(Cli::try_parse_from(["rein", "hub", "device", "revoke"]).is_err());

@@ -17,6 +17,7 @@ use crate::hub::protocol::{
 use crate::store::SqliteStore;
 use crate::types::traits::MemoryStore;
 use rusqlite::types::ValueRef;
+use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -430,13 +431,30 @@ enum History {
     TouchedThenForget,
 }
 
-/// Plays `history` for device A's one upload and returns where the markers
-/// were found afterwards.
+/// Who removes the marked upload at the end of a history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// Device A pushes a forget.
+    DeviceForget,
+    /// The operator forgets the upload (`rein hub upload forget`).
+    OperatorForget,
+    /// Device A is revoked and purged (`rein hub device purge`). The
+    /// uploads that stay are device B's.
+    DevicePurge,
+}
+
+/// [`run_removal`] with the device's own forget at the end.
+fn run(history: History, with_vectors: bool, measures: bool) -> Found {
+    run_removal(history, with_vectors, measures, Removal::DeviceForget)
+}
+
+/// Plays `history` for device A's one upload, removes the upload as
+/// `removal` says, and returns where the markers were found afterwards.
 ///
 /// `file` places are the files as the forget request left them, with a
 /// second connection still open; `checkpointed file` places are the files
 /// after `PRAGMA wal_checkpoint(TRUNCATE)` on top of that.
-fn run(history: History, with_vectors: bool, measures: bool) -> Found {
+fn run_removal(history: History, with_vectors: bool, measures: bool, removal: Removal) -> Found {
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -452,14 +470,25 @@ fn run(history: History, with_vectors: bool, measures: bool) -> Found {
     // Other uploads arrive in the same request and stay: a memory rarely
     // has a page of the database or a segment of an index to itself.
     let mut first = vec![upsert(origin, 1, marked_content(), true)];
+    let mut others = Vec::new();
     for n in 0..BYSTANDERS {
         let text = format!("bystander {n} {}", filler(10 + n as u64, 3_000));
-        first.push(upsert(&format!("bystander-{n}"), 1, text, false));
+        others.push(upsert(&format!("bystander-{n}"), 1, text, false));
     }
-    assert_eq!(
-        statuses(&hub.receive(&hub.a, first)),
-        [PushStatus::Stored; BYSTANDERS + 1]
-    );
+    if removal == Removal::DevicePurge {
+        // What stays after a purge of A is what B uploaded.
+        assert_eq!(statuses(&hub.receive(&hub.a, first)), [PushStatus::Stored]);
+        assert_eq!(
+            statuses(&hub.receive(&hub.b, others)),
+            [PushStatus::Stored; BYSTANDERS]
+        );
+    } else {
+        first.extend(others);
+        assert_eq!(
+            statuses(&hub.receive(&hub.a, first)),
+            [PushStatus::Stored; BYSTANDERS + 1]
+        );
+    }
     let bystanders = |hub: &Hub| -> Vec<String> {
         let store = hub.store();
         let mut stmt = store
@@ -565,15 +594,32 @@ fn run(history: History, with_vectors: bool, measures: bool) -> Found {
             );
         }
     }
-    rev += 1;
-    let forget = PushItem::Forget {
-        origin_id: origin.into(),
-        rev,
-    };
-    assert_eq!(
-        statuses(&hub.receive(&hub.a, vec![forget])),
-        [PushStatus::Removed]
-    );
+    match removal {
+        Removal::DeviceForget => {
+            rev += 1;
+            let forget = PushItem::Forget {
+                origin_id: origin.into(),
+                rev,
+            };
+            assert_eq!(
+                statuses(&hub.receive(&hub.a, vec![forget])),
+                [PushStatus::Removed]
+            );
+        }
+        // Each command on a store of its own, as the command line opens one.
+        Removal::OperatorForget => {
+            let outcome =
+                super::operate::forget_upload(&hub.store(), &hub.config, "device-a", origin)
+                    .unwrap();
+            assert!(!outcome.already);
+        }
+        Removal::DevicePurge => {
+            devices::revoke(&hub.store(), "device-a").unwrap();
+            let outcome =
+                super::operate::purge_device(&hub.store(), &hub.config, "device-a").unwrap();
+            assert_eq!(outcome.uploads_held + outcome.removal_records, 1);
+        }
+    }
 
     let mut found = Found::new();
     sweep_files(hub.dir.path(), "file", &needles, &mut found);
@@ -599,23 +645,40 @@ fn run(history: History, with_vectors: bool, measures: bool) -> Found {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(
-        audit,
-        [(
-            hub.a.clone(),
-            Some(origin.to_string()),
-            "forget".to_string(),
-            Some(i64::try_from(rev).unwrap())
-        )]
-    );
-    let upload: (String, Option<String>, Option<String>) = conn
+    let upload: Option<(String, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT state, content, group_key FROM hub_uploads WHERE origin_id = ?1",
             rusqlite::params![origin],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
+        .optional()
         .unwrap();
-    assert_eq!(upload, ("forgotten".to_string(), None, None));
+    if removal == Removal::DevicePurge {
+        assert_eq!(audit, [], "a purge is audited as a purge");
+        let purges: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hub_audit
+                  WHERE action = 'purge' AND device_id = ?1 AND origin_id IS NULL",
+                rusqlite::params![hub.a],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(purges, 1);
+        assert_eq!(upload, None, "a purge keeps no record");
+    } else {
+        // A device's forget carries a new rev; the operator's keeps the
+        // one the record had.
+        assert_eq!(
+            audit,
+            [(
+                hub.a.clone(),
+                Some(origin.to_string()),
+                "forget".to_string(),
+                Some(i64::try_from(rev).unwrap())
+            )]
+        );
+        assert_eq!(upload, Some(("forgotten".to_string(), None, None)));
+    }
 
     let (busy, _log, _checkpointed): (i64, i64, i64) = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -683,6 +746,40 @@ fn a_forgotten_upload_is_scrubbed_from_the_database_the_indexes_and_the_files() 
             "{history:?}, vectors {with_vectors}:\n{}",
             render(&found)
         );
+    }
+}
+
+/// The operator's two removals scrub like a device's forget: after `rein
+/// hub upload forget` and after `rein hub device purge` nothing of the text
+/// is left in a table, an index or a file, with the same one stated limit
+/// (the vector's bytes in the HNSW file).
+#[test]
+fn an_operator_forget_and_a_device_purge_scrub_like_a_forget() {
+    // Not every history for both: each run writes and sweeps a database.
+    let cases = [
+        (Removal::OperatorForget, History::Forget, true),
+        (Removal::OperatorForget, History::WithdrawThenForget, false),
+        (Removal::DevicePurge, History::EditThenForget, true),
+        (Removal::DevicePurge, History::WithdrawThenForget, false),
+    ];
+    {
+        for (removal, history, with_vectors) in cases {
+            let found = run_removal(history, with_vectors, true, removal);
+            let expected: Vec<(&str, Vec<&str>)> = if with_vectors {
+                vec![
+                    ("checkpointed file hub.usearch", vec!["vector"]),
+                    ("file hub.usearch", vec!["vector"]),
+                ]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                places(&found),
+                expected,
+                "{removal:?}, {history:?}, vectors {with_vectors}:\n{}",
+                render(&found)
+            );
+        }
     }
 }
 

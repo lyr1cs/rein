@@ -4,9 +4,10 @@
 //! (`SqliteStore::guard_memory_write`). The functions here do not go
 //! through those entry points and so are the only bypass: they run plain
 //! statements and the free helpers of `store/sqlite.rs` inside the
-//! transaction of their caller, `hub::server::ingest`, which has just
-//! changed the upload records the row is derived from. Nothing else may
-//! call them.
+//! transaction of their caller, which has just changed the upload records
+//! the row is derived from: `hub::server::ingest` for what a device
+//! pushed, and `hub::server::operate` (through `ingest::rederive`) for
+//! what the operator removes. Nothing else may call them.
 
 use super::provenance::ProvenanceRow;
 use super::sqlite::clean_memory_refs;

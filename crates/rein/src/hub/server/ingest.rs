@@ -152,7 +152,7 @@ pub(crate) fn scrub_is_on() -> bool {
 ///   a marker next to them, where they would stay until segments merge.
 ///
 /// Best effort: a failure is logged and the request goes on.
-fn keep_no_deleted_text(conn: &Connection) {
+pub(super) fn keep_no_deleted_text(conn: &Connection) {
     if !scrub_is_on() {
         return;
     }
@@ -472,9 +472,9 @@ pub fn apply_item(
     })
 }
 
-const STATE_HELD: &str = "held";
-const STATE_WITHDRAWN: &str = "withdrawn";
-const STATE_FORGOTTEN: &str = "forgotten";
+pub(super) const STATE_HELD: &str = "held";
+pub(super) const STATE_WITHDRAWN: &str = "withdrawn";
+pub(super) const STATE_FORGOTTEN: &str = "forgotten";
 
 /// A validated upsert: what is stored for the upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -654,15 +654,15 @@ fn earlier(a: &str, b: &str) -> bool {
 }
 
 /// A row of `hub_uploads`.
-struct UploadRow {
-    rev: i64,
-    state: String,
-    group_key: Option<String>,
+pub(super) struct UploadRow {
+    pub(super) rev: i64,
+    pub(super) state: String,
+    pub(super) group_key: Option<String>,
     /// The text columns, when every one of them is there.
     held: Option<StoredFields>,
 }
 
-fn read_upload(
+pub(super) fn read_upload(
     conn: &Connection,
     device_id: &str,
     origin_id: &str,
@@ -697,7 +697,7 @@ fn read_upload(
         .optional()?)
 }
 
-fn read_contributors(
+pub(super) fn read_contributors(
     conn: &Connection,
     device_id: &str,
     origin_id: &str,
@@ -785,7 +785,7 @@ fn write_upload(
 /// Leaves `(device, origin_id)` as a removed upload at `rev`: `state`, no
 /// text in any column, no contributor rows. Writes the row when there is
 /// none (a tombstone). `removed_at` keeps the time of the first removal.
-fn remove_upload(
+pub(super) fn remove_upload(
     conn: &Connection,
     device_id: &str,
     origin_id: &str,
@@ -810,7 +810,7 @@ fn remove_upload(
     Ok(())
 }
 
-fn audit(
+pub(super) fn audit(
     conn: &Connection,
     now: &str,
     device_id: &str,
@@ -878,7 +878,7 @@ fn derive_group(conn: &Connection, group_key: &str) -> ReinResult<Option<Derived
     })
 }
 
-fn group_memory_id(conn: &Connection, group_key: &str) -> ReinResult<Option<String>> {
+pub(super) fn group_memory_id(conn: &Connection, group_key: &str) -> ReinResult<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT memory_id FROM hub_groups WHERE group_key = ?1",
@@ -893,7 +893,7 @@ fn group_memory_id(conn: &Connection, group_key: &str) -> ReinResult<Option<Stri
 /// go; the stored row is what the group derives to, it is left alone;
 /// otherwise the row is replaced (or created, with an id drawn once for
 /// the group). Returns the memory that changed, if one did.
-fn rederive(
+pub(super) fn rederive(
     store: &SqliteStore,
     config: &ReinConfig,
     group_key: &str,

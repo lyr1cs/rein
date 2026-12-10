@@ -14,12 +14,13 @@
 //! [`derive`] computes the one memory a group of identical uploads stands
 //! for, without touching the store. [`ingest`] applies what a device
 //! pushed: the upload records and, in the same transaction, the derived
-//! memories.
+//! memories. [`operate`] is what the operator removes: one upload, or all
+//! of a revoked device.
 //!
 //! On a hub every ordinary write of a memory refuses
 //! ([`refuse_memory_write`], asked by `SqliteStore::guard_memory_write`);
-//! `store/derived.rs`, called by [`ingest`] only, is the one path that
-//! writes them.
+//! `store/derived.rs`, called by [`ingest`] (for itself and for
+//! [`operate`]) only, is the one path that writes them.
 
 pub mod derive;
 pub mod devices;
@@ -28,6 +29,7 @@ mod e2e_tests;
 #[cfg(test)]
 mod guard_tests;
 pub mod ingest;
+pub mod operate;
 #[cfg(test)]
 mod scrub_tests;
 

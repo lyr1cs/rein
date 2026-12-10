@@ -322,7 +322,7 @@ pub fn render_revoked(outcome: RevokeOutcome) -> String {
         "The device was already revoked. Nothing was changed.\n".to_string()
     } else {
         "The device is revoked: its token is refused from the next request on. What it \
-         uploaded stays.\n"
+         uploaded stays until `rein hub device purge` removes it.\n"
             .to_string()
     }
 }

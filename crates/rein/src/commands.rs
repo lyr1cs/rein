@@ -611,6 +611,38 @@ pub fn handle_hub_device_revoke(store: &store::SqliteStore, name: &str) -> anyho
     Ok(())
 }
 
+// `rein hub device purge` and `rein hub upload forget`: what they do and
+// every line of text is in `rein::hub::server::operate`.
+
+pub fn handle_hub_device_purge(
+    store: &store::SqliteStore,
+    config: &ReinConfig,
+    name: &str,
+) -> anyhow::Result<()> {
+    use rein::hub::server::operate;
+    let outcome = match operate::purge_device(store, config, name) {
+        Ok(outcome) => outcome,
+        Err(error) => anyhow::bail!(operate::render_failure("device purge", &error)),
+    };
+    print!("{}", operate::render_purged(outcome));
+    Ok(())
+}
+
+pub fn handle_hub_upload_forget(
+    store: &store::SqliteStore,
+    config: &ReinConfig,
+    device: &str,
+    origin_id: &str,
+) -> anyhow::Result<()> {
+    use rein::hub::server::operate;
+    let outcome = match operate::forget_upload(store, config, device, origin_id) {
+        Ok(outcome) => outcome,
+        Err(error) => anyhow::bail!(operate::render_failure("upload forget", &error)),
+    };
+    print!("{}", operate::render_forgotten(outcome));
+    Ok(())
+}
+
 /// Prints the report. A push that did not succeed
 /// (`rein::hub::admin::push_succeeded`: any result but `ok`, `busy` or
 /// `dry_run`) is returned as an error, which makes the process exit with 1.
