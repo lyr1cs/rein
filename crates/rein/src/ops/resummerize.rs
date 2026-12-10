@@ -117,6 +117,7 @@ fn run_resummerize_inner(
     dry_run: bool,
     extractor_override: Option<ExtractorKind>,
 ) -> ReinResult<ResummerizeOutcome> {
+    store.refuse_on_hub()?;
     let mut outcome = ResummerizeOutcome {
         dry_run,
         ..Default::default()
@@ -870,6 +871,7 @@ fn apply_resummerize(
     claim_token: &str,
     canonical_updated_at_raw: &str,
 ) -> ReinResult<ApplyResult> {
+    let _hub = store.guard_memory_write()?;
     let canonical_id = canonical.id.clone();
     // Cache the bits we need AFTER the transaction commits for the
     // side-index refresh (Codex round-3 HIGH). Do this before the

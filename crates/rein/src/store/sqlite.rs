@@ -55,6 +55,21 @@ pub struct SqliteStore {
     /// queue AFTER `COMMIT` succeeds (and clears it on `ROLLBACK`), so
     /// Tantivy/HNSW removal is bounded to durable DB state.
     pub(crate) pending_index_scrub: std::cell::RefCell<Vec<String>>,
+    /// How many guarded memory writes are running on this handle, one
+    /// inside the other ([`SqliteStore::guard_memory_write`]).
+    memory_write_depth: std::cell::Cell<u32>,
+}
+
+/// Held by a memory write for as long as it runs; see
+/// [`SqliteStore::guard_memory_write`].
+pub(crate) struct MemoryWriteScope<'a> {
+    depth: &'a std::cell::Cell<u32>,
+}
+
+impl Drop for MemoryWriteScope<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.depth.get().saturating_sub(1));
+    }
 }
 
 pub(crate) const MEMORY_SELECT_COLUMNS: &str = "m.id, m.layer, m.topic, m.summary, m.content, \
@@ -380,6 +395,7 @@ impl SqliteStore {
             tantivy_cache: std::cell::RefCell::new(None),
             pool: None,
             pending_index_scrub: std::cell::RefCell::new(Vec::new()),
+            memory_write_depth: std::cell::Cell::new(0),
         })
     }
 
@@ -406,6 +422,7 @@ impl SqliteStore {
             tantivy_cache: std::cell::RefCell::new(None),
             pool: None,
             pending_index_scrub: std::cell::RefCell::new(Vec::new()),
+            memory_write_depth: std::cell::Cell::new(0),
         })
     }
 
@@ -442,6 +459,7 @@ impl SqliteStore {
             tantivy_cache: std::cell::RefCell::new(None),
             pool: None,
             pending_index_scrub: std::cell::RefCell::new(Vec::new()),
+            memory_write_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -493,6 +511,7 @@ impl SqliteStore {
             tantivy_cache: std::cell::RefCell::new(None),
             pool: None,
             pending_index_scrub: std::cell::RefCell::new(Vec::new()),
+            memory_write_depth: std::cell::Cell::new(0),
         })
     }
     /// Access the underlying SQLite connection (for direct queries).
@@ -524,6 +543,36 @@ impl SqliteStore {
     /// `std::thread::spawn + SqliteStore::new` path.
     pub fn pool(&self) -> Option<&std::sync::Arc<super::pool::ConnPool>> {
         self.pool.as_ref()
+    }
+
+    /// The guard every write entry point for `memories` and their text
+    /// passes: on a hub (`hub::server::is_hub_for_write`) it fails with
+    /// `hub::server::write_refusal`, since a hub's memories are derived
+    /// from its upload records and only the hub's own replace path
+    /// (`store/derived.rs`) writes them.
+    ///
+    /// The question is asked once per outermost write: while the returned
+    /// scope is alive, the guarded functions it calls on this handle
+    /// (`store_with_dedup_*` calling `store`, `update`, `mark_superseded`)
+    /// do not ask again. So an ordinary database pays one statement per
+    /// memory write. Hold the scope until the write is finished.
+    pub(crate) fn guard_memory_write(&self) -> ReinResult<MemoryWriteScope<'_>> {
+        if self.memory_write_depth.get() == 0 {
+            crate::hub::server::refuse_memory_write(&self.conn)?;
+        }
+        self.memory_write_depth
+            .set(self.memory_write_depth.get() + 1);
+        Ok(MemoryWriteScope {
+            depth: &self.memory_write_depth,
+        })
+    }
+
+    /// Fails with `hub::server::write_refusal` on a hub. For the entry
+    /// points above the store (ops, workers) that must refuse before they
+    /// read a transcript, call a model or queue a job; the store's own
+    /// writes go through [`Self::guard_memory_write`].
+    pub fn refuse_on_hub(&self) -> ReinResult<()> {
+        crate::hub::server::refuse_memory_write(&self.conn)
     }
 
     pub fn collapse_to_canonicals(
@@ -691,6 +740,7 @@ impl SqliteStore {
     }
 
     pub fn add_memory_evidence(&self, evidence: MemoryEvidence) -> ReinResult<String> {
+        let _hub = self.guard_memory_write()?;
         let id = if evidence.id.is_empty() {
             ulid::Ulid::new().to_string()
         } else {
@@ -1175,6 +1225,17 @@ impl MemoryStore for SqliteStore {
         // the row. A provenance refusal is the one non-fatal case: the memory
         // is kept without a vector (see `write_vector_or_flag`).
         self.conn.execute_batch("SAVEPOINT store_memory")?;
+        // Asked inside the savepoint, so the answer and the insert are one
+        // transaction: a role committed by another process in between
+        // fails the insert instead of slipping past.
+        let _hub = match self.guard_memory_write() {
+            Ok(scope) => scope,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK TO store_memory");
+                let _ = self.conn.execute_batch("RELEASE store_memory");
+                return Err(e);
+            }
+        };
         let vector_written = (|| -> ReinResult<bool> {
             self.conn.execute(
             "INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, source,
@@ -1267,6 +1328,7 @@ impl MemoryStore for SqliteStore {
     }
 
     fn update(&self, memory: &Memory) -> ReinResult<()> {
+        let _hub = self.guard_memory_write()?;
         let previous = self.get(&memory.id)?;
         let keywords_json = serde_json::to_string(&memory.keywords)?;
         let related_ids_json = serde_json::to_string(&memory.related_ids)?;
@@ -1618,6 +1680,7 @@ impl MemoryStore for SqliteStore {
     }
 
     fn consolidate(&self, topic: &str) -> ReinResult<Vec<Memory>> {
+        let _hub = self.guard_memory_write()?;
         // Use SAVEPOINT for nesting safety (may be called within an existing transaction)
         self.conn.execute_batch("SAVEPOINT consolidate")?;
 
@@ -1780,7 +1843,12 @@ impl SqliteStore {
     /// SQL-only DELETE for dry-run preview: removes from SQLite but does NOT
     /// touch Tantivy/HNSW side indexes. Intended to run inside a SAVEPOINT
     /// that will be rolled back, so concept evaluation sees the correct state.
+    ///
+    /// On a hub it deletes nothing, like [`Self::prune_memories_only`].
     pub(crate) fn prune_memories_sql_only(&self, threshold: f64) -> ReinResult<u64> {
+        if crate::hub::server::is_hub_for_write(&self.conn)? {
+            return Ok(0);
+        }
         let rows = self.conn.execute(
             "DELETE FROM memories WHERE layer = 'STM' AND strength < ?1
              AND importance NOT IN ('critical', 'high')",
@@ -1792,7 +1860,17 @@ impl SqliteStore {
     /// Prune weak STM memories only (without concept pruning).
     /// Used by ops::run_gc() to separate memory and concept pruning counts.
     /// When `preview` is true, only counts candidates without deleting or touching side indexes.
+    ///
+    /// On a hub it deletes nothing and counts nothing, and returns 0
+    /// instead of refusing: `rein gc` has to keep working there (decay,
+    /// vector backfill), and the memories of a hub are derived rows, which
+    /// only the hub's replace path may remove. They are `LTM`, so this
+    /// would not select them anyway; the early return makes that hold for
+    /// any row a hub database might hold.
     pub(crate) fn prune_memories_only(&self, threshold: f64, preview: bool) -> ReinResult<u64> {
+        if crate::hub::server::is_hub_for_write(&self.conn)? {
+            return Ok(0);
+        }
         if preview {
             let count: u64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM memories WHERE layer = 'STM' AND strength < ?1
@@ -1955,6 +2033,8 @@ impl SqliteStore {
         time_window_days: i64,
         who: &[crate::store::provenance::Provenance],
     ) -> ReinResult<String> {
+        // Asked before the pre-flight, which may send the text to a model.
+        let _hub = self.guard_memory_write()?;
         // Normalize topic to prevent fragmentation (case, hyphen, underscore variants)
         memory.topic = crate::ops::normalize_topic_name(&memory.topic);
 
@@ -2766,6 +2846,10 @@ impl SqliteStore {
         &self,
         config: &crate::config::ReinConfig,
     ) -> ReinResult<usize> {
+        // A hub merges nothing: its rows stay, and nothing is queued.
+        if crate::hub::server::is_hub(&self.conn)? {
+            return Ok(0);
+        }
         let mut stmt = self.conn.prepare(
             "SELECT id, candidate_id, result_id, sim FROM pending_grayzone_jobs
              ORDER BY created_at",
@@ -3162,6 +3246,7 @@ impl SqliteStore {
     ) -> ReinResult<()> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let result: ReinResult<bool> = (|| {
+            let _hub = self.guard_memory_write()?;
             before(&self.conn)?;
             if keep_before_when_missing {
                 let exists: bool = self.conn.query_row(
@@ -3213,6 +3298,7 @@ impl SqliteStore {
     /// memories row has been updated, both changes roll back together — preventing
     /// a superseded memory from pointing at a dangling canonical reference.
     pub fn mark_superseded(&self, old_id: &str, new_id: &str) -> ReinResult<()> {
+        let _hub = self.guard_memory_write()?;
         let canonical_id = self.canonical_id_for(new_id)?;
         self.conn.execute("SAVEPOINT mark_superseded", [])?;
         let result: ReinResult<()> = (|| {

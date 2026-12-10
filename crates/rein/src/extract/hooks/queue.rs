@@ -1361,7 +1361,23 @@ pub fn spawn_merge_refinement_worker(config: &ReinConfig) {
     let _ = cmd.spawn();
 }
 
+/// Whether the database of this config is a hub, on which no queue worker
+/// does anything: a hub stores only what devices upload, so a queued job
+/// stays in its file, unclaimed, and no model is called for it. Asked
+/// before the queue is claimed. A database that cannot be opened is not
+/// held back here (the job fails on its own, as before); one that opens
+/// but cannot answer counts as a hub.
+fn hub_runs_no_worker(config: &ReinConfig) -> bool {
+    match config.open_store() {
+        Ok(store) => !matches!(crate::hub::server::is_hub(store.conn()), Ok(false)),
+        Err(_) => false,
+    }
+}
+
 pub async fn drain_merge_refinement_queue(config: &ReinConfig) -> anyhow::Result<u32> {
+    if hub_runs_no_worker(config) {
+        return Ok(0);
+    }
     let path = merge_refinement_queue_path(config);
     let inflight = merge_refinement_inflight_path(config);
     let lock = merge_refinement_lock_path(config);
@@ -1637,6 +1653,9 @@ fn merge_refinement_spawn_marker_path(config: &ReinConfig) -> std::path::PathBuf
 }
 
 pub async fn drain_memory_queue(config: &ReinConfig) -> anyhow::Result<u32> {
+    if hub_runs_no_worker(config) {
+        return Ok(0);
+    }
     let path = queue_path(config);
     let inflight = inflight_path(config);
     // v1.2 audit F5: the drain previously held the ENQUEUE lock
@@ -1771,6 +1790,9 @@ pub async fn drain_memory_queue(config: &ReinConfig) -> anyhow::Result<u32> {
 }
 
 pub async fn drain_cleanup_queue(config: &ReinConfig) -> anyhow::Result<u32> {
+    if hub_runs_no_worker(config) {
+        return Ok(0);
+    }
     let path = cleanup_queue_path(config);
     let inflight = cleanup_inflight_path(config);
     let lock = cleanup_lock_path(config);
@@ -1803,6 +1825,9 @@ pub async fn drain_cleanup_queue(config: &ReinConfig) -> anyhow::Result<u32> {
 }
 
 pub async fn drain_dedup_queue(config: &ReinConfig) -> anyhow::Result<u32> {
+    if hub_runs_no_worker(config) {
+        return Ok(0);
+    }
     let path = dedup_queue_path(config);
     let inflight = dedup_inflight_path(config);
     let lock = dedup_lock_path(config);
@@ -6553,5 +6578,73 @@ mod tests {
         };
 
         assert_eq!(dedup_job_fingerprint(&a), dedup_job_fingerprint(&b));
+    }
+
+    /// On a hub none of the four queue workers claims its queue: the file
+    /// is byte for byte what it was, nothing is in flight and nothing was
+    /// dead-lettered. On an ordinary database the same line is taken out
+    /// of the queue.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_queue_worker_does_anything_on_a_hub() {
+        type Paths = fn(&ReinConfig) -> [std::path::PathBuf; 3];
+        let queues: [(&str, Paths); 4] = [
+            ("memory", |c| {
+                [queue_path(c), inflight_path(c), dead_letter_path(c)]
+            }),
+            ("cleanup", |c| {
+                [
+                    cleanup_queue_path(c),
+                    cleanup_inflight_path(c),
+                    cleanup_dead_letter_path(c),
+                ]
+            }),
+            ("dedup", |c| {
+                [
+                    dedup_queue_path(c),
+                    dedup_inflight_path(c),
+                    dedup_dead_letter_path(c),
+                ]
+            }),
+            ("merge_refinement", |c| {
+                [
+                    merge_refinement_queue_path(c),
+                    merge_refinement_inflight_path(c),
+                    merge_refinement_dead_letter_path(c),
+                ]
+            }),
+        ];
+        // A line no worker can read as a job: taking it needs no model.
+        const LINE: &str = "{\"not\":\"a job\"}\n";
+        for hub in [true, false] {
+            for (name, paths) in queues {
+                let (config, _tmp) = isolated_config();
+                let store = config.open_store().unwrap();
+                if hub {
+                    crate::hub::state::set(
+                        store.conn(),
+                        crate::hub::state::KEY_ROLE,
+                        crate::hub::server::ROLE_SERVER,
+                    )
+                    .unwrap();
+                }
+                let [queue, inflight, dead] = paths(&config);
+                std::fs::write(&queue, LINE).unwrap();
+                let drained = match name {
+                    "memory" => drain_memory_queue(&config).await,
+                    "cleanup" => drain_cleanup_queue(&config).await,
+                    "dedup" => drain_dedup_queue(&config).await,
+                    _ => drain_merge_refinement_queue(&config).await,
+                };
+                let left = std::fs::read_to_string(&queue).unwrap_or_default();
+                if hub {
+                    assert_eq!(drained.unwrap(), 0, "{name}");
+                    assert_eq!(left, LINE, "{name}: the queue file changed on a hub");
+                    assert!(!inflight.exists(), "{name}: claimed on a hub");
+                    assert!(!dead.exists(), "{name}: dead-lettered on a hub");
+                } else {
+                    assert_ne!(left, LINE, "{name}: an ordinary worker left the line");
+                }
+            }
+        }
     }
 }

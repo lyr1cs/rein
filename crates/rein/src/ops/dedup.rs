@@ -90,6 +90,7 @@ fn merge_memory_into_winner(
     reason: &str,
     payload: Option<serde_json::Value>,
 ) -> ReinResult<()> {
+    let _hub = store.guard_memory_write()?;
     // Wrap in SAVEPOINT for atomicity: if any step fails (update, mark_superseded,
     // evidence snapshot), the entire merge is rolled back to prevent partial state
     // (e.g. winner updated but loser provenance lost).
@@ -237,6 +238,7 @@ pub async fn resolve_dedup_job_async(
     lexical_score: Option<f32>,
     reason: &str,
 ) -> ReinResult<DedupRelation> {
+    store.refuse_on_hub()?;
     let existing = match store.get(existing_id) {
         Ok(memory) => memory,
         Err(_) => return Ok(DedupRelation::Distinct),
@@ -706,6 +708,11 @@ fn run_vec_dedup_inner(
     config: &ReinConfig,
     embedder_override: Option<crate::embed::EmbedderKind>,
 ) {
+    // The vec_dedup stage never runs on a hub: it merges memories. A
+    // question that cannot be answered counts as "hub".
+    if !matches!(crate::hub::server::is_hub(store.conn()), Ok(false)) {
+        return;
+    }
     let conn = store.conn();
     // Load adaptive shadow suggestions once; destructive branches resolve
     // them through the hard getter before merging.
@@ -1218,6 +1225,7 @@ pub fn run_dedup_scoped(
     dry_run: bool,
     merge_variants: bool,
 ) -> ReinResult<(u32, u32)> {
+    store.refuse_on_hub()?;
     let mut dups_found = 0u32;
     let mut dups_merged = 0u32;
     let mut changed = false;
@@ -1486,6 +1494,7 @@ pub fn run_dedup(
     dry_run: bool,
     merge_variants: bool,
 ) -> ReinResult<(u32, u32)> {
+    store.refuse_on_hub()?;
     let groups = super::resolve_topic_groups(store, None, &[], None, true, merge_variants)?;
     run_dedup_scoped(store, config, &groups, threshold, dry_run, merge_variants)
 }

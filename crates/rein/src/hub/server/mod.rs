@@ -15,6 +15,8 @@
 //! for, without touching the store.
 
 pub mod derive;
+#[cfg(test)]
+mod guard_tests;
 
 use crate::config::ReinConfig;
 use crate::hub::{outbox, state};
@@ -87,6 +89,100 @@ pub fn is_hub(conn: &Connection) -> ReinResult<bool> {
         }
     }
     Ok(false)
+}
+
+/// What every ordinary write of a memory says on a hub. Fixed text: it names
+/// no id, path or stored value.
+pub const HUB_REFUSES_WRITE: &str = "this database is a hub: its memories are derived from what \
+devices upload, so nothing can be stored, changed, merged or removed here. Nothing was changed. \
+Store, change or forget the memory on the device that uploaded it";
+
+/// The error of [`refuse_memory_write`] (kind `Conflict`: the request
+/// cannot be carried out in the state this database is in).
+pub fn write_refusal() -> ReinError {
+    ReinError::Config(HUB_REFUSES_WRITE.into()).with_kind(crate::types::OpsErrorKind::Conflict)
+}
+
+/// Whether `error` is [`write_refusal`].
+pub fn is_write_refusal(error: &ReinError) -> bool {
+    match error {
+        ReinError::Config(text) => text == HUB_REFUSES_WRITE,
+        ReinError::Kinded { inner, .. } => is_write_refusal(inner),
+        _ => false,
+    }
+}
+
+/// [`is_hub`] as the memory write paths ask it: the same answer in one
+/// statement on a database that has every hub table, which is every
+/// database this build opened. Nothing is cached, on the connection or
+/// anywhere else: each call reads what is committed (or written in the
+/// caller's transaction), so a role written by another process counts for
+/// the next write.
+///
+/// When the statement cannot run because a table is missing, the answer
+/// comes from [`is_hub_with_missing_tables`] (up to five statements, on a
+/// damaged database only).
+pub fn is_hub_for_write(conn: &Connection) -> ReinResult<bool> {
+    const SQL: &str = "SELECT EXISTS (SELECT 1 FROM hub_state WHERE key = 'role')
+                           OR EXISTS (SELECT 1 FROM hub_devices)
+                           OR EXISTS (SELECT 1 FROM hub_uploads)
+                           OR EXISTS (SELECT 1 FROM hub_groups)";
+    #[cfg(test)]
+    WRITE_CHECKS.with(|count| count.set(count.get() + 1));
+    let asked = conn
+        .prepare_cached(SQL)
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)));
+    match asked {
+        Ok(hub) => Ok(hub),
+        // Preparing fails like this, and so does running a cached
+        // statement after a table went away.
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message.contains("no such table") =>
+        {
+            is_hub_with_missing_tables(conn)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// [`is_hub_for_write`] on a database that lacks one of the four tables it
+/// reads. A missing hub server table holds no row, as for [`is_hub`]. A
+/// missing `hub_state` holds no `role`, which is what the next open leaves
+/// behind too (`heal_hub_tables` recreates the table empty): the rows of
+/// the three tables still decide, so a hub with a device, an upload record
+/// or a group stays one. (With the outbox triggers in place a write to
+/// `memories` fails on a missing `hub_state` anyway; without them, hub sync
+/// promises that the write works.)
+fn is_hub_with_missing_tables(conn: &Connection) -> ReinResult<bool> {
+    let has_state: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hub_state')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_state {
+        return is_hub(conn);
+    }
+    let missing = missing_tables(conn)?;
+    for table in HUB_ROW_TABLES {
+        if !missing.contains(&table) && has_rows(conn, table)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked [`is_hub_for_write`].
+    pub(crate) static WRITE_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Fails with [`write_refusal`] on a hub ([`is_hub_for_write`]).
+pub fn refuse_memory_write(conn: &Connection) -> ReinResult<()> {
+    if is_hub_for_write(conn)? {
+        return Err(write_refusal());
+    }
+    Ok(())
 }
 
 /// Whether `table` holds a row. `table` is one of this module's constants.
@@ -584,12 +680,19 @@ mod tests {
         let store = store();
         enable(&store, &config).unwrap();
         store.conn().execute(ONE_DEVICE, []).unwrap();
+        // A derived memory: only the hub's own replace path writes one, so
+        // the row is put there directly.
         store
-            .store(memory(
-                "deploys",
-                "The deploy needs the VPN.",
-                MemoryLayer::LTM,
-            ))
+            .conn()
+            .execute(
+                "INSERT INTO memories (id, layer, topic, summary, content, importance, source,
+                                       strength, decay_lambda, created_at, updated_at,
+                                       last_accessed)
+                 VALUES ('m1', 'LTM', 'deploys', 's', 'The deploy needs the VPN.', 'medium',
+                         'manual', 1.0, 0.0, '2026-01-01T00:00:00+00:00',
+                         '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [],
+            )
             .unwrap();
         std::fs::write(queue::queue_path(&config), "{\"text\":\"pending\"}\n").unwrap();
         assert!(enable(&store, &config).unwrap().already);

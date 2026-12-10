@@ -636,6 +636,7 @@ fn run_cold_archive_summary_inner(
     cold_config: &ColdArchiveConfig,
     extractor_override: Option<ExtractorKind>,
 ) -> ReinResult<ColdArchiveSummaryReport> {
+    store.refuse_on_hub()?;
     let mut report = ColdArchiveSummaryReport::default();
 
     if !cold_config.enabled {
@@ -816,6 +817,7 @@ fn attempt_one(
     generator: &ColdArchiveSummaryGenerator,
     claim: &Claim,
 ) -> ReinResult<AttemptOutcome> {
+    let _hub = store.guard_memory_write()?;
     // Atomic snapshot of (memory, raw updated_at): single SELECT ensures
     // both reads see the same row version even under concurrent writes.
     // The earlier two-statement form (store.get + separate query_row)
@@ -1226,6 +1228,7 @@ fn refresh_one_for_handler_inner(
     force: bool,
     extractor_override: Option<ExtractorKind>,
 ) -> ReinResult<ManualRefreshOutcome> {
+    store.refuse_on_hub()?;
     if !cold_config.enabled {
         return Ok(ManualRefreshOutcome {
             generated: false,

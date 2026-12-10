@@ -42,6 +42,8 @@ pub async fn migrate_from_qmd<E: crate::types::Embedder>(
     config: &ReinConfig,
     embedder: Option<&E>,
 ) -> anyhow::Result<MigrationReport> {
+    // A hub imports nothing; refused before the source is opened.
+    store.refuse_on_hub()?;
     // 1. Open QMD SQLite (read-only)
     let qmd_conn = rusqlite::Connection::open_with_flags(
         qmd_path,

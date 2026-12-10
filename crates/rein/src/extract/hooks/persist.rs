@@ -536,6 +536,8 @@ pub fn process_quick_extraction(
         return Ok(0);
     }
     let store = config.open_store()?;
+    // One question for the whole batch; the stores below run inside it.
+    let _hub = store.guard_memory_write()?;
     let stats = store_extracted_report(&store, config, extracted, agent_label, is_subagent, who);
     // v1.2 audit F4: when every admitted item failed to store (transient
     // SQLITE_BUSY / disk pressure), fail the job so the queue retries it
@@ -584,6 +586,8 @@ pub fn process_full_extraction(
     }
 
     let store = config.open_store()?;
+    // One question for the whole batch; the stores below run inside it.
+    let _hub = store.guard_memory_write()?;
     let episode_for_ws = result.episode.clone();
     let concepts_for_ws = result.concepts.clone();
     let stats = store_extracted_report(

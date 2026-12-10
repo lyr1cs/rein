@@ -56,6 +56,7 @@ impl SqliteStore {
         links: &[crate::extract::ExtractedLink],
         source_memory_ids: &[String],
     ) -> ReinResult<super::KnowledgeStoreReport> {
+        let _hub = self.guard_memory_write()?;
         // Wrap in savepoint for atomicity — many DB writes follow
         self.conn
             .execute_batch("SAVEPOINT knowledge_units")
@@ -284,6 +285,7 @@ impl SqliteStore {
     /// failure rolls back the outer `BEGIN IMMEDIATE` but the winner's
     /// side-index writes have already landed.
     pub fn apply_n_merge(&self, winner_id: &str, loser_ids: &[String]) -> ReinResult<usize> {
+        let _hub = self.guard_memory_write()?;
         if loser_ids.is_empty() {
             return Ok(0);
         }
@@ -441,6 +443,7 @@ impl SqliteStore {
         new_content: &str,
         new_embedding: Option<&[f32]>,
     ) -> ReinResult<usize> {
+        let _hub = self.guard_memory_write()?;
         let similar = self.search_fts(new_content, None, 5)?;
         let mut evolved = 0usize;
 
@@ -777,6 +780,7 @@ impl SqliteStore {
 
     /// Update only the related_ids field without touching status or updated_at.
     fn update_related_ids(&self, id: &str, related_ids: &[String]) -> ReinResult<()> {
+        let _hub = self.guard_memory_write()?;
         let json = serde_json::to_string(related_ids)?;
         self.conn.execute(
             "UPDATE memories SET related_ids = ?1 WHERE id = ?2",
@@ -795,6 +799,7 @@ impl SqliteStore {
         similarity_threshold: f32,
         max_links: usize,
     ) -> ReinResult<usize> {
+        let _hub = self.guard_memory_write()?;
         let memory = self.get(id)?;
         // Search for similar memories by content
         let candidates = self.search_fts(&memory.content, Some(&memory.topic), max_links * 2)?;
@@ -871,6 +876,7 @@ impl SqliteStore {
         similarity_threshold: f32,
         max_links_per_memory: usize,
     ) -> ReinResult<usize> {
+        let _hub = self.guard_memory_write()?;
         let mut stmt = self.conn.prepare("SELECT id FROM memories")?;
         let ids: Vec<String> = stmt
             .query_map([], |row| row.get(0))?
@@ -895,6 +901,7 @@ impl SqliteStore {
     /// (which does the cleanup) for production paths.
     #[cfg(test)]
     pub fn consolidate_atomic(&self, topic: &str, replacement: Memory) -> ReinResult<Vec<Memory>> {
+        let _hub = self.guard_memory_write()?;
         self.conn.execute_batch("SAVEPOINT consolidate_atomic")?;
 
         // Collect old memories
@@ -940,6 +947,7 @@ impl SqliteStore {
         topics: &[String],
         replacement: Memory,
     ) -> ReinResult<Vec<Memory>> {
+        let _hub = self.guard_memory_write()?;
         self.conn
             .execute_batch("SAVEPOINT consolidate_topics_atomic")?;
 
@@ -992,6 +1000,7 @@ impl SqliteStore {
         snapshots: &[Memory],
         replacement: Memory,
     ) -> ReinResult<Vec<Memory>> {
+        let _hub = self.guard_memory_write()?;
         self.conn.execute_batch("SAVEPOINT consolidate_snapshots")?;
         let rollback = |conn: &rusqlite::Connection| {
             let _ = conn
@@ -1034,6 +1043,7 @@ impl SqliteStore {
         memory_ids: &[String],
         replacement: Memory,
     ) -> ReinResult<Vec<Memory>> {
+        let _hub = self.guard_memory_write()?;
         self.conn.execute_batch("SAVEPOINT consolidate_by_ids")?;
         // Every failure inside the savepoint rolls back and releases here —
         // including the late evidence/concept/refresh steps whose `?` used to

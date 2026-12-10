@@ -1292,6 +1292,14 @@ pub fn run_adaptive_pipeline_with_trigger(
     config: &ReinConfig,
     trigger: &str,
 ) -> Option<PipelineRunRecord> {
+    // A hub's memories are derived from its upload records; nothing here
+    // may merge, re-tier or strip them. This gate comes before the
+    // `[adaptive] enabled` check, the lock and the run record, and a
+    // question that cannot be answered counts as "hub".
+    if !matches!(crate::hub::server::is_hub(store.conn()), Ok(false)) {
+        tracing::debug!(trigger, "adaptive pipeline does not run on a hub; skipping");
+        return None;
+    }
     if !config.adaptive.enabled {
         // Do not touch the shared last-run record here: this process holds
         // no single-flight lock, and a peer with adaptive enabled may be
@@ -3087,6 +3095,10 @@ fn run_tiering(
     state: &mut crate::store::adaptive::AdaptiveState,
     _config: &ReinConfig,
 ) {
+    // The cold strip below rewrites `content`; never on a hub.
+    if !matches!(crate::hub::server::is_hub(store.conn()), Ok(false)) {
+        return;
+    }
     tracing::debug!("M5: computing tier boundaries");
     let mut boundaries = crate::store::tiering::TierBoundaries::new();
 

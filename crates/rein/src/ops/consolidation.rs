@@ -439,6 +439,7 @@ pub fn run_consolidation(
     summary_template: Option<&str>,
     dry_run: bool,
 ) -> ReinResult<ConsolidateReport> {
+    store.refuse_on_hub()?;
     let mut report = ConsolidateReport {
         dry_run,
         ..Default::default()
@@ -534,6 +535,7 @@ pub async fn run_consolidation_async(
     summary_template: Option<&str>,
     dry_run: bool,
 ) -> ReinResult<ConsolidateReport> {
+    store.refuse_on_hub()?;
     let mut report = ConsolidateReport {
         dry_run,
         ..Default::default()
@@ -731,6 +733,7 @@ pub fn run_consolidation_sync(
     summary_template: Option<&str>,
     dry_run: bool,
 ) -> ReinResult<ConsolidateReport> {
+    store.refuse_on_hub()?;
     let cfg = config.clone();
     let groups = groups.to_vec();
     let summary = summary_template.map(|value| value.to_string());
@@ -770,6 +773,7 @@ pub async fn run_cleanup_async(
     merge_variants: bool,
     dry_run: bool,
 ) -> ReinResult<CleanupReport> {
+    store.refuse_on_hub()?;
     let consolidation = run_consolidation_async(store, config, groups, None, dry_run).await?;
     let threshold = config.search.dedup_similarity as f32;
     // A group skipped because its synthesis failed is left exactly as it
@@ -818,6 +822,7 @@ pub fn run_cleanup_sync(
     merge_variants: bool,
     dry_run: bool,
 ) -> ReinResult<CleanupReport> {
+    store.refuse_on_hub()?;
     let cfg = config.clone();
     let groups = groups.to_vec();
 

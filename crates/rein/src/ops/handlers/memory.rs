@@ -939,6 +939,9 @@ impl OpsRuntime {
             let conn = store.conn();
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| -> ReinResult<UpdateOutput> {
+                // Asked once, inside the transaction, before the id is
+                // looked up; `store.update` below runs inside this scope.
+                let _hub = store.guard_memory_write()?;
                 let mut memory = store.get(&id)?;
                 // Same size bound as `rein_store`, applied to growth only:
                 // `content` is a required field, so a row that is already

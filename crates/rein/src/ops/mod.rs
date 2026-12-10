@@ -517,6 +517,9 @@ pub fn store_memory(
     memory: Memory,
     who: &crate::store::provenance::Provenance,
 ) -> crate::types::ReinResult<String> {
+    // One question for the whole op: the store writes below run inside
+    // this scope and do not ask again.
+    let _hub = store.guard_memory_write()?;
     let original_id = memory.id.clone();
     // Resolve the hard-effective global threshold. `store_with_dedup`
     // resolves each candidate cluster through the same static floor; this is
@@ -679,6 +682,7 @@ fn persist_conflict_marker(
     memory: &Memory,
     marker: &ConflictMarker,
 ) -> crate::types::ReinResult<()> {
+    let _hub = store.guard_memory_write()?;
     let mut keywords = memory.keywords.clone();
     if !keywords.iter().any(|kw| kw == "conflict") {
         keywords.push("conflict".to_string());
@@ -1243,6 +1247,8 @@ pub async fn ingest_session_report(
     let scrubbed = crate::extract::hooks::parsing::redact_secrets(trimmed);
 
     let store = config.open_store()?;
+    // A hub keeps no transcript and extracts nothing.
+    store.refuse_on_hub()?;
     let artifact = SessionArtifact {
         id: String::new(),
         schema_version: session.schema_version,
@@ -1313,6 +1319,8 @@ pub fn ingest_extraction_report(
     }
 
     let store = config.open_store()?;
+    // One question for the whole batch; the stores below run inside it.
+    let _hub = store.guard_memory_write()?;
     let episode_for_ws = result.episode.clone();
     let concepts_for_ws = result.concepts.clone();
     let ingest_agent = agent_label
@@ -1706,6 +1714,8 @@ pub(crate) fn enqueue_ingest_session(
     // Filter secrets from transcript before persisting artifact
     let scrubbed = crate::extract::hooks::parsing::redact_secrets(trimmed);
     let store = config.open_store()?;
+    // A hub keeps no transcript and queues nothing.
+    store.refuse_on_hub()?;
     let artifact = SessionArtifact {
         id: String::new(),
         schema_version: session.schema_version,
@@ -2410,6 +2420,8 @@ pub async fn run_upgrade(
     topic_filter: Option<&str>,
     dry_run: bool,
 ) -> ReinResult<UpgradeReport> {
+    // Also for a dry run: the preview sends the memories to a model.
+    store.refuse_on_hub()?;
     let has_llm = extract::llm::create_extractor(config).is_some();
     let mut report = UpgradeReport::default();
 

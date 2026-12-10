@@ -1264,6 +1264,8 @@ impl OpsRuntime {
         let pattern = params.pattern.clone();
 
         self.with_store(|store| {
+            // A hub consolidates nothing, whatever the topics resolve to.
+            store.refuse_on_hub()?;
             let selected_topics = params.topics.clone().unwrap_or_default();
             let groups = crate::ops::resolve_topic_groups(
                 store,
@@ -1575,6 +1577,10 @@ impl OpsRuntime {
             .with_kind(crate::types::OpsErrorKind::BadRequest));
         }
 
+        // A hub consolidates and merges nothing; refused before anything
+        // is queued.
+        self.with_store(|store| store.refuse_on_hub())?;
+
         // Handle deprecated --asynchronous flag: queue via the worker queue
         // instead of running inline. Emit a deprecation warning to stderr so
         // it doesn't pollute scripted stdout output.
@@ -1619,6 +1625,8 @@ impl OpsRuntime {
         let pattern = params.pattern.clone();
 
         self.with_store(|store| {
+            // A hub consolidates nothing, whatever the topics resolve to.
+            store.refuse_on_hub()?;
             let selected_topics = params.topics.clone().unwrap_or_default();
             let groups = crate::ops::resolve_topic_groups(
                 store,
