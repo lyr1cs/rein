@@ -60,6 +60,23 @@ pub enum Resolution {
     Defer,
 }
 
+/// What `hub_sent` said about one id before a draw changed it to
+/// [`MAYBE_HASH`]: its hash (empty for a tombstone), or `None` for no row.
+/// Kept with the item the draw was for, so the change can be taken back if
+/// the item is never sent ([`restore_marks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    pub memory_id: String,
+    pub previous: Option<String>,
+}
+
+/// What a push does for one pending entry, and what drawing its `rev`
+/// changed in `hub_sent`.
+pub struct Drawn {
+    pub resolution: Resolution,
+    pub marks: Vec<Mark>,
+}
+
 /// What `hub_sent` says about one id. `Held` carries the hash of the last
 /// acknowledged upsert, or [`MAYBE_HASH`] when an upsert went out whose
 /// answer was never recorded: the hub may hold the id, with content this
@@ -598,8 +615,32 @@ fn draw(conn: &Connection, draw_rev: bool) -> ReinResult<u64> {
 
 /// Records, for an item about to be put on the wire, that the hub's copy of
 /// `memory_id` is no longer known ([`MAYBE_HASH`]). Only a row that says
-/// held is changed, unless `create` is set.
-fn mark_maybe(conn: &Connection, memory_id: &str, create: bool) -> rusqlite::Result<()> {
+/// held is changed, unless `create` is set. What the row said before is
+/// added to `marks` when this changes it.
+fn mark_maybe(
+    conn: &Connection,
+    memory_id: &str,
+    create: bool,
+    marks: &mut Vec<Mark>,
+) -> rusqlite::Result<()> {
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT content_hash FROM hub_sent WHERE memory_id = ?1",
+            rusqlite::params![memory_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let changes = match previous.as_deref() {
+        Some(MAYBE_HASH) => false,
+        Some("") | None => create,
+        Some(_) => true,
+    };
+    if changes {
+        marks.push(Mark {
+            memory_id: memory_id.to_string(),
+            previous,
+        });
+    }
     if create {
         conn.execute(
             "INSERT INTO hub_sent (memory_id, content_hash, sent_at)
@@ -628,32 +669,98 @@ fn draw_for_upsert(
     memory_id: &str,
     replaced: &[String],
     draw_rev: bool,
+    marks: &mut Vec<Mark>,
 ) -> ReinResult<u64> {
     if !draw_rev {
         return Ok(0);
     }
-    in_transaction(conn, || {
+    let mut made = Vec::new();
+    let rev = in_transaction(conn, || {
         let rev = state::next_rev(conn)?;
-        mark_maybe(conn, memory_id, true)?;
+        mark_maybe(conn, memory_id, true, &mut made)?;
         for old in replaced {
-            mark_maybe(conn, old, false)?;
+            mark_maybe(conn, old, false, &mut made)?;
         }
         Ok(rev)
-    })
+    })?;
+    marks.extend(made);
+    Ok(rev)
 }
 
 /// The `rev` for a withdraw of a memory whose row still exists, and in the
 /// same transaction the record that the hub may have dropped it: the row
 /// can become live again, and must then be sent whatever hash was recorded.
-fn draw_for_withdraw_of_row(conn: &Connection, memory_id: &str, draw_rev: bool) -> ReinResult<u64> {
+fn draw_for_withdraw_of_row(
+    conn: &Connection,
+    memory_id: &str,
+    draw_rev: bool,
+    marks: &mut Vec<Mark>,
+) -> ReinResult<u64> {
     if !draw_rev {
         return Ok(0);
     }
-    in_transaction(conn, || {
+    let mut made = Vec::new();
+    let rev = in_transaction(conn, || {
         let rev = state::next_rev(conn)?;
-        mark_maybe(conn, memory_id, false)?;
+        mark_maybe(conn, memory_id, false, &mut made)?;
         Ok(rev)
-    })
+    })?;
+    marks.extend(made);
+    Ok(rev)
+}
+
+/// Takes back what draws wrote for items that were not sent: every id in
+/// `marks` whose `hub_sent` row still says [`MAYBE_HASH`] gets back what it
+/// said before the draw (a hash, a tombstone, or no row), except the ids in
+/// `keep`, which an item that is being sent touches too. Runs on the
+/// caller's connection; the caller wraps it in a transaction. A draw's
+/// `rev` is not given back: the counter only goes up.
+pub fn restore_marks(
+    conn: &Connection,
+    marks: &[Mark],
+    keep: &std::collections::HashSet<&str>,
+) -> ReinResult<()> {
+    for mark in marks {
+        if keep.contains(mark.memory_id.as_str()) {
+            continue;
+        }
+        match &mark.previous {
+            Some(hash) => conn.execute(
+                "UPDATE hub_sent SET content_hash = ?2 WHERE memory_id = ?1 AND content_hash = ?3",
+                rusqlite::params![mark.memory_id, hash, MAYBE_HASH],
+            )?,
+            None => conn.execute(
+                "DELETE FROM hub_sent WHERE memory_id = ?1 AND content_hash = ?2",
+                rusqlite::params![mark.memory_id, MAYBE_HASH],
+            )?,
+        };
+    }
+    Ok(())
+}
+
+/// Whether a queued item may still be sent: its outbox row still has the
+/// `seq` that was read, and, with `needs_live` (an upsert), its memory row
+/// is still live. Reads only, on the caller's connection.
+pub fn still_current(conn: &Connection, p: &Pending, needs_live: bool) -> ReinResult<bool> {
+    let seq: Option<i64> = conn
+        .query_row(
+            "SELECT seq FROM hub_outbox WHERE memory_id = ?1",
+            rusqlite::params![p.memory_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if seq != Some(p.seq) {
+        return Ok(false);
+    }
+    if !needs_live {
+        return Ok(true);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM memories
+                         WHERE id = ?1 AND superseded_by IS NULL AND status != 'deprecated')",
+        rusqlite::params![p.memory_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// The decision table for one pending entry. Reads only, except that with
@@ -664,6 +771,24 @@ fn draw_for_withdraw_of_row(conn: &Connection, memory_id: &str, draw_rev: bool) 
 /// a transaction that may roll back. Without `draw_rev` nothing is written
 /// and `rev` is 0, for a dry run.
 pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<Resolution> {
+    resolve_marking(store, p, draw_rev, &mut Vec::new())
+}
+
+/// [`resolve`] for an item that is to be sent: draws its `rev`, and returns
+/// with the resolution what the draw changed in `hub_sent`, so that it can
+/// be taken back if the item is not sent after all ([`restore_marks`]).
+pub fn resolve_to_send(store: &SqliteStore, p: &Pending) -> ReinResult<Drawn> {
+    let mut marks = Vec::new();
+    let resolution = resolve_marking(store, p, true, &mut marks)?;
+    Ok(Drawn { resolution, marks })
+}
+
+fn resolve_marking(
+    store: &SqliteStore,
+    p: &Pending,
+    draw_rev: bool,
+    marks: &mut Vec<Mark>,
+) -> ReinResult<Resolution> {
     let conn = store.conn();
     let id = p.memory_id.as_str();
     let sent = sent_state(conn, id)?;
@@ -689,7 +814,7 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
     if !live {
         return Ok(if sent.is_held() {
             Resolution::Withdraw {
-                rev: draw_for_withdraw_of_row(conn, id, draw_rev)?,
+                rev: draw_for_withdraw_of_row(conn, id, draw_rev, marks)?,
             }
         } else {
             Resolution::Nothing
@@ -749,7 +874,7 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
 
     let item = PushItem::Upsert {
         origin_id: p.memory_id.clone(),
-        rev: draw_for_upsert(conn, id, &replaced, draw_rev)?,
+        rev: draw_for_upsert(conn, id, &replaced, draw_rev, marks)?,
         content_hash: hash.clone(),
         supersedes: replaced.clone(),
         topic: row.topic,

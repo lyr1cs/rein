@@ -2,14 +2,20 @@
 //! and records what the hub answered.
 //!
 //! No database transaction is open while a request is in flight: an entry
-//! is resolved (reads, plus one statement for its `rev`), the request is
-//! sent, and each answered item is then settled in a transaction of its
-//! own. An entry that changes while its request is in flight keeps its
-//! outbox row, because settling deletes by the `seq` that was read.
+//! is resolved (reads, plus one short transaction for its `rev`), the
+//! request is sent, and each answered item is then settled in a transaction
+//! of its own. An entry that changes while its request is in flight keeps
+//! its outbox row, because settling deletes by the `seq` that was read.
+//!
+//! What was forgotten, deleted or edited after an item was resolved must
+//! not go out with it. So no resolved item waits behind a request it is not
+//! part of ([`Pusher::look`]), and immediately before a request leaves,
+//! every item in it is checked against the database once more
+//! ([`Pusher::recheck`]). What remains is a request already on the wire.
 
 use crate::config::ReinConfig;
 use crate::hub::client::{self, HubClient, PushError, Transport};
-use crate::hub::outbox::{self, Pending, Resolution};
+use crate::hub::outbox::{self, Drawn, Mark, Pending, Resolution};
 use crate::hub::protocol::{PushItem, PushResponse, PushStatus, HUB_PROTOCOL_VERSION};
 use crate::hub::state;
 use crate::store::SqliteStore;
@@ -223,18 +229,7 @@ fn push_checked(
     }
 
     let bridge = Bridge::new()?;
-    let mut pusher = Pusher {
-        store,
-        client: &client,
-        bridge: &bridge,
-        report: PushReport::new("ok"),
-        max_items,
-        queued: 0,
-        settled_any: false,
-        stopped: None,
-        batch: Vec::new(),
-        batch_bytes: 0,
-    };
+    let mut pusher = Pusher::new(store, &client, &bridge, max_items);
     pusher.run(page_size)?;
     let mut report = pusher.report;
     report.result = pusher
@@ -351,9 +346,22 @@ struct Queued {
     resolution: Resolution,
     /// The item, serialized.
     item: Vec<u8>,
+    /// What drawing the item's `rev` changed in `hub_sent`; put back if the
+    /// item is not sent.
+    marks: Vec<Mark>,
 }
 
 impl Queued {
+    /// The ids whose `hub_sent` row the item's request can change at the
+    /// hub: its own, and for an upsert those it replaces.
+    fn touches(&self) -> impl Iterator<Item = &str> {
+        let replaced: &[String] = match &self.resolution {
+            Resolution::Upsert { replaced, .. } => replaced,
+            _ => &[],
+        };
+        std::iter::once(self.pending.memory_id.as_str()).chain(replaced.iter().map(String::as_str))
+    }
+
     /// The `rev` the item went out with.
     fn rev(&self) -> Option<u64> {
         match &self.resolution {
@@ -425,7 +433,27 @@ struct Pusher<'a> {
     batch_bytes: usize,
 }
 
-impl Pusher<'_> {
+impl<'a> Pusher<'a> {
+    fn new(
+        store: &'a SqliteStore,
+        client: &'a HubClient,
+        bridge: &'a Bridge,
+        max_items: usize,
+    ) -> Self {
+        Self {
+            store,
+            client,
+            bridge,
+            report: PushReport::new("ok"),
+            max_items,
+            queued: 0,
+            settled_any: false,
+            stopped: None,
+            batch: Vec::new(),
+            batch_bytes: 0,
+        }
+    }
+
     fn run(&mut self, page_size: usize) -> ReinResult<()> {
         // Rows above this were marked, or moved to the tail, after the
         // push began; they wait for the next one.
@@ -443,10 +471,8 @@ impl Pusher<'_> {
                     break 'walk;
                 }
                 after = Some((p.seq, p.memory_id.clone()));
-                match outbox::resolve(self.store, &p, true) {
-                    Ok(Resolution::Defer) => deferred.push(p),
-                    Ok(resolution) => self.take(p, resolution)?,
-                    Err(_) => self.skip(&p)?,
+                if let Some(waiting) = self.look(p)? {
+                    deferred.push(waiting);
                 }
             }
             if last_page {
@@ -475,12 +501,17 @@ impl Pusher<'_> {
             // At the item limit a row is only looked at, without a `rev`:
             // it is settled when it needs no send and left otherwise.
             let may_send = self.queued < self.max_items;
-            match outbox::resolve(self.store, &p, may_send) {
-                Ok(Resolution::Defer) => self.report.deferred += 1,
-                Ok(Resolution::Nothing) => self.take(p, Resolution::Nothing)?,
-                Ok(resolution) if may_send => self.take(p, resolution)?,
-                Ok(_) => {}
-                Err(_) => self.skip(&p)?,
+            if !may_send {
+                match outbox::resolve(self.store, &p, false) {
+                    Ok(Resolution::Defer) => self.report.deferred += 1,
+                    Ok(Resolution::Nothing) => self.settle_unsent(&p)?,
+                    Ok(_) => {}
+                    Err(_) => self.skip(&p)?,
+                }
+                continue;
+            }
+            if self.look(p)?.is_some() {
+                self.report.deferred += 1;
             }
         }
         self.flush()
@@ -497,50 +528,117 @@ impl Pusher<'_> {
         Ok(())
     }
 
-    /// Settles an entry that needs no send; queues any other.
-    fn take(&mut self, pending: Pending, resolution: Resolution) -> ReinResult<()> {
-        let item = match &resolution {
-            Resolution::Defer => return Ok(()),
-            Resolution::Nothing => {
-                outbox::settle(self.store, &pending, &resolution, None)?;
-                self.settled_any = true;
-                return Ok(());
-            }
-            Resolution::Upsert { item, .. } => serde_json::to_vec(&**item)?,
-            Resolution::Withdraw { rev } => serde_json::to_vec(&PushItem::Withdraw {
-                origin_id: pending.memory_id.clone(),
-                rev: *rev,
-            })?,
-            Resolution::Forget { rev } => serde_json::to_vec(&PushItem::Forget {
-                origin_id: pending.memory_id.clone(),
-                rev: *rev,
-            })?,
-        };
-        // Adding the item would pass the limit: what is waiting goes first.
-        // An item larger than the limit thus ends up alone.
-        if !self.batch.is_empty() && self.batch_bytes + 1 + item.len() > MAX_REQUEST_BYTES {
-            self.flush()?;
-            if self.stopped.is_some() {
-                return Ok(());
-            }
-        }
-        self.batch_bytes = if self.batch.is_empty() {
-            envelope_start().len() + ENVELOPE_END.len() + item.len()
-        } else {
-            self.batch_bytes + 1 + item.len()
-        };
-        self.batch.push(Queued {
-            pending,
-            resolution,
-            item,
-        });
-        self.queued += 1;
+    /// An entry that needs no send is done.
+    fn settle_unsent(&mut self, pending: &Pending) -> ReinResult<()> {
+        outbox::settle(self.store, pending, &Resolution::Nothing, None)?;
+        self.settled_any = true;
         Ok(())
+    }
+
+    /// Settles an entry that needs no send; queues any other. Returns the
+    /// entry when it is deferred.
+    ///
+    /// No resolved item waits behind a request it is not part of: when the
+    /// item would not fit into the request that is being filled, what its
+    /// draw wrote is taken back and the item is discarded, that request is
+    /// sent, and the entry is resolved again from what the database holds
+    /// then. An item larger than the limit thus ends up alone.
+    fn look(&mut self, pending: Pending) -> ReinResult<Option<Pending>> {
+        loop {
+            let Drawn { resolution, marks } = match outbox::resolve_to_send(self.store, &pending) {
+                Ok(drawn) => drawn,
+                Err(_) => {
+                    self.skip(&pending)?;
+                    return Ok(None);
+                }
+            };
+            let item = match &resolution {
+                Resolution::Defer => return Ok(Some(pending)),
+                Resolution::Nothing => {
+                    self.settle_unsent(&pending)?;
+                    return Ok(None);
+                }
+                Resolution::Upsert { item, .. } => serde_json::to_vec(&**item)?,
+                Resolution::Withdraw { rev } => serde_json::to_vec(&PushItem::Withdraw {
+                    origin_id: pending.memory_id.clone(),
+                    rev: *rev,
+                })?,
+                Resolution::Forget { rev } => serde_json::to_vec(&PushItem::Forget {
+                    origin_id: pending.memory_id.clone(),
+                    rev: *rev,
+                })?,
+            };
+            if !self.batch.is_empty() && self.batch_bytes + 1 + item.len() > MAX_REQUEST_BYTES {
+                let conn = self.store.conn();
+                outbox::in_transaction(conn, || {
+                    outbox::restore_marks(conn, &marks, &std::collections::HashSet::new())
+                })?;
+                drop((resolution, item));
+                self.flush()?;
+                // Marked again, or settled by someone else, while that
+                // request was in flight: a later walk's.
+                let unchanged = outbox::pending_entry(self.store, &pending.memory_id)?
+                    .is_some_and(|now| now.seq == pending.seq);
+                if self.stopped.is_some() || !unchanged {
+                    return Ok(None);
+                }
+                // The request being filled is empty now: this ends.
+                continue;
+            }
+            self.batch_bytes = if self.batch.is_empty() {
+                envelope_start().len() + ENVELOPE_END.len() + item.len()
+            } else {
+                self.batch_bytes + 1 + item.len()
+            };
+            self.batch.push(Queued {
+                pending,
+                resolution,
+                item,
+                marks,
+            });
+            self.queued += 1;
+            return Ok(None);
+        }
     }
 
     fn send(&self, items: &[&Queued]) -> Result<PushResponse, PushError> {
         self.bridge
             .block_on(self.client.push_body(request_body(items)))
+    }
+
+    /// The last look before a request leaves: in one short transaction,
+    /// every queued item is checked against the database
+    /// ([`outbox::still_current`]), and one that may no longer be sent is
+    /// dropped from the request, with what its draw wrote to `hub_sent`
+    /// taken back. Its outbox row has a newer `seq` (or its memory is no
+    /// longer live) and is left for a later walk. Returns the items to
+    /// send.
+    fn recheck(&mut self, batch: Vec<Queued>) -> ReinResult<Vec<Queued>> {
+        let conn = self.store.conn();
+        let current = outbox::in_transaction(conn, || {
+            let mut current = Vec::with_capacity(batch.len());
+            for queued in &batch {
+                let needs_live = matches!(queued.resolution, Resolution::Upsert { .. });
+                current.push(outbox::still_current(conn, &queued.pending, needs_live)?);
+            }
+            let keep: std::collections::HashSet<&str> = batch
+                .iter()
+                .zip(&current)
+                .filter(|(_, current)| **current)
+                .flat_map(|(queued, _)| queued.touches())
+                .collect();
+            for (queued, current) in batch.iter().zip(&current) {
+                if !current {
+                    outbox::restore_marks(conn, &queued.marks, &keep)?;
+                }
+            }
+            Ok(current)
+        })?;
+        Ok(batch
+            .into_iter()
+            .zip(current)
+            .filter_map(|(queued, current)| current.then_some(queued))
+            .collect())
     }
 
     /// Sends what is waiting and records the answers. Nothing is sent once
@@ -549,6 +647,10 @@ impl Pusher<'_> {
         let batch = std::mem::take(&mut self.batch);
         self.batch_bytes = 0;
         if batch.is_empty() || self.stopped.is_some() {
+            return Ok(());
+        }
+        let batch = self.recheck(batch)?;
+        if batch.is_empty() {
             return Ok(());
         }
         let all: Vec<&Queued> = batch.iter().collect();
@@ -563,8 +665,17 @@ impl Pusher<'_> {
                     items = all.len(),
                     "hub refused a push request; sending its items one by one"
                 );
-                for (n, queued) in all.iter().enumerate() {
+                let mut first = true;
+                for queued in &all {
+                    // Its text went out with the refused request; it does
+                    // not go out again once it may no longer be sent.
+                    // `hub_sent` keeps saying the hub may hold it.
+                    let needs_live = matches!(queued.resolution, Resolution::Upsert { .. });
+                    if !outbox::still_current(self.store.conn(), &queued.pending, needs_live)? {
+                        continue;
+                    }
                     let one = std::slice::from_ref(queued);
+                    let was_first = std::mem::replace(&mut first, false);
                     match self.send(one) {
                         Ok(answer) => self.apply(one, &answer)?,
                         Err(PushError::Status(again)) if names_no_endpoint(again) => {
@@ -577,7 +688,7 @@ impl Pusher<'_> {
                         // them. That one item goes to the tail, so that if
                         // it is the cause after all, the next push gets
                         // past it and finds it out item by item.
-                        Err(PushError::Status(again)) if n == 0 && again == status => {
+                        Err(PushError::Status(again)) if was_first && again == status => {
                             self.unanswered(queued)?;
                             self.stop_not_an_endpoint(again);
                             break;
@@ -1885,6 +1996,250 @@ mod tests {
         assert_eq!(all[1]["content"], "edited in flight");
         assert_ne!(sent(&store, &id).unwrap(), first_hash);
         assert!(outbox_ids(&store).is_empty());
+    }
+
+    // ── between resolving an item and sending it ────────────────────────
+
+    const SECOND_TEXT: &str = "second-marker";
+
+    /// What a test sees of a push in which something happened to the second
+    /// memory while the request carrying the first was in flight.
+    struct InFlight {
+        stub: StubServer,
+        store: SqliteStore,
+        second: String,
+        /// `hub_sent` for the second memory as another connection saw it
+        /// while the first request was in flight.
+        sent_in_flight: Arc<Mutex<Vec<Option<String>>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Two memories too large to share a request. While the request with
+    /// the first is in flight, `act` runs for the second on a connection of
+    /// its own. The stub accepts everything.
+    fn in_flight(act: impl Fn(&SqliteStore, &str) + Send + 'static) -> InFlight {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let target = Arc::new(Mutex::new(String::new()));
+        let target_in_stub = Arc::clone(&target);
+        let sent_in_flight = Arc::new(Mutex::new(Vec::new()));
+        let seen_in_stub = Arc::clone(&sent_in_flight);
+        let mut acted = false;
+        let stub = StubServer::start_with(move |req| {
+            if !acted {
+                acted = true;
+                let id = target_in_stub.lock().unwrap().clone();
+                let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+                seen_in_stub.lock().unwrap().push(sent(&other, &id));
+                act(&other, &id);
+            }
+            accept(req)
+        });
+        let store = file_store(&dir, &stub.url);
+        ltm(&store, &"f".repeat(300 * 1024));
+        let second = ltm(&store, &format!("{SECOND_TEXT} {}", "s".repeat(300 * 1024)));
+        *target.lock().unwrap() = second.clone();
+        InFlight {
+            stub,
+            store,
+            second,
+            sent_in_flight,
+            _dir: dir,
+        }
+    }
+
+    impl InFlight {
+        fn assert_the_old_text_never_left(&self) {
+            for req in self.stub.requests() {
+                assert!(
+                    !req.body.contains(SECOND_TEXT),
+                    "the text as it was before the change went out"
+                );
+            }
+            assert_eq!(
+                *self.sent_in_flight.lock().unwrap(),
+                [None],
+                "nothing was drawn for an entry that waits behind a request"
+            );
+        }
+
+        fn items_for_second(&self) -> Vec<Value> {
+            all_items(&self.stub)
+                .into_iter()
+                .filter(|item| item["origin_id"] == self.second.as_str())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_memory_forgotten_while_an_earlier_request_is_in_flight_is_not_uploaded() {
+        let t = in_flight(|other, id| other.delete_forgetting(id).unwrap());
+        let report = push(&t.store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.upserted, 1);
+        t.assert_the_old_text_never_left();
+        assert!(t.items_for_second().is_empty());
+        assert_eq!(sent(&t.store, &t.second), None, "the hub cannot hold it");
+
+        // The hub never got it, so there is nothing to forget there.
+        let requests = t.stub.requests().len();
+        let next = push(&t.store);
+        assert_eq!(next.result, "ok");
+        assert_eq!(t.stub.requests().len(), requests, "no forget is sent");
+        assert!(outbox_ids(&t.store).is_empty());
+        assert_eq!(sent(&t.store, &t.second), None);
+        assert_eq!(sent_rows(&t.store), 1, "the first memory only");
+    }
+
+    #[test]
+    fn a_memory_deleted_while_an_earlier_request_is_in_flight_is_not_uploaded() {
+        let t = in_flight(|other, id| other.delete(id).unwrap());
+        let report = push(&t.store);
+        assert_eq!(report.result, "ok");
+        t.assert_the_old_text_never_left();
+        assert!(t.items_for_second().is_empty());
+
+        let requests = t.stub.requests().len();
+        push(&t.store);
+        assert_eq!(t.stub.requests().len(), requests, "nothing to withdraw");
+        assert!(outbox_ids(&t.store).is_empty());
+        assert_eq!(sent(&t.store, &t.second), None);
+    }
+
+    #[test]
+    fn a_memory_edited_while_an_earlier_request_is_in_flight_goes_out_with_the_new_text() {
+        let t = in_flight(|other, id| {
+            let mut m = other.get(id).unwrap();
+            m.content = "edited-marker".to_string();
+            m.summary = "edited".to_string();
+            other.update(&m).unwrap();
+        });
+        push(&t.store);
+        t.assert_the_old_text_never_left();
+        push(&t.store);
+        t.assert_the_old_text_never_left();
+        let sent_for_it = t.items_for_second();
+        assert_eq!(sent_for_it.len(), 1, "sent once, by this push or the next");
+        assert_eq!(sent_for_it[0]["content"], "edited-marker");
+        assert!(held(&t.store, &t.second));
+        assert!(outbox_ids(&t.store).is_empty());
+    }
+
+    /// Runs `body` with a pusher on `store` that has nothing queued yet.
+    fn with_pusher<T>(store: &SqliteStore, body: impl FnOnce(&mut Pusher<'_>) -> T) -> T {
+        let url = state::get(store.conn(), state::KEY_HUB_URL)
+            .unwrap()
+            .unwrap();
+        let client = HubClient::for_test(&url, TOKEN, false).unwrap();
+        let bridge = Bridge::new().unwrap();
+        let mut pusher = Pusher::new(store, &client, &bridge, usize::MAX);
+        body(&mut pusher)
+    }
+
+    /// Resolves every pending entry into the pusher's request, as the walk
+    /// does, without sending it.
+    fn queue_everything(pusher: &mut Pusher<'_>) {
+        for p in outbox::pending(pusher.store, 10_000).unwrap() {
+            assert!(pusher.look(p).unwrap().is_none(), "nothing is deferred");
+        }
+    }
+
+    /// The last look before a request leaves. The walk cannot be made to
+    /// pause between resolving an item and sending it, so this drives the
+    /// pusher directly: resolve, change the database, send.
+    #[test]
+    fn an_item_that_changed_after_it_was_resolved_is_dropped_before_the_request_leaves() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let held_before = ltm(&store, "held, edited, then forgotten");
+        assert_eq!(push(&store).upserted, 1);
+        let old_hash = sent(&store, &held_before).unwrap();
+        set_content(&store, &held_before, "edited before the forget");
+        let kept = ltm(&store, "kept");
+        let forgotten = ltm(&store, "forgotten-marker");
+        let deleted = ltm(&store, "deleted-marker");
+        let edited = ltm(&store, "edited-old-marker");
+
+        with_pusher(&store, |pusher| {
+            queue_everything(pusher);
+            assert_eq!(pusher.batch.len(), 5);
+            for id in [&held_before, &kept, &forgotten, &deleted, &edited] {
+                assert!(maybe(&store, id), "drawn: the hub may hold it");
+            }
+            store.delete_forgetting(&held_before).unwrap();
+            store.delete_forgetting(&forgotten).unwrap();
+            store.delete(&deleted).unwrap();
+            set_content(&store, &edited, "edited-new");
+            pusher.flush().unwrap();
+        });
+
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 2, "the setup push and one request");
+        let went_out = items(&seen[1]);
+        assert_eq!(went_out.len(), 1, "{}", seen[1].body);
+        assert_eq!(went_out[0]["origin_id"], kept.as_str());
+        for marker in ["forgotten-marker", "deleted-marker", "edited-old-marker"] {
+            assert!(!seen[1].body.contains(marker), "{marker}");
+        }
+        assert!(held(&store, &kept));
+        // What the draws wrote for the items that did not go is taken back.
+        assert_eq!(sent(&store, &held_before), Some(old_hash));
+        assert_eq!(sent(&store, &forgotten), None);
+        assert_eq!(sent(&store, &deleted), None);
+        assert_eq!(sent(&store, &edited), None);
+
+        // The next push: a forget for the one the hub holds, the edited one
+        // with its new text, nothing for the two the hub never got.
+        let report = push(&store);
+        assert_eq!((report.forgotten, report.upserted), (1, 1));
+        let next = items(&stub.requests()[2]);
+        assert_eq!(next.len(), 2);
+        let of = |id: &str| next.iter().find(|i| i["origin_id"] == id).unwrap().clone();
+        assert_eq!(of(&held_before)["op"], "forget");
+        assert_eq!(of(&edited)["content"], "edited-new");
+        assert!(outbox_ids(&store).is_empty());
+        assert_eq!(sent_rows(&store), 2, "the kept and the edited memory");
+    }
+
+    #[test]
+    fn an_item_forgotten_during_the_single_resends_is_not_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let target = Arc::new(Mutex::new(String::new()));
+        let target_in_stub = Arc::clone(&target);
+        let mut singles = 0;
+        let stub = StubServer::start_with(move |req| {
+            if items(req).len() > 1 {
+                return (413, String::new());
+            }
+            singles += 1;
+            if singles == 1 {
+                let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+                let id = target_in_stub.lock().unwrap().clone();
+                other.delete_forgetting(&id).unwrap();
+            }
+            accept(req)
+        });
+        let store = file_store(&dir, &stub.url);
+        let a = ltm(&store, "first");
+        let b = ltm(&store, "second");
+        let c = ltm(&store, "third, forgotten meanwhile");
+        *target.lock().unwrap() = c.clone();
+
+        let report = push(&store);
+        assert_eq!(report.upserted, 2);
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 3, "the batch, then two of its items singly");
+        let singly: Vec<Value> = seen[1..].iter().flat_map(items).collect();
+        assert!(singly.iter().all(|i| i["origin_id"] != c.as_str()));
+        assert!(held(&store, &a) && held(&store, &b));
+        assert!(maybe(&store, &c), "it was in the refused request");
+
+        let next = push(&store);
+        assert_eq!(next.forgotten, 1, "the hub may hold it: it is told");
+        assert_eq!(all_items(&stub).last().unwrap()["op"], "forget");
+        assert!(outbox_ids(&store).is_empty());
+        assert_eq!(sent(&store, &c), None);
     }
 
     // ── dry run ─────────────────────────────────────────────────────────
