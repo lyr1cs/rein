@@ -1346,12 +1346,18 @@ where
             request_host_is_loopback,
             rein_http_token: token.as_deref(),
         },
-    );
+    )
+    .await;
     if pre.device_push_refused {
         crate::mcp::device_push::PUSH_AUTH_FAILURES.note(
             &registration_rate_limit_key(peer_addr.ip(), req.headers()),
             std::time::Instant::now(),
         );
+        // The push takes a device's token and nothing else, so this is
+        // settled here, with the one 401 of the push: not the policy's own
+        // denial, whose body differs, nor the 403 `public` has for a remote
+        // mutation.
+        return Ok::<_, std::convert::Infallible>(crate::mcp::rest::push_unauthorized());
     }
     if pre.device_lookup_failed {
         // Before the policy's decision: nobody looked at the

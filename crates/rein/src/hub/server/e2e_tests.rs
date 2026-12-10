@@ -74,6 +74,11 @@ impl HubServer {
     /// Makes a hub database (`rein hub server enable`) and serves it under
     /// `policy`, with an owner token configured that no device has.
     fn start(policy: AuthPolicy) -> Self {
+        Self::start_on(policy, true)
+    }
+
+    /// [`Self::start`], or the same server on a database that is no hub.
+    fn start_on(policy: AuthPolicy, hub: bool) -> Self {
         use http_body_util::BodyExt;
         let dir = tempfile::TempDir::new().unwrap();
         // The port first: the server's host guard goes by the bind address.
@@ -93,7 +98,9 @@ impl HubServer {
         config.server.gui_enabled = false;
         {
             let store = config.open_store().unwrap();
-            super::enable(&store, &config).unwrap();
+            if hub {
+                super::enable(&store, &config).unwrap();
+            }
         }
 
         let drop_answers = Arc::new(Mutex::new(0usize));
@@ -1576,4 +1583,70 @@ fn s14_a_forget_is_answered_before_its_scrub_which_then_runs_on_its_own() {
         "the indexes were up to date when the answer left"
     );
     w.hub.assert_verified();
+}
+
+// ── a push without a device ────────────────────────────────────────────
+
+/// One HTTP/1.1 request over a connection of its own: status and body.
+fn raw_post(hub: &HubServer, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let address = hub.url.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .unwrap();
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let status = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line: {answer:?}"));
+    let body = answer.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// M3: a push without a device's token gets the one JSON 401 of the push
+/// from the server itself, whatever the policy and the peer: not the plain
+/// text 401 of a policy, and not the 403 `public` has for a remote
+/// mutation.
+#[test]
+fn s15_a_push_without_a_device_token_is_answered_with_one_401() {
+    let push = r#"{"protocol":1,"items":[]}"#;
+    let marker = ("x-rein-action", "1");
+    let remote = ("x-forwarded-for", "203.0.113.9");
+    for (policy, hub) in [
+        (AuthPolicy::BearerRequired, true),
+        (AuthPolicy::OAuth, true),
+        (AuthPolicy::Public, false),
+        (AuthPolicy::LoopbackOnly, false),
+    ] {
+        let server = HubServer::start_on(policy, hub);
+        let owner = format!("Bearer {OWNER}");
+        for headers in [
+            vec![marker],
+            vec![marker, remote],
+            vec![marker, remote, ("authorization", owner.as_str())],
+            vec![marker, ("authorization", "Bearer rhd_not-a-token")],
+            vec![remote],
+        ] {
+            let (status, body) = raw_post(&server, "/api/sync/push", &headers, push);
+            assert_eq!(status, 401, "{policy:?} {headers:?}: {body}");
+            assert!(
+                body.contains(r#"{"error":"unauthorized"}"#),
+                "{policy:?} {headers:?}: {body}"
+            );
+        }
+    }
 }

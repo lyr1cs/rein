@@ -185,10 +185,12 @@ async fn serve(
             request_host_is_loopback: loopback,
             rein_http_token: Some(OWNER),
         },
-    );
+    )
+    .await;
     pre.attach(&mut req);
     let served = match pre.decision {
         _ if pre.device_lookup_failed => answer(crate::mcp::rest::push_unavailable()).await,
+        _ if pre.device_push_refused => answer(crate::mcp::rest::push_unauthorized()).await,
         AuthDecision::Deny(status) => Served::Denied(status),
         _ if !path.starts_with("/api/") => Served::PassedOn,
         _ if pre.public_mutation_blocked => Served::PublicBlocked,
@@ -228,12 +230,12 @@ fn last_push_at(hub: &Hub) -> Option<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gate_reads_the_token_from_the_authorization_header_of_a_push_only() {
     let hub = hub();
-    let gate = |method: Method, path: &str, headers: Headers<'_>| {
+    let gate = async |method: Method, path: &str, headers: Headers<'_>| {
         let req = request(method, path, headers, Vec::new());
-        device_push_gate(&hub.config, req.method(), req.uri().path(), req.headers())
+        device_push_gate(&hub.config, req.method(), req.uri().path(), req.headers()).await
     };
     assert_eq!(
-        gate(Method::POST, "/api/sync/push", &[bearer(&hub.token)]),
+        gate(Method::POST, "/api/sync/push", &[bearer(&hub.token)]).await,
         DevicePush::Device(hub.device_id.clone())
     );
     // Any other request: the token is not looked at.
@@ -248,7 +250,7 @@ async fn the_gate_reads_the_token_from_the_authorization_header_of_a_push_only()
         (Method::GET, "/"),
     ] {
         assert_eq!(
-            gate(method.clone(), path, &[bearer(&hub.token)]),
+            gate(method.clone(), path, &[bearer(&hub.token)]).await,
             DevicePush::NotPush,
             "{method} {path}"
         );
@@ -288,7 +290,7 @@ async fn the_gate_reads_the_token_from_the_authorization_header_of_a_push_only()
     ];
     for headers in &refused {
         assert_eq!(
-            gate(Method::POST, "/api/sync/push", headers),
+            gate(Method::POST, "/api/sync/push", headers).await,
             DevicePush::Refused,
             "{:?}",
             headers.iter().map(|(name, _)| *name).collect::<Vec<_>>()
@@ -300,7 +302,8 @@ async fn the_gate_reads_the_token_from_the_authorization_header_of_a_push_only()
             Method::POST,
             "/api/sync/push",
             &[("Authorization", format!("Bearer {token}"))]
-        ),
+        )
+        .await,
         DevicePush::Device(hub.device_id.clone())
     );
     // A database that cannot be opened: the token was not looked at.
@@ -313,7 +316,7 @@ async fn the_gate_reads_the_token_from_the_authorization_header_of_a_push_only()
         .into_owned();
     let req = request(Method::POST, "/api/sync/push", &[bearer(token)], Vec::new());
     assert_eq!(
-        device_push_gate(&broken, req.method(), req.uri().path(), req.headers()),
+        device_push_gate(&broken, req.method(), req.uri().path(), req.headers()).await,
         DevicePush::Unavailable
     );
 }
@@ -506,11 +509,10 @@ async fn a_device_token_opens_nothing_but_the_push() {
 }
 
 /// Every way to arrive at the push without a device: what the caller gets
-/// is a 401 (or, under `public` from a remote peer, the 403 every remote
-/// mutation gets there), and nothing is received.
+/// is the one JSON 401 of the push, under every policy and from any peer,
+/// and nothing is received.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_device_token_the_push_receives_nothing() {
-    let policy_denies = Served::Denied(StatusCode::UNAUTHORIZED);
     let handler_refuses = Served::Rest(
         StatusCode::UNAUTHORIZED,
         UNAUTHORIZED_BODY.to_string(),
@@ -540,7 +542,6 @@ async fn without_a_device_token_the_push_receives_nothing() {
             ),
         ];
         for (name, headers) in &credentials {
-            let owner = name.starts_with("owner");
             for loopback in [false, true] {
                 let mut headers = headers.clone();
                 headers.push(marker());
@@ -556,14 +557,9 @@ async fn without_a_device_token_the_push_receives_nothing() {
                     ),
                 )
                 .await;
-                let expected = match (policy, loopback, owner) {
-                    (AuthPolicy::LoopbackOnly, false, _) => &policy_denies,
-                    (AuthPolicy::LoopbackOnly, true, _) => &handler_refuses,
-                    (AuthPolicy::BearerRequired | AuthPolicy::OAuth, _, false) => &policy_denies,
-                    (AuthPolicy::BearerRequired | AuthPolicy::OAuth, _, true) => &handler_refuses,
-                    (AuthPolicy::Public, false, _) => &Served::PublicBlocked,
-                    (AuthPolicy::Public, true, _) => &handler_refuses,
-                };
+                // The same answer whatever the policy, the peer and the
+                // credential that is not a device's.
+                let expected = &handler_refuses;
                 assert_eq!(&served, expected, "{policy:?} {name} loopback={loopback}");
                 assert_eq!(pre.device, None);
                 assert!(pre.device_push_refused, "{policy:?} {name}");
@@ -654,7 +650,7 @@ async fn the_oauth_bearer_check_is_skipped_for_a_device_push() {
         HeaderValue::from_str(&format!("Bearer {access_token}")).unwrap(),
     );
     headers.insert(COOKIE, HeaderValue::from_static("a=b"));
-    let decide = |path: &'static str| {
+    let decide = async |path: &'static str| {
         pre_dispatch(
             AuthPolicy::OAuth,
             &hub.config,
@@ -667,15 +663,16 @@ async fn the_oauth_bearer_check_is_skipped_for_a_device_push() {
                 rein_http_token: None,
             },
         )
+        .await
     };
-    let mcp = decide("/mcp");
+    let mcp = decide("/mcp").await;
     assert_eq!(
         mcp.decision,
         AuthDecision::Allow,
         "the bearer is a valid one"
     );
     assert!(!mcp.device_push_refused);
-    let push = decide("/api/sync/push");
+    let push = decide("/api/sync/push").await;
     assert_eq!(push.decision, AuthDecision::Deny(StatusCode::UNAUTHORIZED));
     assert!(push.device_push_refused);
     assert_eq!(push.device, None);
@@ -1038,12 +1035,15 @@ fn refused_pushes_are_reported_once_per_peer_and_window_with_a_count() {
     let start = Instant::now();
     let second = Duration::from_secs(1);
     // The first refusal is reported; the rest of the window is counted.
-    assert_eq!(log.record("203.0.113.7", start), Some(1));
+    assert_eq!(log.record("203.0.113.7", start), Some(Due::Peer(1)));
     for n in 1..1000u32 {
         assert_eq!(log.record("203.0.113.7", start + second * (n % 599)), None);
     }
     // Another peer has its own line.
-    assert_eq!(log.record("203.0.113.8", start + second), Some(1));
+    assert_eq!(
+        log.record("203.0.113.8", start + second),
+        Some(Due::Peer(1))
+    );
     assert_eq!(
         log.record("203.0.113.7", start + FAILURE_WINDOW - second),
         None
@@ -1051,7 +1051,7 @@ fn refused_pushes_are_reported_once_per_peer_and_window_with_a_count() {
     // After the window: one line, with what was counted since the last.
     assert_eq!(
         log.record("203.0.113.7", start + FAILURE_WINDOW),
-        Some(1001)
+        Some(Due::Peer(1001))
     );
     assert_eq!(
         log.record("203.0.113.7", start + FAILURE_WINDOW + second),
@@ -1059,34 +1059,49 @@ fn refused_pushes_are_reported_once_per_peer_and_window_with_a_count() {
     );
     assert_eq!(
         log.record("203.0.113.7", start + FAILURE_WINDOW * 2 + second),
-        Some(2)
+        Some(Due::Peer(2))
     );
     assert_eq!(log.tracked(), 2);
 }
 
+/// M6: the peers there is no room for are counted together, and that
+/// count is reported once per window like a peer's.
 #[test]
-fn the_failure_log_holds_a_bounded_number_of_peers() {
+fn the_failure_log_holds_a_bounded_number_of_peers_and_counts_the_rest_as_one() {
     let log = FailureLog::default();
     let start = Instant::now();
+    let second = Duration::from_secs(1);
     for n in 0..MAX_FAILURE_KEYS {
-        assert_eq!(log.record(&format!("peer-{n}"), start), Some(1));
+        assert_eq!(log.record(&format!("peer-{n}"), start), Some(Due::Peer(1)));
     }
     assert_eq!(log.tracked(), MAX_FAILURE_KEYS);
-    // Full: a new peer is neither tracked nor reported; a known one counts.
-    for n in 0..100 {
+    // Full: the first refusal of a peer without a place is reported for
+    // all such peers, the next ones are counted.
+    assert_eq!(log.record("new-0", start + second), Some(Due::Others(1)));
+    for n in 1..100 {
+        assert_eq!(log.record(&format!("new-{n}"), start + second), None);
+    }
+    assert_eq!(log.record("peer-0", start + second * 2), None);
+    assert_eq!(log.tracked(), MAX_FAILURE_KEYS);
+    // A window after that line, while the map is still full of peers that
+    // were refused again later: one line with what was counted.
+    for n in 0..MAX_FAILURE_KEYS {
         assert_eq!(
-            log.record(&format!("new-{n}"), start + Duration::from_secs(1)),
-            None
+            log.record(&format!("peer-{n}"), start + FAILURE_WINDOW),
+            Some(Due::Peer(if n == 0 { 2 } else { 1 }))
         );
     }
-    assert_eq!(log.record("peer-0", start + Duration::from_secs(2)), None);
+    assert_eq!(
+        log.record("new-100", start + FAILURE_WINDOW + second),
+        Some(Due::Others(100))
+    );
     assert_eq!(log.tracked(), MAX_FAILURE_KEYS);
     // Peers whose window passed make room.
-    let later = start + FAILURE_WINDOW;
-    assert_eq!(log.record("new-0", later), Some(1));
+    let later = start + FAILURE_WINDOW * 2;
+    assert_eq!(log.record("new-0", later), Some(Due::Peer(1)));
     assert_eq!(log.tracked(), 1);
     // A peer that was dropped with a count starts again.
-    assert_eq!(log.record("peer-0", later), Some(1));
+    assert_eq!(log.record("peer-0", later), Some(Due::Peer(1)));
 }
 
 /// Runs `body` and returns what it logged at every level.
@@ -1421,4 +1436,154 @@ async fn a_failed_lookup_is_reported_once_per_peer_and_window_without_a_path_or_
     ] {
         assert!(!text.contains(secret), "{secret:?} in: {text}");
     }
+}
+
+// ── what a lookup costs ────────────────────────────────────────────────
+
+/// I3: the lookup reads through a connection of its own that is opened
+/// read-only and initialises nothing. It takes no migration lock, and a
+/// missing hub table that every initialising open recreates stays missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lookup_opens_read_only_and_initialises_nothing() {
+    let hub = hub();
+    let db = std::path::PathBuf::from(&hub.config.database.path);
+    let lock = std::path::PathBuf::from(format!("{}.migrate.lock", db.display()));
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TABLE hub_sent").unwrap();
+    }
+    let _ = std::fs::remove_file(&lock);
+    let req = request(
+        Method::POST,
+        "/api/sync/push",
+        &[bearer(&hub.token)],
+        Vec::new(),
+    );
+    assert_eq!(
+        device_push_gate(&hub.config, req.method(), req.uri().path(), req.headers()).await,
+        DevicePush::Device(hub.device_id.clone())
+    );
+    assert!(!lock.exists(), "no migration lock was taken");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let healed: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'hub_sent')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!healed, "the schema was not initialised");
+
+    // A database file that does not exist is not created by a lookup.
+    let mut absent = hub.config.clone();
+    let nowhere = hub._dir.path().join("absent.db");
+    absent.database.path = nowhere.to_string_lossy().into_owned();
+    assert_eq!(
+        device_push_gate(&absent, req.method(), req.uri().path(), req.headers()).await,
+        DevicePush::Unavailable
+    );
+    assert!(!nowhere.exists());
+}
+
+/// I3: no more than a few lookups run at once. A push that arrives while
+/// all of them are taken is answered 503 without the database, whatever
+/// its token; one without a token of a device's form is refused as ever,
+/// without taking a place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_beyond_the_lookups_allowed_at_once_is_answered_503() {
+    let hub = hub();
+    let none_free = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = async |headers: Headers<'_>| {
+        let req = request(Method::POST, "/api/sync/push", headers, Vec::new());
+        device_push_gate_with(
+            &none_free,
+            &hub.config,
+            req.method(),
+            req.uri().path(),
+            req.headers(),
+        )
+        .await
+    };
+    for token in [&hub.token, &hub.revoked_token, &unknown_token()] {
+        assert_eq!(gate(&[bearer(token)]).await, DevicePush::Overloaded);
+    }
+    assert_eq!(
+        gate(&[bearer("rhd_not-a-token")]).await,
+        DevicePush::Refused
+    );
+    assert_eq!(gate(&[]).await, DevicePush::Refused);
+
+    let method = Method::POST;
+    let headers = hyper::HeaderMap::new();
+    let incoming = Incoming {
+        method: &method,
+        path: "/api/sync/push",
+        headers: &headers,
+        gui_enabled: false,
+        request_host_is_loopback: false,
+        rein_http_token: Some(OWNER),
+    };
+    for policy in POLICIES {
+        let pre = pre_dispatch_with(policy, &hub.config, &incoming, DevicePush::Overloaded);
+        assert!(pre.device_lookup_failed && !pre.device_push_refused);
+        assert_eq!(pre.device, None);
+    }
+
+    // A place is given back when its lookup is over.
+    let one = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    for _ in 0..3 {
+        let req = request(
+            Method::POST,
+            "/api/sync/push",
+            &[bearer(&hub.token)],
+            Vec::new(),
+        );
+        assert_eq!(
+            device_push_gate_with(
+                &one,
+                &hub.config,
+                req.method(),
+                req.uri().path(),
+                req.headers()
+            )
+            .await,
+            DevicePush::Device(hub.device_id.clone())
+        );
+    }
+    assert_eq!(one.available_permits(), 1);
+}
+
+/// I3: the lookup does not run on the thread that serves the request: on
+/// a runtime with one thread, other work goes on while a lookup waits for
+/// a database another connection holds.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lookup_that_waits_does_not_hold_the_serving_thread() {
+    let hub = hub();
+    let locker = rusqlite::Connection::open(&hub.config.database.path).unwrap();
+    locker
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticker = {
+        let ticks = ticks.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+    };
+    let req = request(
+        Method::POST,
+        "/api/sync/push",
+        &[bearer(&hub.token)],
+        Vec::new(),
+    );
+    let answer = device_push_gate(&hub.config, req.method(), req.uri().path(), req.headers()).await;
+    ticker.abort();
+    assert_eq!(answer, DevicePush::Unavailable, "the database was held");
+    assert!(
+        ticks.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+        "other tasks ran while the lookup waited"
+    );
 }

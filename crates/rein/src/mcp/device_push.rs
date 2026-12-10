@@ -19,7 +19,8 @@
 //!
 //! Nothing here locks a caller out: a token is 256 random bits. Refused
 //! pushes are only counted, to write one WARN line per peer and ten
-//! minutes ([`FailureLog`]).
+//! minutes ([`FailureLog`]). A token is looked up off the threads that
+//! serve requests, a few at a time ([`device_push_gate`]).
 
 use crate::auth::policy::{is_device_push, HttpAuthContext};
 use crate::auth::{AuthDecision, AuthPolicy};
@@ -39,9 +40,25 @@ pub(crate) enum DevicePush {
     /// not be looked up: the database could not be opened or read. Nothing
     /// is known about the token.
     Unavailable,
+    /// A device push with something of a device token's form that was not
+    /// looked up: as many lookups as are allowed at once were running
+    /// ([`MAX_DEVICE_LOOKUPS`]). Answered like `Unavailable`.
+    Overloaded,
     /// A device push by this device.
     Device(String),
 }
+
+/// How many device lookups run at once. A lookup opens a connection and
+/// reads one row; what arrives while this many are running is answered 503
+/// without one, so callers without a token of a device cannot keep more
+/// than this many threads and connections busy.
+pub(crate) const MAX_DEVICE_LOOKUPS: usize = 8;
+
+/// How long a lookup waits for a database another connection holds.
+const LOOKUP_BUSY_WAIT: Duration = Duration::from_secs(1);
+
+static DEVICE_LOOKUPS: LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_DEVICE_LOOKUPS)));
 
 /// The bearer token of a request: the value of its one `Authorization`
 /// header after `Bearer `. No other header and no cookie is read.
@@ -63,11 +80,28 @@ fn bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
 /// database being opened, and so is a token no active device has. A lookup
 /// that cannot be made (the database does not open, is locked, or lacks
 /// the table) is `Unavailable`, whatever the token: a device must not be
-/// told that a token is wrong when nobody looked. Nothing is cached, and
+/// told that a token is wrong when nobody looked.
+///
+/// The lookup runs on the blocking pool, not on a thread that serves
+/// requests, through a read-only connection that initialises nothing
+/// (`lookup_device`). At most [`MAX_DEVICE_LOOKUPS`] run at once; a push
+/// that finds them all taken is `Overloaded` and nothing is opened for it.
+/// Nothing is cached, and
 /// nothing is logged above debug here (the error's text can name the
 /// database's path); the server counts the failures
 /// ([`PUSH_LOOKUP_FAILURES`]).
-pub(crate) fn device_push_gate(
+pub(crate) async fn device_push_gate(
+    config: &ReinConfig,
+    method: &hyper::Method,
+    path: &str,
+    headers: &hyper::HeaderMap,
+) -> DevicePush {
+    device_push_gate_with(&DEVICE_LOOKUPS, config, method, path, headers).await
+}
+
+/// [`device_push_gate`] with the permits given, for the tests.
+pub(crate) async fn device_push_gate_with(
+    permits: &std::sync::Arc<tokio::sync::Semaphore>,
     config: &ReinConfig,
     method: &hyper::Method,
     path: &str,
@@ -80,21 +114,43 @@ pub(crate) fn device_push_gate(
     let Some(token) = bearer_token(headers).filter(|token| devices::well_formed(token)) else {
         return DevicePush::Refused;
     };
-    let store = match config.open_store() {
-        Ok(store) => store,
-        Err(error) => {
-            tracing::debug!(error = %error, "device push: the store could not be opened");
-            return DevicePush::Unavailable;
-        }
+    let Ok(permit) = permits.clone().try_acquire_owned() else {
+        return DevicePush::Overloaded;
     };
-    match devices::resolve_checked(store.conn(), token) {
-        Ok(Some(device_id)) => DevicePush::Device(device_id),
-        Ok(None) => DevicePush::Refused,
-        Err(error) => {
+    let config = config.clone();
+    let token = token.to_string();
+    let looked_up = tokio::task::spawn_blocking(move || {
+        // Held until the connection is closed.
+        let _permit = permit;
+        lookup_device(&config, &token)
+    })
+    .await;
+    match looked_up {
+        Ok(Ok(Some(device_id))) => DevicePush::Device(device_id),
+        Ok(Ok(None)) => DevicePush::Refused,
+        Ok(Err(error)) => {
             tracing::debug!(error = %error, "device push: the device lookup failed");
             DevicePush::Unavailable
         }
+        Err(error) => {
+            tracing::debug!(error = %error, "device push: the device lookup did not finish");
+            DevicePush::Unavailable
+        }
     }
+}
+
+/// Whose `token` is, read through a connection of its own: opened
+/// read-only, so a database file that is not there is not created, and
+/// without the store's schema work (no migration lock file, no heal, no
+/// pragma that writes). It waits [`LOOKUP_BUSY_WAIT`] for a database
+/// another connection holds, and is closed when this returns.
+fn lookup_device(config: &ReinConfig, token: &str) -> crate::types::ReinResult<Option<String>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        config.resolve_db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(LOOKUP_BUSY_WAIT)?;
+    crate::hub::server::devices::resolve_checked(&conn, token)
 }
 
 /// A request as the server sees it before dispatch. `path` is the
@@ -131,12 +187,23 @@ pub(crate) struct PreDispatch {
 /// bearer (not looked at for a device push, whose bearer is a device
 /// token), the policy, and the `public` policy's block of remote REST
 /// mutations, which a device's push is exempt from.
-pub(crate) fn pre_dispatch(
+pub(crate) async fn pre_dispatch(
     policy: AuthPolicy,
     config: &ReinConfig,
     incoming: &Incoming<'_>,
 ) -> PreDispatch {
-    let device_push = device_push_gate(config, incoming.method, incoming.path, incoming.headers);
+    let device_push =
+        device_push_gate(config, incoming.method, incoming.path, incoming.headers).await;
+    pre_dispatch_with(policy, config, incoming, device_push)
+}
+
+/// [`pre_dispatch`] for a push the gate has already looked at.
+pub(crate) fn pre_dispatch_with(
+    policy: AuthPolicy,
+    config: &ReinConfig,
+    incoming: &Incoming<'_>,
+    device_push: DevicePush,
+) -> PreDispatch {
     let device = match &device_push {
         DevicePush::Device(device_id) => Some(device_id.clone()),
         _ => None,
@@ -158,7 +225,10 @@ pub(crate) fn pre_dispatch(
     PreDispatch {
         device,
         device_push_refused: device_push == DevicePush::Refused,
-        device_lookup_failed: device_push == DevicePush::Unavailable,
+        device_lookup_failed: matches!(
+            device_push,
+            DevicePush::Unavailable | DevicePush::Overloaded
+        ),
         decision,
         public_mutation_blocked: policy == AuthPolicy::Public
             && incoming.path.starts_with("/api/")
@@ -194,27 +264,46 @@ struct Failures {
     since: u64,
 }
 
+#[derive(Default)]
+struct Counted {
+    peers: HashMap<String, Failures>,
+    /// The refusals of every peer there was no room for, as one.
+    others: Option<Failures>,
+}
+
+/// What [`FailureLog::record`] says is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Due {
+    /// A line for the peer, with this count.
+    Peer(u64),
+    /// A line for the peers that are not counted one by one, with what
+    /// they were refused together.
+    Others(u64),
+}
+
 /// Counts refused device pushes per peer.
 #[derive(Default)]
 pub(crate) struct FailureLog {
-    peers: Mutex<HashMap<String, Failures>>,
+    counted: Mutex<Counted>,
 }
 
 impl FailureLog {
-    /// Counts one refused push from `key` at `now`. Returns the count to
-    /// report when a line is due: 1 for a peer's first refusal, and after
-    /// that, once [`FAILURE_WINDOW`] has passed since its last line, the
+    /// Counts one refused push from `key` at `now`. Returns what to report
+    /// when a line is due: 1 for a peer's first refusal, and after that,
+    /// once [`FAILURE_WINDOW`] has passed since its last line, the
     /// refusals since that line.
     ///
     /// At most [`MAX_FAILURE_KEYS`] peers are held. When a new peer finds
     /// the map full, the peers whose window has passed are dropped; if
-    /// none has, the new peer is neither held nor reported.
-    pub(crate) fn record(&self, key: &str, now: Instant) -> Option<u64> {
-        let mut peers = self.peers.lock().ok()?;
+    /// none has, the refusal is counted for all such peers together, and
+    /// that count has one line per window like a peer's: nothing a caller
+    /// sends from many addresses goes uncounted or unreported.
+    pub(crate) fn record(&self, key: &str, now: Instant) -> Option<Due> {
+        let mut counted = self.counted.lock().ok()?;
         let passed = |failures: &Failures| {
             now.saturating_duration_since(failures.logged_at) >= FAILURE_WINDOW
         };
-        if let Some(failures) = peers.get_mut(key) {
+        let count = |failures: &mut Failures| {
             failures.since += 1;
             if !passed(failures) {
                 return None;
@@ -222,22 +311,34 @@ impl FailureLog {
             let count = failures.since;
             failures.logged_at = now;
             failures.since = 0;
-            return Some(count);
+            Some(count)
+        };
+        if let Some(failures) = counted.peers.get_mut(key) {
+            return count(failures).map(Due::Peer);
         }
-        if peers.len() >= MAX_FAILURE_KEYS {
-            peers.retain(|_, failures| !passed(failures));
-            if peers.len() >= MAX_FAILURE_KEYS {
-                return None;
-            }
+        if counted.peers.len() >= MAX_FAILURE_KEYS {
+            counted.peers.retain(|_, failures| !passed(failures));
         }
-        peers.insert(
+        if counted.peers.len() >= MAX_FAILURE_KEYS {
+            return match &mut counted.others {
+                Some(others) => count(others).map(Due::Others),
+                None => {
+                    counted.others = Some(Failures {
+                        logged_at: now,
+                        since: 0,
+                    });
+                    Some(Due::Others(1))
+                }
+            };
+        }
+        counted.peers.insert(
             key.to_string(),
             Failures {
                 logged_at: now,
                 since: 0,
             },
         );
-        Some(1)
+        Some(Due::Peer(1))
     }
 
     /// [`Self::record`], and the WARN line when one is due. The line
@@ -245,30 +346,46 @@ impl FailureLog {
     /// no device and no address (`key` is only what refusals are counted
     /// under).
     pub(crate) fn note(&self, key: &str, now: Instant) {
-        if let Some(failures) = self.record(key, now) {
-            tracing::warn!(
+        match self.record(key, now) {
+            Some(Due::Peer(failures)) => tracing::warn!(
                 failures,
                 "device pushes without a valid device token were refused \
                  (one line per peer and ten minutes)"
-            );
+            ),
+            Some(Due::Others(failures)) => tracing::warn!(
+                failures,
+                "device pushes without a valid device token were refused, from more peers \
+                 than are counted one by one (one line for all of them and ten minutes)"
+            ),
+            None => {}
         }
     }
 
     /// [`Self::record`], and the WARN line when one is due, for a push
     /// whose token could not be looked up. Count only, like [`Self::note`].
     pub(crate) fn note_unchecked(&self, key: &str, now: Instant) {
-        if let Some(failures) = self.record(key, now) {
-            tracing::warn!(
+        match self.record(key, now) {
+            Some(Due::Peer(failures)) => tracing::warn!(
                 failures,
                 "device pushes were answered 503: the database could not be asked whose \
                  the token is (one line per peer and ten minutes)"
-            );
+            ),
+            Some(Due::Others(failures)) => tracing::warn!(
+                failures,
+                "device pushes were answered 503: the database could not be asked whose \
+                 the token is, for more peers than are counted one by one (one line for all \
+                 of them and ten minutes)"
+            ),
+            None => {}
         }
     }
 
     #[cfg(test)]
     fn tracked(&self) -> usize {
-        self.peers.lock().map(|peers| peers.len()).unwrap_or(0)
+        self.counted
+            .lock()
+            .map(|counted| counted.peers.len())
+            .unwrap_or(0)
     }
 }
 
