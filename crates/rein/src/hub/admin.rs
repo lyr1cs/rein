@@ -433,8 +433,13 @@ pub(crate) fn diagnose_with(
     if state::ever_enabled_is_damaged(conn)? {
         warnings.push(EVER_ENABLED_DAMAGED.into());
     }
-    // A row is a marker, whatever it holds.
-    if state::read(conn, state::KEY_HEALED_AT)?.is_some() {
+    // A row is a marker, whatever it holds. On a hub the marker is
+    // reported and cleared by the hub's own commands
+    // (`server::TABLES_RECREATED_ON_HUB`): `rein hub enable` is refused
+    // there.
+    if state::read(conn, state::KEY_HEALED_AT)?.is_some()
+        && !matches!(crate::hub::server::is_hub(conn), Ok(true))
+    {
         warnings.push(HUB_TABLES_RECREATED.into());
     }
     if !state::ever_enabled(conn)? {

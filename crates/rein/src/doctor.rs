@@ -177,6 +177,7 @@ pub async fn run(config: &ReinConfig, options: DoctorOptions) -> DoctorReport {
                             checks.push(check_judge_call_ledger(&store, config));
                             checks.push(check_judge_cache_size(config));
                             checks.push(check_hub_sync(&store, config));
+                            checks.push(check_hub_server(&store, config));
                         }
                         Err(e) => checks.push(fail_in(
                             DoctorCategory::Storage,
@@ -4043,6 +4044,46 @@ fn check_hub_sync_with(
     }
 }
 
+/// The hub role (`hub::server::diagnose`): OK `not a hub` on an ordinary
+/// database; on a hub the counts of devices, uploads and groups, with a
+/// WARN for what `diagnose` finds wrong and its hint appended otherwise.
+/// A missing hub server table is a WARN on any database. Counts and table
+/// names only.
+fn check_hub_server(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
+    let diagnosis = match crate::hub::server::diagnose(store, config) {
+        Ok(diagnosis) => diagnosis,
+        // The error text can quote the database path.
+        Err(_) => {
+            return warn_in(
+                DoctorCategory::Configuration,
+                "hub_server",
+                "the hub server tables could not be read",
+            )
+        }
+    };
+    let status = &diagnosis.status;
+    let mut summary = if status.is_hub {
+        format!(
+            "hub: {} active and {} revoked devices, {} held uploads, {} groups",
+            status.devices_active, status.devices_revoked, status.uploads_held, status.groups
+        )
+    } else {
+        "not a hub".to_string()
+    };
+    if !diagnosis.warnings.is_empty() {
+        return warn_in(
+            DoctorCategory::Configuration,
+            "hub_server",
+            format!("{summary}; {}", diagnosis.warnings.join("; ")),
+        );
+    }
+    for hint in &diagnosis.hints {
+        summary.push_str("; note: ");
+        summary.push_str(hint);
+    }
+    ok_in(DoctorCategory::Configuration, "hub_server", summary)
+}
+
 /// v0.27.1 — rolling 24h judge_call_ledger usage vs daily_call_cap.
 fn check_judge_call_ledger(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
     if !config.ars.llm_judge.enabled {
@@ -4275,6 +4316,52 @@ mod tests {
 
     fn hub_set(store: &crate::store::SqliteStore, key: &str, value: &str) {
         crate::hub::state::set(store.conn(), key, value).unwrap();
+    }
+
+    #[test]
+    fn hub_server_check_reports_the_role_and_warns_about_what_is_wrong() {
+        let store = crate::store::SqliteStore::in_memory().unwrap();
+        let mut config = ReinConfig::default();
+        let check = check_hub_server(&store, &config);
+        assert_eq!(check.name, "hub_server");
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert_eq!(check.message, "not a hub");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        config.database.path = tmp.path().join("hub.db").to_string_lossy().into_owned();
+        config.hooks.buffer_dir = tmp.path().join("buffer").to_string_lossy().into_owned();
+        crate::hub::server::enable(&store, &config).unwrap();
+        crate::hub::server::devices::add(&store, "laptop").unwrap();
+        crate::hub::server::devices::add(&store, "old-desk").unwrap();
+        crate::hub::server::devices::revoke(&store, "old-desk").unwrap();
+        let check = check_hub_server(&store, &config);
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(
+            check.message.starts_with(
+                "hub: 1 active and 1 revoked devices, 0 held uploads, 0 groups; note: \
+                 `[server].allowed_hosts` names no host"
+            ),
+            "{}",
+            check.message
+        );
+        config.server.allowed_hosts = Some(vec!["hub.example".to_string()]);
+        assert_eq!(
+            check_hub_server(&store, &config).message,
+            "hub: 1 active and 1 revoked devices, 0 held uploads, 0 groups"
+        );
+
+        crate::hub::state::remove(store.conn(), crate::hub::state::KEY_ROLE).unwrap();
+        let check = check_hub_server(&store, &config);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.message.contains("`rein hub server enable`"));
+
+        store
+            .conn()
+            .execute_batch("DROP TABLE hub_uploads")
+            .unwrap();
+        let check = check_hub_server(&store, &config);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.message.contains("`hub_uploads` is missing"));
     }
 
     #[test]
@@ -5717,6 +5804,11 @@ provider = "inherit"
             .iter()
             .find(|c| c.name == "hub_sync")
             .expect("the hub_sync check is registered");
+        report
+            .checks
+            .iter()
+            .find(|c| c.name == "hub_server")
+            .expect("the hub_server check is registered");
         assert_eq!(hub.status, CheckStatus::Ok);
         assert_eq!(hub.message, "disabled");
 

@@ -256,8 +256,9 @@ pub struct ServerEnableOutcome {
 ///
 /// On a database that already is a hub ([`is_hub`]) the emptiness checks
 /// are skipped, since its memories are the derived ones, and the role is
-/// written again, which restores one that was lost. The checks and the
-/// write are one transaction.
+/// written again, which restores one that was lost. The marker of a
+/// recreated hub table (`hub_state.healed_at`) is removed. The checks and
+/// the writes are one transaction.
 pub fn enable(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerEnableOutcome> {
     let conn = store.conn();
     let refuse = |text: &str| ReinError::Config(text.into());
@@ -286,6 +287,9 @@ pub fn enable(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerEnab
             }
         }
         state::set(conn, state::KEY_ROLE, ROLE_SERVER)?;
+        // The marker an open leaves when it recreates a hub table: on a
+        // hub this command is what answers it.
+        state::remove(conn, state::KEY_HEALED_AT)?;
         Ok(ServerEnableOutcome { already })
     })
 }
@@ -497,6 +501,146 @@ impl ServerStatus {
         }
         out
     }
+}
+
+/// The warning for a hub whose `role` setting is gone ([`is_hub`] still
+/// says hub, by the rows in its tables).
+pub const ROLE_LOST: &str = "the hub tables hold devices, uploads or groups, but the setting \
+that makes this database a hub is missing. The rows keep it a hub; `rein hub server enable` \
+writes the setting again";
+
+/// The warning on a hub while `hub_state.healed_at` exists: an open of the
+/// database recreated a missing `hub_state`, `hub_outbox` or `hub_sent`,
+/// empty. [`enable`] removes the marker.
+pub const TABLES_RECREATED_ON_HUB: &str = "a missing hub table was recreated empty when the \
+database was opened; if it was the settings table, the setting that makes this database a hub \
+went with it. `rein hub server enable` writes it again and clears this warning";
+
+/// What `rein doctor` says about the `[server].allowed_hosts` of a hub
+/// that lists no host.
+pub const ALLOWED_HOSTS_EMPTY: &str = "`[server].allowed_hosts` names no host: a device that \
+reaches this hub under another host name than the one it listens on (through a TLS proxy or a \
+tunnel) is refused until that name is listed";
+
+/// The status of the hub role with what is wrong with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerDiagnosis {
+    pub status: ServerStatus,
+    /// What needs the operator. Counts and table names; no id, no text.
+    pub warnings: Vec<String>,
+    /// Advice that is no fault. Only for a hub.
+    pub hints: Vec<String>,
+}
+
+/// What `rein doctor` reports as `hub_server`. Reads only, with a fixed
+/// number of statements: it does not derive the groups (`rein hub server
+/// verify` does), it counts what can be seen without that.
+///
+/// Warnings: a hub server table that is missing (nothing recreates it; a
+/// push is answered 503 on a hub; ordinary memory writes do not depend on
+/// it); on a hub, a lost role ([`ROLE_LOST`]), the marker of a recreated
+/// hub table ([`TABLES_RECREATED_ON_HUB`]), memories no group stands
+/// behind, groups whose memory row is gone or that no held upload belongs
+/// to, held uploads without a group row, and upload records of a device
+/// that has no row. Hint: [`ALLOWED_HOSTS_EMPTY`].
+pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDiagnosis> {
+    let status = status(store)?;
+    let conn = store.conn();
+    let mut warnings = Vec::new();
+    let mut hints = Vec::new();
+    if !status.missing_tables.is_empty() {
+        let named: Vec<String> = status
+            .missing_tables
+            .iter()
+            .map(|table| format!("`{table}`"))
+            .collect();
+        let (noun, verb) = if named.len() == 1 {
+            ("table", "is")
+        } else {
+            ("tables", "are")
+        };
+        let on_a_hub = if status.is_hub {
+            "a device's push is answered 503 until the database is restored from a backup; "
+        } else {
+            ""
+        };
+        warnings.push(format!(
+            "the hub server {noun} {} {verb} missing: rein does not recreate one (an empty \
+             table would say the devices uploaded nothing); {on_a_hub}ordinary memory writes do \
+             not depend on it",
+            named.join(", ")
+        ));
+    }
+    if !status.is_hub {
+        return Ok(ServerDiagnosis {
+            status,
+            warnings,
+            hints,
+        });
+    }
+    if !status.role_set {
+        warnings.push(ROLE_LOST.into());
+    }
+    // A row is a marker, whatever it holds.
+    if state::read(conn, state::KEY_HEALED_AT)?.is_some() {
+        warnings.push(TABLES_RECREATED_ON_HUB.into());
+    }
+    if status.missing_tables.is_empty() {
+        let count =
+            |sql: &str| -> ReinResult<i64> { Ok(conn.query_row(sql, [], |row| row.get(0))?) };
+        let stray = count(
+            "SELECT COUNT(*) FROM memories
+              WHERE id NOT IN (SELECT memory_id FROM hub_groups)",
+        )?;
+        if stray > 0 {
+            warnings.push(format!(
+                "{stray} memories that no group of uploads stands behind (`rein hub server \
+                 verify`)"
+            ));
+        }
+        let groups = count(
+            "SELECT COUNT(*) FROM (
+                 SELECT g.group_key FROM hub_groups g
+                  WHERE NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = g.memory_id)
+                 UNION
+                 SELECT g.group_key FROM hub_groups g
+                  WHERE NOT EXISTS (SELECT 1 FROM hub_uploads u
+                                     WHERE u.group_key = g.group_key AND u.state = 'held')
+                 UNION
+                 SELECT u.group_key FROM hub_uploads u
+                  WHERE u.state = 'held' AND u.group_key IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM hub_groups g
+                                     WHERE g.group_key = u.group_key))",
+        )?;
+        if groups > 0 {
+            warnings.push(format!(
+                "{groups} groups of uploads without the memory they derive to, or without \
+                 uploads (`rein hub server verify`)"
+            ));
+        }
+        let orphans = count(
+            "SELECT COUNT(*) FROM hub_uploads
+              WHERE device_id NOT IN (SELECT device_id FROM hub_devices)",
+        )?;
+        if orphans > 0 {
+            warnings.push(format!(
+                "{orphans} upload records belong to a device that has no row"
+            ));
+        }
+    }
+    if config
+        .server
+        .allowed_hosts
+        .as_ref()
+        .is_none_or(|hosts| hosts.iter().all(|host| host.trim().is_empty()))
+    {
+        hints.push(ALLOWED_HOSTS_EMPTY.into());
+    }
+    Ok(ServerDiagnosis {
+        status,
+        warnings,
+        hints,
+    })
 }
 
 /// What a `rein hub server` command reports for a failure: its own refusals
@@ -1027,6 +1171,196 @@ mod tests {
             .unwrap();
         assert_eq!(refusal(verify(&hub.store)), TABLES_MISSING);
         assert!(SERVER_REFUSALS.contains(&NOTHING_TO_VERIFY));
+    }
+
+    #[test]
+    fn diagnose_is_quiet_on_an_ordinary_database_and_on_a_healthy_hub() {
+        let ordinary = store();
+        let got = diagnose(&ordinary, &ReinConfig::default()).unwrap();
+        assert!(!got.status.is_hub);
+        assert_eq!((got.warnings, got.hints), (vec![], vec![]));
+
+        let hub = with_uploads();
+        let mut config = hub.config.clone();
+        let got = diagnose(&hub.store, &config).unwrap();
+        assert_eq!(got.warnings, Vec::<String>::new());
+        assert_eq!(got.hints, [ALLOWED_HOSTS_EMPTY]);
+        config.server.allowed_hosts = Some(vec![]);
+        assert_eq!(
+            diagnose(&hub.store, &config).unwrap().hints,
+            [ALLOWED_HOSTS_EMPTY]
+        );
+        config.server.allowed_hosts = Some(vec!["hub.example".to_string()]);
+        assert!(diagnose(&hub.store, &config).unwrap().hints.is_empty());
+    }
+
+    #[test]
+    fn diagnose_warns_about_each_thing_that_is_wrong_on_a_hub() {
+        let hub = with_uploads();
+        let conn = hub.store.conn();
+        let warnings = || diagnose(&hub.store, &hub.config).unwrap().warnings;
+        assert!(warnings().is_empty());
+
+        // A memory no group stands behind.
+        conn.execute(
+            "INSERT INTO memories (id, layer, topic, summary, content, importance, source,
+                 strength, decay_lambda, created_at, updated_at, last_accessed)
+             VALUES ('stray', 'LTM', 'notes', 's', 'A stray memory.', 'medium', 'manual',
+                 1.0, 0.0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00',
+                 '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            warnings(),
+            ["1 memories that no group of uploads stands behind (`rein hub server verify`)"]
+        );
+        conn.execute("DELETE FROM memories WHERE id = 'stray'", [])
+            .unwrap();
+
+        // A group whose memory row is gone, a group without uploads, and
+        // held uploads without a group row.
+        conn.execute(
+            "DELETE FROM memories WHERE content = 'The deploy needs the VPN.'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hub_groups (group_key, memory_id) VALUES ('no-upload', 'gone')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM hub_groups WHERE memory_id =
+                 (SELECT id FROM memories WHERE content LIKE 'Releases%')",
+            [],
+        )
+        .unwrap();
+        let got = warnings();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            got[0],
+            "1 memories that no group of uploads stands behind (`rein hub server verify`)"
+        );
+        assert_eq!(
+            got[1],
+            "3 groups of uploads without the memory they derive to, or without uploads (`rein \
+             hub server verify`)"
+        );
+
+        // Upload records of a device that has no row.
+        let fresh = with_uploads();
+        fresh
+            .store
+            .conn()
+            .execute(
+                "DELETE FROM hub_devices WHERE device_id = ?1",
+                rusqlite::params![fresh.laptop],
+            )
+            .unwrap();
+        assert_eq!(
+            diagnose(&fresh.store, &fresh.config).unwrap().warnings,
+            ["3 upload records belong to a device that has no row"]
+        );
+
+        // The role lost; a recreated table marked.
+        let lost = with_uploads();
+        state::remove(lost.store.conn(), state::KEY_ROLE).unwrap();
+        state::set(
+            lost.store.conn(),
+            state::KEY_HEALED_AT,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(
+            diagnose(&lost.store, &lost.config).unwrap().warnings,
+            [ROLE_LOST, TABLES_RECREATED_ON_HUB]
+        );
+        // `enable` writes the role and clears the marker.
+        enable(&lost.store, &lost.config).unwrap();
+        assert!(diagnose(&lost.store, &lost.config)
+            .unwrap()
+            .warnings
+            .is_empty());
+        assert!(state::get(lost.store.conn(), state::KEY_HEALED_AT)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn diagnose_names_missing_server_tables_on_any_database() {
+        let ordinary = store();
+        ordinary
+            .conn()
+            .execute_batch("DROP TABLE hub_audit")
+            .unwrap();
+        let got = diagnose(&ordinary, &ReinConfig::default()).unwrap();
+        assert_eq!(got.warnings.len(), 1);
+        assert!(got.warnings[0].starts_with("the hub server table `hub_audit` is missing"));
+        assert!(got.warnings[0].contains("ordinary memory writes do not depend on it"));
+        assert!(!got.warnings[0].contains("503"));
+
+        let hub = with_uploads();
+        hub.store
+            .conn()
+            .execute_batch("DROP TABLE hub_audit; DROP TABLE hub_upload_contributors")
+            .unwrap();
+        let got = diagnose(&hub.store, &hub.config).unwrap();
+        assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
+        assert!(got.warnings[0].starts_with(
+            "the hub server tables `hub_audit`, `hub_upload_contributors` are missing"
+        ));
+        assert!(got.warnings[0].contains("answered 503"));
+    }
+
+    /// R2: `hub_state` lost and recreated empty by the next open. The role
+    /// is gone with it; the rows of the hub tables keep every guard up.
+    #[test]
+    fn a_hub_whose_settings_table_was_recreated_still_refuses_ordinary_writes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = ReinConfig::default();
+        config.database.path = tmp.path().join("hub.db").to_string_lossy().into_owned();
+        config.hooks.buffer_dir = tmp.path().join("buffer").to_string_lossy().into_owned();
+        config.embedding.provider = "none".to_string();
+        {
+            let store = config.open_store().unwrap();
+            enable(&store, &config).unwrap();
+            devices::add(&store, "laptop").unwrap();
+            store.conn().execute_batch("DROP TABLE hub_state").unwrap();
+        }
+        let store = config.open_store().expect("the open recreates the table");
+        assert!(state::read(store.conn(), state::KEY_ROLE)
+            .unwrap()
+            .is_none());
+        assert!(is_hub(store.conn()).unwrap());
+        let refused = store
+            .store(memory(
+                "deploys",
+                "The deploy needs the VPN.",
+                MemoryLayer::LTM,
+            ))
+            .unwrap_err();
+        assert!(is_write_refusal(&refused), "{refused:?}");
+        assert_eq!(
+            refusal(device_enable(&store)),
+            IS_A_HUB,
+            "and it cannot become a device"
+        );
+        let got = diagnose(&store, &config).unwrap();
+        assert_eq!(got.warnings, [ROLE_LOST, TABLES_RECREATED_ON_HUB]);
+        // The device-side check does not send the operator to `rein hub
+        // enable`, which a hub refuses.
+        let device_side = admin::diagnose(&store, &config).unwrap();
+        assert!(
+            !device_side
+                .warnings
+                .iter()
+                .any(|w| w == admin::HUB_TABLES_RECREATED),
+            "{:?}",
+            device_side.warnings
+        );
+        assert!(enable(&store, &config).unwrap().already);
+        assert!(diagnose(&store, &config).unwrap().warnings.is_empty());
     }
 
     #[test]
