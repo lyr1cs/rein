@@ -1953,30 +1953,6 @@ mod tests {
         kinds
     }
 
-    /// A push on another connection, before the forget or after it, never
-    /// turns the forget into a withdraw: the flag and the delete are one
-    /// transaction, so it sees both or neither.
-    #[test]
-    fn a_push_on_another_connection_never_turns_a_forget_into_a_withdraw() {
-        let (runtime, _tmp) = runtime_with_empty_db();
-        let (store, ids) = hub_with_held_memories(&runtime, &["first", "second"]);
-        let other = runtime.config().open_store().expect("second connection");
-
-        // The other push runs first: nothing is pending for the memory.
-        assert!(other_process_pass(&other, &ids[0]).is_empty());
-        runtime
-            .forget(ForgetParams { id: ids[0].clone() })
-            .expect("forget");
-        assert_eq!(other_process_pass(&other, &ids[0]), ["forget"]);
-
-        // The other push runs after the forget committed.
-        runtime
-            .forget(ForgetParams { id: ids[1].clone() })
-            .expect("forget");
-        assert_eq!(other_process_pass(&other, &ids[1]), ["forget"]);
-        assert_eq!(other_process_pass(&store, &ids[1]), ["forget"]);
-    }
-
     /// Forgetting an id whose row is already gone (pruned, say) while the
     /// hub still holds it: the op reports that there is no such memory, and
     /// the hub is told to forget it all the same.

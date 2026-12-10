@@ -88,12 +88,25 @@ pub fn endpoint(hub_url: &str, allow_http: bool) -> Result<reqwest::Url, PushErr
     Ok(url)
 }
 
+/// Whether `host` (as a URL's parsed host) is this machine: `localhost`, an
+/// address in `127.0.0.0/8`, `::1`, or an IPv4-mapped IPv6 address of a
+/// loopback IPv4 address (`::ffff:127.0.0.1`). One trailing dot, the root
+/// of a fully qualified name, is ignored. Decides both the URL policy and
+/// whether a proxy may be used.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     // The parsed host, never a prefix of the URL text: `127.0.0.1.evil.example`
-    // is a domain name. An IPv6 host comes in brackets.
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    // and `localhost.evil.example` are domain names. An IPv6 host comes in
+    // brackets.
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
     match bare.parse::<IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
+        Ok(IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
         Err(_) => host.eq_ignore_ascii_case("localhost"),
     }
 }
@@ -135,18 +148,22 @@ impl HubClient {
             .connect_timeout(transport.connect_timeout)
             .timeout(transport.timeout)
             .redirect(reqwest::redirect::Policy::none());
-        // A hub on this machine is never reached through a proxy: the
-        // request carries the bearer token, and a proxy configured for the
-        // system or in the environment is somewhere else.
-        let use_proxy = transport.use_proxy && !endpoint.host_str().is_some_and(is_loopback_host);
-        if !use_proxy {
-            builder = builder.no_proxy();
-        }
+        // The stand-in for a configured proxy goes in first and without
+        // any condition, so that only `no_proxy()` below keeps a request
+        // from it.
         #[cfg(test)]
-        if let Some(proxy) = transport.test_proxy.filter(|_| use_proxy) {
+        if let Some(proxy) = transport.test_proxy {
             let proxy =
                 reqwest::Proxy::all(format!("http://{proxy}")).map_err(|_| PushError::Config)?;
             builder = builder.proxy(proxy);
+        }
+        // A hub on this machine is never reached through a proxy: the
+        // request carries the bearer token, and a proxy configured for the
+        // system or in the environment is somewhere else. `no_proxy()`
+        // drops every proxy set so far and the automatic ones.
+        let use_proxy = transport.use_proxy && !endpoint.host_str().is_some_and(is_loopback_host);
+        if !use_proxy {
+            builder = builder.no_proxy();
         }
         let http = builder.build().map_err(|_| PushError::Config)?;
         Ok(Self {
@@ -324,6 +341,54 @@ mod tests {
     }
 
     #[test]
+    fn loopback_hosts() {
+        for loopback in [
+            "localhost",
+            "LocalHost",
+            "localhost.",
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.0.0.1.",
+            "[::1]",
+            "::1",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:7f00:1]",
+            "::ffff:127.9.9.9",
+        ] {
+            assert!(is_loopback_host(loopback), "{loopback}");
+        }
+        for other in [
+            "0.0.0.0",
+            "[::]",
+            "localhost.evil.example",
+            "localhost..",
+            ".localhost",
+            "127.0.0.1.evil.example",
+            "192.168.1.10",
+            "[::ffff:192.168.1.10]",
+            "[::ffff:0.0.0.0]",
+            "[::2]",
+            "hub.example",
+            "",
+            ".",
+        ] {
+            assert!(!is_loopback_host(other), "{other}");
+        }
+        // Through the URL parser, which is what the policy and the proxy
+        // rule see.
+        for url in [
+            "http://localhost.:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://127.0.0.2",
+        ] {
+            assert!(endpoint(url, false).is_ok(), "{url}");
+        }
+        for url in ["http://0.0.0.0:8080", "http://localhost.evil.example"] {
+            assert_eq!(endpoint(url, false), Err(PushError::Config), "{url}");
+        }
+    }
+
+    #[test]
     fn a_client_is_only_built_for_an_allowed_url_and_a_usable_token() {
         assert!(HubClient::new("https://hub.example", TOKEN, false).is_ok());
         assert!(matches!(
@@ -456,13 +521,21 @@ mod tests {
     #[tokio::test]
     async fn a_hub_on_a_loopback_host_is_never_reached_through_a_proxy() {
         // A proxy is configured and proxies are allowed, as on a machine
-        // with HTTP_PROXY set. The bearer token must not go to it.
+        // with HTTP_PROXY set. The bearer token must not go to it. The
+        // test proxy is handed to the client builder whatever the settings
+        // say, so the only thing that keeps the request from it is the
+        // `no_proxy()` call for a loopback hub: without that call this
+        // test fails.
         let hub = StubServer::start_with(|_| (200, OK_BODY.to_string()));
         let proxy = StubServer::start_with(|_| (200, OK_BODY.to_string()));
         let proxy_addr: std::net::SocketAddr =
             proxy.url.trim_start_matches("http://").parse().unwrap();
         let port = hub.url.rsplit(':').next().unwrap();
-        for url in [hub.url.clone(), format!("http://localhost:{port}")] {
+        for url in [
+            hub.url.clone(),
+            format!("http://localhost:{port}"),
+            format!("http://[::ffff:127.0.0.1]:{port}"),
+        ] {
             let transport = Transport {
                 use_proxy: true,
                 test_proxy: Some(proxy_addr),
@@ -479,9 +552,23 @@ mod tests {
                     .first()
                     .map(|r| r.header("authorization").is_some())
             );
-            assert!(answer.is_ok(), "{url}");
-            assert_eq!(hub.requests().len(), before + 1, "{url}: sent directly");
+            // Not every machine routes the mapped form to the stub; what
+            // matters for it is that the proxy saw nothing. (The dotted
+            // `localhost.` is not sent to here: resolving it is the
+            // resolver's business. `loopback_hosts` covers it.)
+            if url == hub.url || url == format!("http://localhost:{port}") {
+                assert!(answer.is_ok(), "{url}");
+                assert_eq!(hub.requests().len(), before + 1, "{url}: sent directly");
+            }
         }
+        // With proxies switched off the test proxy is dropped as well.
+        let transport = Transport {
+            test_proxy: Some(proxy_addr),
+            ..Transport::for_test()
+        };
+        let client = HubClient::with_transport(&hub.url, TOKEN, false, transport).unwrap();
+        assert!(client.push(&request()).await.is_ok());
+        assert!(proxy.requests().is_empty());
     }
 
     /// The guard in `push_body`: a unit test cannot send to another host

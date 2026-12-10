@@ -771,15 +771,19 @@ pub fn still_current(conn: &Connection, p: &Pending, needs_live: bool) -> ReinRe
 /// a transaction that may roll back. Without `draw_rev` nothing is written
 /// and `rev` is 0, for a dry run.
 pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<Resolution> {
-    resolve_marking(store, p, draw_rev, &mut Vec::new())
+    resolve_marking(store, p, draw_rev, true, &mut Vec::new())
 }
 
 /// [`resolve`] for an item that is to be sent: draws its `rev`, and returns
 /// with the resolution what the draw changed in `hub_sent`, so that it can
 /// be taken back if the item is not sent after all ([`restore_marks`]).
-pub fn resolve_to_send(store: &SqliteStore, p: &Pending) -> ReinResult<Drawn> {
+///
+/// Without `defer` the entry is never left to a successor's upsert
+/// ([`Resolution::Defer`]): it resolves as if no other entry listed it. A
+/// push does that for an id whose successor's upsert did not get through.
+pub fn resolve_to_send(store: &SqliteStore, p: &Pending, defer: bool) -> ReinResult<Drawn> {
     let mut marks = Vec::new();
-    let resolution = resolve_marking(store, p, true, &mut marks)?;
+    let resolution = resolve_marking(store, p, true, defer, &mut marks)?;
     Ok(Drawn { resolution, marks })
 }
 
@@ -787,6 +791,7 @@ fn resolve_marking(
     store: &SqliteStore,
     p: &Pending,
     draw_rev: bool,
+    defer: bool,
     marks: &mut Vec<Mark>,
 ) -> ReinResult<Resolution> {
     let conn = store.conn();
@@ -797,7 +802,7 @@ fn resolve_marking(
 
     // A forgotten id is never deferred: its `forget` must reach the hub,
     // and a survivor's upsert leaves it out (see `replaced` below).
-    if !live && !p.forgotten && sent.is_held() && listed_elsewhere(conn, id)? {
+    if defer && !live && !p.forgotten && sent.is_held() && listed_elsewhere(conn, id)? {
         return Ok(Resolution::Defer);
     }
     let Some(row) = row else {

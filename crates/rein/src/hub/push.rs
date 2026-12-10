@@ -97,12 +97,41 @@ impl PushReport {
     }
 }
 
-/// What a test may vary: how the client connects and how many outbox rows
-/// one page reads.
-#[derive(Debug, Clone, Copy)]
+/// Where the hub token is taken from. Everything in the hub code that
+/// needs the token, or needs to know whether there is one, asks this, so a
+/// test can pin the answer: `ReinConfig::secret` reads the process
+/// environment first, and a `REIN_HUB_TOKEN` exported in a developer's
+/// shell must neither reach a stub nor make a "token missing" test pass or
+/// fail.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum TokenSource {
+    /// `ReinConfig::secret`: the process environment, then the secrets
+    /// file. What every command uses.
+    #[default]
+    Config,
+    /// Exactly this, whatever the environment and the config hold; `None`
+    /// is a missing token. Only tests pin the token.
+    #[cfg(test)]
+    Fixed(Option<String>),
+}
+
+impl TokenSource {
+    pub(crate) fn token(&self, config: &ReinConfig) -> Option<String> {
+        match self {
+            Self::Config => config.secret(HUB_TOKEN_SECRET),
+            #[cfg(test)]
+            Self::Fixed(token) => token.clone(),
+        }
+    }
+}
+
+/// What a test may vary: how the client connects, how many outbox rows one
+/// page reads, and where the token comes from.
+#[derive(Debug, Clone)]
 pub(crate) struct Settings {
     pub transport: Transport,
     pub page_size: usize,
+    pub token: TokenSource,
 }
 
 impl Default for Settings {
@@ -110,6 +139,7 @@ impl Default for Settings {
         Self {
             transport: Transport::default(),
             page_size: PAGE_SIZE,
+            token: TokenSource::Config,
         }
     }
 }
@@ -150,7 +180,9 @@ pub(crate) fn run_push_with(
     opts: PushOptions,
     settings: Settings,
 ) -> ReinResult<PushReport> {
-    let outcome = push_checked(store, config, opts, settings);
+    // Looked up once, here: nothing below reads the environment.
+    let token = settings.token.token(config).unwrap_or_default();
+    let outcome = push_checked(store, &token, opts, &settings);
     if outcome.is_err()
         && !opts.dry_run
         && state::is_enabled(store.conn())
@@ -165,9 +197,9 @@ pub(crate) fn run_push_with(
 
 fn push_checked(
     store: &SqliteStore,
-    config: &ReinConfig,
+    token: &str,
     opts: PushOptions,
-    settings: Settings,
+    settings: &Settings,
 ) -> ReinResult<PushReport> {
     let conn = store.conn();
     if !state::is_enabled(conn) {
@@ -192,8 +224,7 @@ fn push_checked(
     } else if let Err(refused) = client::endpoint(&hub_url, allow_http) {
         Err(refused)
     } else {
-        let token = config.secret(HUB_TOKEN_SECRET).unwrap_or_default();
-        HubClient::with_transport(&hub_url, &token, allow_http, settings.transport)
+        HubClient::with_transport(&hub_url, token, allow_http, settings.transport)
     };
     let client = match client {
         Ok(client) => client,
@@ -450,6 +481,11 @@ struct Pusher<'a> {
     sent_any: bool,
     /// Set when the push must stop: the result to report.
     stopped: Option<&'static str>,
+    /// Ids named in the `supersedes` of an upsert that did not get through
+    /// in this push (rejected, unanswered, or dropped before sending).
+    /// Their own entries are no longer deferred to that upsert: a survivor
+    /// the hub never takes must not keep them at the hub for good.
+    let_down: std::collections::HashSet<String>,
     batch: Vec<Queued>,
     /// Size of the request body the batch makes.
     batch_bytes: usize,
@@ -472,6 +508,7 @@ impl<'a> Pusher<'a> {
             settled_any: false,
             sent_any: false,
             stopped: None,
+            let_down: std::collections::HashSet::new(),
             batch: Vec::new(),
             batch_bytes: 0,
         }
@@ -506,7 +543,7 @@ impl<'a> Pusher<'a> {
                     break 'walk;
                 }
                 after = Some((p.seq, p.memory_id.clone()));
-                if let Some(waiting) = self.look(p)? {
+                if let Some(waiting) = self.look(p, true)? {
                     deferred.push(waiting);
                 }
             }
@@ -517,9 +554,10 @@ impl<'a> Pusher<'a> {
         self.flush()?;
 
         // A second look at the deferred rows, once: a successor settled in
-        // this push may have freed them. Without anything settled nothing
+        // this push may have freed them, and one that did not get through
+        // leaves them to send an item of their own. Without either nothing
         // can have changed for them.
-        if self.stopped.is_some() || !self.settled_any {
+        if self.stopped.is_some() || (!self.settled_any && self.let_down.is_empty()) {
             self.report.deferred = deferred.len();
             return Ok(());
         }
@@ -545,7 +583,8 @@ impl<'a> Pusher<'a> {
                 }
                 continue;
             }
-            if self.look(p)?.is_some() {
+            let defer = !self.let_down.contains(&p.memory_id);
+            if self.look(p, defer)?.is_some() {
                 self.report.deferred += 1;
             }
         }
@@ -578,9 +617,13 @@ impl<'a> Pusher<'a> {
     /// draw wrote is taken back and the item is discarded, that request is
     /// sent, and the entry is resolved again from what the database holds
     /// then. An item larger than the limit thus ends up alone.
-    fn look(&mut self, pending: Pending) -> ReinResult<Option<Pending>> {
+    ///
+    /// Without `defer` the entry is not left waiting for a successor's
+    /// upsert.
+    fn look(&mut self, pending: Pending, defer: bool) -> ReinResult<Option<Pending>> {
         loop {
-            let Drawn { resolution, marks } = match outbox::resolve_to_send(self.store, &pending) {
+            let drawn = outbox::resolve_to_send(self.store, &pending, defer);
+            let Drawn { resolution, marks } = match drawn {
                 Ok(drawn) => drawn,
                 Err(_) => {
                     self.skip(&pending)?;
@@ -608,13 +651,14 @@ impl<'a> Pusher<'a> {
                 outbox::in_transaction(conn, || {
                     outbox::restore_marks(conn, &marks, &std::collections::HashSet::new())
                 })?;
-                drop((resolution, item));
+                drop(item);
                 self.flush()?;
                 // Marked again, or settled by someone else, while that
                 // request was in flight: a later walk's.
                 let unchanged = outbox::pending_entry(self.store, &pending.memory_id)?
                     .is_some_and(|now| now.seq == pending.seq);
                 if self.stopped.is_some() || !unchanged {
+                    self.let_down_by(&resolution);
                     return Ok(None);
                 }
                 // The request being filled is empty now: this ends.
@@ -727,11 +771,14 @@ impl<'a> Pusher<'a> {
                 return Err(error);
             }
         };
-        let batch: Vec<Queued> = batch
+        let (batch, dropped): (Vec<_>, Vec<_>) = batch
             .into_iter()
             .zip(current)
-            .filter_map(|(queued, current)| current.then_some(queued))
-            .collect();
+            .partition(|(_, current)| *current);
+        for (queued, _) in &dropped {
+            self.let_down_by(&queued.resolution);
+        }
+        let batch: Vec<Queued> = batch.into_iter().map(|(queued, _)| queued).collect();
         if batch.is_empty() {
             return Ok(());
         }
@@ -753,6 +800,7 @@ impl<'a> Pusher<'a> {
                     // not go out again once it may no longer be sent.
                     // `hub_sent` keeps saying the hub may hold it.
                     if !self.last_look(std::slice::from_ref(*queued), true)?[0] {
+                        self.let_down_by(&queued.resolution);
                         continue;
                     }
                     let one = std::slice::from_ref(queued);
@@ -800,9 +848,17 @@ impl<'a> Pusher<'a> {
         self.stopped = Some(result);
     }
 
+    /// Notes that an upsert did not get through ([`Pusher::let_down`]).
+    fn let_down_by(&mut self, resolution: &Resolution) {
+        if let Resolution::Upsert { replaced, .. } = resolution {
+            self.let_down.extend(replaced.iter().cloned());
+        }
+    }
+
     fn reject(&mut self, queued: &Queued) -> ReinResult<()> {
         outbox::reseq(self.store, &queued.pending)?;
         self.report.rejected += 1;
+        self.let_down_by(&queued.resolution);
         Ok(())
     }
 
@@ -812,6 +868,7 @@ impl<'a> Pusher<'a> {
     fn unanswered(&mut self, queued: &Queued) -> ReinResult<()> {
         outbox::reseq(self.store, &queued.pending)?;
         self.report.unanswered += 1;
+        self.let_down_by(&queued.resolution);
         Ok(())
     }
 
@@ -916,10 +973,20 @@ mod tests {
         config
     }
 
+    /// The token is pinned: whatever `REIN_HUB_TOKEN` the environment of
+    /// the test run holds, the stubs see this one.
     fn settings() -> Settings {
         Settings {
             transport: Transport::for_test(),
             page_size: PAGE_SIZE,
+            token: TokenSource::Fixed(Some(TOKEN.to_string())),
+        }
+    }
+
+    fn settings_without_a_token() -> Settings {
+        Settings {
+            token: TokenSource::Fixed(None),
+            ..settings()
         }
     }
 
@@ -1845,7 +1912,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_row_whose_successor_did_not_get_through_stays_deferred() {
+    fn a_replaced_id_whose_successor_went_unanswered_sends_its_own_withdraw() {
         let fail = Arc::new(Mutex::new(false));
         let fail_in_stub = Arc::clone(&fail);
         let stub = StubServer::start_with(move |req| {
@@ -1862,17 +1929,141 @@ mod tests {
         assert_eq!(report.result, "not_accepted");
         assert_eq!(
             (report.upserted, report.deferred, report.remaining),
-            (0, 1, 3)
+            (0, 0, 3)
         );
-        assert_eq!(stub.requests().len(), 2, "nothing settled, no second look");
-        assert_eq!(outbox_ids(&store), [old.clone(), new, extra]);
+        assert_eq!(report.unanswered, 3);
+        let seen = stub.requests();
+        assert_eq!(seen.len(), 3, "the setup push, the walk, the second look");
+        let second_look = items(&seen[2]);
+        assert_eq!(second_look.len(), 1);
+        assert_eq!(second_look[0]["op"], "withdraw");
+        assert_eq!(second_look[0]["origin_id"], old.as_str());
+        assert_eq!(outbox_ids(&store), [new, extra, old.clone()]);
         assert!(
             maybe(&store, &old),
             "the unanswered upsert named it: the hub may have dropped it"
         );
     }
 
+    /// A survivor the hub never takes must not keep the id it replaces at
+    /// the hub for good.
+    #[test]
+    fn a_replaced_id_whose_successor_is_always_rejected_is_withdrawn_by_its_own_item() {
+        let bad = Arc::new(Mutex::new(String::new()));
+        let bad_in_stub = Arc::clone(&bad);
+        let stub = StubServer::start_with(move |req| {
+            let bad = bad_in_stub.lock().unwrap().clone();
+            answer(req, |item| {
+                Some(if item["origin_id"] == bad.as_str() {
+                    "rejected"
+                } else if item["op"] == "upsert" {
+                    "stored"
+                } else {
+                    "removed"
+                })
+            })
+        });
+        let store = hub_store(&stub.url);
+        let (old, new, extra) = superseded_setup(&store);
+        *bad.lock().unwrap() = new.clone();
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.rejected, report.withdrawn),
+            (1, 1, 1)
+        );
+        assert_eq!((report.deferred, report.remaining), (0, 1));
+        let withdrawals: Vec<Value> = all_items(&stub)
+            .into_iter()
+            .filter(|item| item["op"] == "withdraw")
+            .collect();
+        assert_eq!(withdrawals.len(), 1);
+        assert_eq!(withdrawals[0]["origin_id"], old.as_str());
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "taken out");
+        assert!(held(&store, &extra));
+        assert_eq!(outbox_ids(&store), [new.clone()]);
+
+        // The survivor is offered again, and no longer names the old id.
+        let again = push(&store);
+        assert_eq!((again.result, again.rejected), ("not_accepted", 1));
+        let last = all_items(&stub).pop().unwrap();
+        assert_eq!(last["origin_id"], new.as_str());
+        assert_eq!(last["supersedes"], json!([]));
+    }
+
+    #[test]
+    fn a_replaced_id_whose_successor_was_dropped_before_sending_sends_its_own_withdraw() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let target = Arc::new(Mutex::new(String::new()));
+        let target_in_stub = Arc::clone(&target);
+        let stub = StubServer::start_with(move |req| {
+            let id = target_in_stub.lock().unwrap().clone();
+            if !id.is_empty() && items(req).iter().any(|i| i["content"] == "extra") {
+                // The survivor changes while the request before its own is
+                // in flight.
+                let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+                set_content(&other, &id, "the survivor, edited");
+                target_in_stub.lock().unwrap().clear();
+            }
+            accept(req)
+        });
+        let store = file_store(&dir, &stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let extra = ltm(&store, "extra");
+        // Too large to share a request with `extra`.
+        let new = stm(&store, &"n".repeat(520 * 1024));
+        store.mark_superseded(&old, &new).unwrap();
+        assert_eq!(outbox_ids(&store), [extra, old.clone(), new.clone()]);
+        *target.lock().unwrap() = new.clone();
+
+        let report = push(&store);
+        assert_eq!((report.upserted, report.withdrawn), (1, 1));
+        assert_eq!(report.deferred, 0);
+        let withdrawals: Vec<Value> = all_items(&stub)
+            .into_iter()
+            .filter(|item| item["op"] == "withdraw")
+            .collect();
+        assert_eq!(withdrawals.len(), 1);
+        assert_eq!(withdrawals[0]["origin_id"], old.as_str());
+        assert_eq!(outbox_ids(&store), [new]);
+    }
+
     // ── checks before anything is sent ──────────────────────────────────
+
+    #[test]
+    fn the_token_comes_from_the_source_the_settings_name() {
+        let with = config();
+        let without = ReinConfig::default();
+        let fixed = TokenSource::Fixed(Some("pinned".to_string()));
+        assert_eq!(fixed.token(&with).as_deref(), Some("pinned"));
+        assert_eq!(fixed.token(&without).as_deref(), Some("pinned"));
+        assert_eq!(TokenSource::Fixed(None).token(&with), None);
+        // The production source is `ReinConfig::secret`, whatever that
+        // gives in this process.
+        assert_eq!(
+            TokenSource::Config.token(&with),
+            with.secret(HUB_TOKEN_SECRET)
+        );
+        assert!(matches!(Settings::default().token, TokenSource::Config));
+
+        // A pinned token is the one the stub sees, also when the config
+        // holds another.
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        ltm(&store, "pending");
+        let mut other = ReinConfig::default();
+        other
+            .secrets
+            .insert(HUB_TOKEN_SECRET.to_string(), "another-token".to_string());
+        run_push_with(&store, &other, PushOptions::default(), settings()).unwrap();
+        assert_eq!(
+            stub.requests()[0].header("authorization"),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+    }
 
     #[test]
     fn a_disabled_hub_sends_nothing() {
@@ -1905,8 +2096,14 @@ mod tests {
         let store = hub_store(&stub.url);
         let id = ltm(&store, "pending");
 
-        let no_token = ReinConfig::default();
-        let report = run_push_with(&store, &no_token, PushOptions::default(), settings()).unwrap();
+        // A config that has a token does not matter: the source decides.
+        let report = run_push_with(
+            &store,
+            &config(),
+            PushOptions::default(),
+            settings_without_a_token(),
+        )
+        .unwrap();
         assert_eq!(report.result, "unauthorized");
         assert_eq!(last_result(&store).as_deref(), Some("unauthorized"));
 
@@ -1916,7 +2113,13 @@ mod tests {
             .unwrap();
         assert_eq!(push(&store).result, "config");
         // The URL is looked at before the token.
-        let report = run_push_with(&store, &no_token, PushOptions::default(), settings()).unwrap();
+        let report = run_push_with(
+            &store,
+            &config(),
+            PushOptions::default(),
+            settings_without_a_token(),
+        )
+        .unwrap();
         assert_eq!(report.result, "config");
 
         assert!(stub.requests().is_empty());
@@ -2221,7 +2424,10 @@ mod tests {
     /// does, without sending it.
     fn queue_everything(pusher: &mut Pusher<'_>) {
         for p in outbox::pending(pusher.store, 10_000).unwrap() {
-            assert!(pusher.look(p).unwrap().is_none(), "nothing is deferred");
+            assert!(
+                pusher.look(p, true).unwrap().is_none(),
+                "nothing is deferred"
+            );
         }
     }
 
@@ -2420,7 +2626,7 @@ mod tests {
         let requests = stub.requests().len();
         with_pusher(&store, |pusher| {
             for p in outbox::pending(&store, 10_000).unwrap() {
-                pusher.look(p).unwrap();
+                pusher.look(p, true).unwrap();
             }
             assert_eq!(pusher.batch.len(), 4, "the replaced id waits");
             for (id, _) in &before {
@@ -2444,7 +2650,7 @@ mod tests {
         let requests = stub.requests().len();
         with_pusher(&store, |pusher| {
             for p in outbox::pending(&store, 10_000).unwrap() {
-                pusher.look(p).unwrap();
+                pusher.look(p, true).unwrap();
             }
             // The last look before sending cannot read the outbox.
             store
@@ -2609,8 +2815,10 @@ mod tests {
         (stub, losing)
     }
 
-    /// One push whose answer is lost. Returns the items the stub received
-    /// in it.
+    /// One push whose answers are lost. Returns the items the stub received
+    /// in it: one request, and a second one when an upsert that names ids
+    /// in `supersedes` went unanswered without stopping the push (each of
+    /// those ids then sends a withdraw of its own).
     fn lost_push(
         store: &SqliteStore,
         stub: &StubServer,
@@ -2646,8 +2854,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(450));
         }
         let seen = stub.requests();
-        assert_eq!(seen.len(), before + 1, "{shape:?}: the hub got the request");
-        items(&seen[before])
+        assert!(seen.len() > before, "{shape:?}: the hub got the request");
+        seen[before..].iter().flat_map(items).collect()
     }
 
     /// The items of every request after the first `skip` ones.
@@ -2779,9 +2987,18 @@ mod tests {
             store.mark_superseded(&m, &n).unwrap();
 
             let lost = lost_push(&store, &stub, &losing, shape);
-            assert_eq!(lost.len(), 1, "{shape:?}: {lost:?}");
+            let requests_before = stub.requests().len();
             assert_eq!(lost[0]["origin_id"], n.as_str());
             assert_eq!(lost[0]["supersedes"], json!([m]));
+            // Where the push went on, the replaced id sent a withdraw of
+            // its own, and that went unanswered too.
+            assert!(lost.len() <= 2, "{shape:?}: {lost:?}");
+            if let Some(own) = lost.get(1) {
+                assert_eq!(
+                    (&own["op"], &own["origin_id"]),
+                    (&json!("withdraw"), &json!(m))
+                );
+            }
             let lost_rev = rev_of(&lost[0]);
             assert_eq!(sent(&store, &n).as_deref(), Some(outbox::MAYBE_HASH));
             assert_ne!(m_hash, outbox::MAYBE_HASH);
@@ -2795,7 +3012,7 @@ mod tests {
             assert!(store.get(&m).unwrap().superseded_by.is_none());
             let report = push(&store);
             assert_eq!(report.result, "ok", "{shape:?}");
-            let now = items_after(&stub, 2);
+            let now = items_after(&stub, requests_before);
             let for_n: Vec<&Value> = now
                 .iter()
                 .filter(|i| i["origin_id"] == n.as_str())
@@ -2831,6 +3048,7 @@ mod tests {
                 store.mark_superseded(&m, &n).unwrap();
                 let lost = lost_push(&store, &stub, &losing, shape);
                 assert_eq!(lost[0]["supersedes"], json!([m]), "{shape:?}");
+                let requests_before = stub.requests().len();
 
                 store.delete_forgetting(&n).unwrap();
                 assert!(store.get(&m).unwrap().superseded_by.is_none());
@@ -2842,7 +3060,7 @@ mod tests {
                 } else {
                     assert_eq!(push(&store).result, "ok");
                 }
-                let now = items_after(&stub, 2);
+                let now = items_after(&stub, requests_before);
                 let kinds: Vec<(&str, &str)> = now
                     .iter()
                     .map(|i| (i["op"].as_str().unwrap(), i["origin_id"].as_str().unwrap()))
@@ -3005,8 +3223,13 @@ mod tests {
         );
     }
 
-    /// Far above any clock value this test can see.
-    const HUB_REV: u64 = 5_000_000_000_000_000;
+    /// The `rev` the stale stub says it has: an hour ahead of this
+    /// machine's clock, as after an upload from a copy of the database
+    /// whose clock ran ahead.
+    fn hub_rev() -> u64 {
+        static REV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *REV.get_or_init(|| state::now_ms() + 3_600_000)
+    }
 
     /// Answers `stale` with the hub's own `rev` to every item whose `rev`
     /// is not above it, and accepts the others.
@@ -3015,7 +3238,7 @@ mod tests {
             let results: Vec<Value> = items(req)
                 .iter()
                 .map(|item| {
-                    if rev_of(item) > HUB_REV {
+                    if rev_of(item) > hub_rev() {
                         let status = if item["op"] == "upsert" {
                             "stored"
                         } else {
@@ -3023,7 +3246,7 @@ mod tests {
                         };
                         json!({"origin_id": item["origin_id"], "status": status, "rev": item["rev"]})
                     } else {
-                        json!({"origin_id": item["origin_id"], "status": "stale", "rev": HUB_REV})
+                        json!({"origin_id": item["origin_id"], "status": "stale", "rev": hub_rev()})
                     }
                 })
                 .collect();
@@ -3061,7 +3284,7 @@ mod tests {
         );
         assert_eq!((report.stale, report.remaining), (3, 3));
         let first = all_items(&stub);
-        assert!(first.iter().all(|i| rev_of(i) < HUB_REV));
+        assert!(first.iter().all(|i| rev_of(i) < hub_rev()));
         // Still pending, behind everything that was there.
         assert!(seq_of(&store, &upserted).unwrap() > seqs[0].max(top));
         assert!(seq_of(&store, forgotten).unwrap() > seqs[1].max(top));
@@ -3072,17 +3295,55 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!(counter >= HUB_REV, "{counter}");
+        assert!(counter >= hub_rev(), "{counter}");
 
         let report = push(&store);
         assert_eq!(report.result, "ok");
         assert_eq!((report.upserted, report.forgotten), (2, 1));
         let second = items_after(&stub, 1);
         assert_eq!(second.len(), 3);
-        assert!(second.iter().all(|i| rev_of(i) > HUB_REV), "{second:?}");
+        assert!(second.iter().all(|i| rev_of(i) > hub_rev()), "{second:?}");
         assert!(held(&store, &upserted) && held(&store, &later));
         assert_eq!(sent(&store, forgotten), None);
         assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// A hub that answers `stale` with a `rev` no device can have drawn
+    /// does not use the counter up: each answer raises it by a bounded
+    /// step, and the push after it still draws.
+    #[test]
+    fn a_stale_answer_with_an_absurd_rev_raises_the_counter_by_a_bounded_step() {
+        let stub = StubServer::start_with(|req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    json!({"origin_id": item["origin_id"], "status": "stale", "rev": u64::MAX})
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        ltm(&store, "never accepted");
+        let counter = || -> u64 {
+            state::get(store.conn(), state::KEY_REV)
+                .unwrap()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let mut last = 0;
+        for round in 1..=3u64 {
+            let report = push(&store);
+            assert_eq!((report.result, report.stale), ("not_accepted", 1));
+            let now = counter();
+            assert!(now > last, "raised");
+            assert!(
+                now < state::now_ms() + (round + 1) * state::RAISE_HEADROOM,
+                "by one bounded step a push: {now}"
+            );
+            last = now;
+        }
+        assert_eq!(all_items(&stub).len(), 3);
     }
 
     // ── a push that achieved nothing ────────────────────────────────────
@@ -3393,12 +3654,12 @@ mod tests {
         let store = hub_store(&stub.url);
         ltm(&store, "pending");
         for token in ["line\nbreak", "bell\u{7}inside", "nul\u{0}inside"] {
-            let mut config = ReinConfig::default();
-            config
-                .secrets
-                .insert(HUB_TOKEN_SECRET.to_string(), token.to_string());
+            let unusable = Settings {
+                token: TokenSource::Fixed(Some(token.to_string())),
+                ..settings()
+            };
             let report =
-                run_push_with(&store, &config, PushOptions::default(), settings()).unwrap();
+                run_push_with(&store, &config(), PushOptions::default(), unusable).unwrap();
             assert_eq!(report.result, "unauthorized", "{token:?}");
         }
         assert!(stub.requests().is_empty());

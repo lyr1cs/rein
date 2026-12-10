@@ -3949,7 +3949,15 @@ fn format_judge_calibration_surface(
 /// is not loopback, another database than the enabled one, or a last push
 /// that did not end `ok`. Names the hub by nothing at all.
 fn check_hub_sync(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
-    let diagnosis = match crate::hub::admin::diagnose(store, config) {
+    check_hub_sync_with(store, config, &crate::hub::push::TokenSource::Config)
+}
+
+fn check_hub_sync_with(
+    store: &crate::store::SqliteStore,
+    config: &ReinConfig,
+    token: &crate::hub::push::TokenSource,
+) -> DoctorCheck {
+    let diagnosis = match crate::hub::admin::diagnose_with(store, config, token) {
         Ok(diagnosis) => diagnosis,
         // The error text can quote the database path.
         Err(_) => {
@@ -4192,15 +4200,15 @@ mod tests {
 
     fn hub_check(setup: impl FnOnce(&crate::store::SqliteStore), token: bool) -> DoctorCheck {
         let tempdir = tempfile::tempdir().unwrap();
-        let mut config = temp_config(&tempdir);
-        if token {
-            config
-                .secrets
-                .insert("REIN_HUB_TOKEN".into(), "hubtok-TESTVALUE-0000-3f2a".into());
-        }
+        let config = temp_config(&tempdir);
+        // Pinned: a `REIN_HUB_TOKEN` in the environment of the test run
+        // must not decide whether the token counts as missing.
+        let token = crate::hub::push::TokenSource::Fixed(
+            token.then(|| "hubtok-TESTVALUE-0000-3f2a".to_string()),
+        );
         let store = config.open_store().unwrap();
         setup(&store);
-        check_hub_sync(&store, &config)
+        check_hub_sync_with(&store, &config, &token)
     }
 
     fn hub_enable(store: &crate::store::SqliteStore, url: &str, allow_http: bool) {

@@ -6,8 +6,7 @@
 //! hub by host only, and the token is only ever reported as set or missing.
 
 use crate::config::ReinConfig;
-use crate::hub::outbox::Resolution;
-use crate::hub::push::{self, PushOptions, PushReport, Settings, HUB_TOKEN_SECRET};
+use crate::hub::push::{self, PushOptions, PushReport, Settings, TokenSource};
 use crate::hub::{client, outbox, state};
 use crate::store::SqliteStore;
 use crate::types::error::{ReinError, ReinResult};
@@ -28,13 +27,15 @@ pub struct EnableOptions {
     pub reset: bool,
 }
 
-/// What `--reset` dropped: removals that were waiting to be sent to the
-/// hub enabled before.
+/// What `--reset` dropped: removals the hub enabled before will not hear
+/// about. Each is an id that hub holds or may hold and whose memory is gone
+/// or no longer live on this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dropped {
+    /// Those the user forgot.
     pub forgets: usize,
-    /// Withdrawals, including those a successor's upsert would have
-    /// carried in its `supersedes`.
+    /// The others: deleted, replaced or deprecated, including those a
+    /// successor's upsert would have carried in its `supersedes`.
     pub withdraws: usize,
 }
 
@@ -77,13 +78,22 @@ old hub are dropped)";
 /// host, port or base path, `enable` refuses ([`CHOOSE_MOVED_OR_RESET`])
 /// unless the caller chose: `moved` keeps `hub_sent` and the outbox;
 /// `reset` empties both in the same transaction before the marking, so
-/// everything is uploaded again, and reports how many pending removals for
-/// the old hub that drops. `reset` with an unchanged endpoint is allowed.
+/// everything is uploaded again, and reports how many removals the old hub
+/// will not hear about ([`Dropped`]). `reset` with an unchanged endpoint is allowed.
 /// The `rev` counter goes on in every case.
 pub fn enable(
     store: &SqliteStore,
     config: &ReinConfig,
     opts: &EnableOptions,
+) -> ReinResult<EnableOutcome> {
+    enable_with(store, config, opts, &TokenSource::Config)
+}
+
+pub(crate) fn enable_with(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    opts: &EnableOptions,
+    token: &TokenSource,
 ) -> ReinResult<EnableOutcome> {
     if opts.moved && opts.reset {
         return Err(ReinError::Config(
@@ -151,7 +161,7 @@ pub fn enable(
             // Another hub holds nothing from this device: what is recorded
             // about the old one, and what was waiting to be sent to it,
             // would keep unchanged memories from ever reaching the new one.
-            let dropped = pending_removals(store)?;
+            let dropped = unsent_removals(store)?;
             conn.execute("DELETE FROM hub_sent", [])?;
             conn.execute("DELETE FROM hub_outbox", [])?;
             Some(dropped)
@@ -173,28 +183,34 @@ pub fn enable(
         host,
         pending: outbox::pending_count(store)?,
         push_after_gc: opts.push_after_gc,
-        token_missing: config.secret(HUB_TOKEN_SECRET).is_none(),
+        token_missing: token.token(config).is_none(),
         reset,
         moved: changed && opts.moved,
     })
 }
 
-/// The removals the outbox would send right now: forgets, and withdrawals
-/// including the entries deferred to a successor's `supersedes`. Reads
-/// only. An entry that cannot be resolved counts as neither.
-fn pending_removals(store: &SqliteStore) -> ReinResult<Dropped> {
-    let mut dropped = Dropped {
-        forgets: 0,
-        withdraws: 0,
-    };
-    for p in outbox::pending(store, usize::MAX)? {
-        match outbox::resolve(store, &p, false) {
-            Ok(Resolution::Forget { .. }) => dropped.forgets += 1,
-            Ok(Resolution::Withdraw { .. } | Resolution::Defer) => dropped.withdraws += 1,
-            _ => {}
-        }
-    }
-    Ok(dropped)
+/// The removals the hub will never hear about once `hub_sent` is emptied:
+/// every id the hub holds or may hold whose memory is gone or no longer
+/// live, split by whether its outbox entry is flagged forgotten. Counted
+/// from `hub_sent` and `memories`, not from the outbox: while hub sync is
+/// disabled the triggers mark nothing, so a delete made then has no outbox
+/// row. Reads only.
+fn unsent_removals(store: &SqliteStore) -> ReinResult<Dropped> {
+    let (forgets, all): (i64, i64) = store.conn().query_row(
+        "SELECT COALESCE(SUM(COALESCE(o.forgotten, 0) != 0), 0), COUNT(*)
+           FROM hub_sent s
+           LEFT JOIN memories m ON m.id = s.memory_id
+           LEFT JOIN hub_outbox o ON o.memory_id = s.memory_id
+          WHERE s.content_hash <> ''
+            AND (m.id IS NULL OR m.superseded_by IS NOT NULL OR m.status = 'deprecated')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let count = |n: i64| usize::try_from(n).unwrap_or(0);
+    Ok(Dropped {
+        forgets: count(forgets),
+        withdraws: count(all - forgets),
+    })
 }
 
 impl EnableOutcome {
@@ -277,13 +293,21 @@ fn parsed_hub_url(store: &SqliteStore) -> ReinResult<Option<reqwest::Url>> {
 }
 
 pub fn status(store: &SqliteStore, config: &ReinConfig) -> ReinResult<HubStatus> {
+    status_with(store, config, &TokenSource::Config)
+}
+
+pub(crate) fn status_with(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    token: &TokenSource,
+) -> ReinResult<HubStatus> {
     let conn = store.conn();
     Ok(HubStatus {
         enabled: state::is_enabled(conn),
         hub_host: parsed_hub_url(store)?
             .and_then(|url| url.host_str().map(str::to_string))
             .filter(|host| !host.is_empty()),
-        token_present: config.secret(HUB_TOKEN_SECRET).is_some(),
+        token_present: token.token(config).is_some(),
         push_after_gc: state::get(conn, state::KEY_PUSH_AFTER_GC)?.as_deref() == Some("1"),
         pending: outbox::pending_count(store)?,
         held: count(
@@ -338,7 +362,15 @@ pub struct HubDiagnosis {
 }
 
 pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<HubDiagnosis> {
-    let status = status(store, config)?;
+    diagnose_with(store, config, &TokenSource::Config)
+}
+
+pub(crate) fn diagnose_with(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    token: &TokenSource,
+) -> ReinResult<HubDiagnosis> {
+    let status = status_with(store, config, token)?;
     let mut warnings = Vec::new();
     if status.enabled {
         if !status.token_present {
@@ -529,12 +561,39 @@ mod tests {
 
     const TOKEN: &str = "test-hub-token-3f2a";
 
+    use crate::hub::push::HUB_TOKEN_SECRET;
+
     fn with_token() -> ReinConfig {
         let mut config = ReinConfig::default();
         config
             .secrets
             .insert(HUB_TOKEN_SECRET.to_string(), TOKEN.to_string());
         config
+    }
+
+    /// The token exactly as the test's config holds it, and nothing from
+    /// the environment of the test run: a `REIN_HUB_TOKEN` exported in a
+    /// developer's shell changes no result here.
+    fn pinned(config: &ReinConfig) -> TokenSource {
+        TokenSource::Fixed(config.secrets.get(HUB_TOKEN_SECRET).cloned())
+    }
+
+    // These stand in for the functions of the same names in every test
+    // below, with the token pinned.
+    fn enable(
+        store: &SqliteStore,
+        config: &ReinConfig,
+        opts: &EnableOptions,
+    ) -> ReinResult<EnableOutcome> {
+        enable_with(store, config, opts, &pinned(config))
+    }
+
+    fn status(store: &SqliteStore, config: &ReinConfig) -> ReinResult<HubStatus> {
+        status_with(store, config, &pinned(config))
+    }
+
+    fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<HubDiagnosis> {
+        diagnose_with(store, config, &pinned(config))
     }
 
     fn opts(url: &str) -> EnableOptions {
@@ -564,6 +623,7 @@ mod tests {
     fn test_settings() -> Settings {
         Settings {
             transport: Transport::for_test(),
+            token: TokenSource::Fixed(Some(TOKEN.to_string())),
             ..Settings::default()
         }
     }
@@ -1072,6 +1132,53 @@ mod tests {
                 withdraws: 0
             })
         );
+    }
+
+    /// While hub sync is disabled the triggers mark nothing, so the outbox
+    /// does not know about a delete made then. What the old hub is left
+    /// with is counted from what it holds, not from what is queued.
+    #[test]
+    fn reset_counts_what_was_removed_while_hub_sync_was_disabled() {
+        let hub_a = accepting_stub();
+        let store = SqliteStore::in_memory().unwrap();
+        enable(&store, &with_token(), &opts(&hub_a.url)).unwrap();
+        let kept = ltm(&store, "kept");
+        let deleted = ltm(&store, "deleted while disabled");
+        let forgotten = ltm(&store, "forgotten while disabled");
+        let superseded = ltm(&store, "superseded while disabled");
+        let deprecated = ltm(&store, "deprecated while disabled");
+        let never_sent = {
+            assert_eq!(push_ok(&store).upserted, 5);
+            disable(&store).unwrap();
+            ltm(&store, "written and deleted while disabled")
+        };
+        store.delete(&never_sent).unwrap();
+        store.delete(&deleted).unwrap();
+        store.delete_forgetting(&forgotten).unwrap();
+        store.mark_superseded(&superseded, &kept).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET status = 'deprecated' WHERE id = ?1",
+                rusqlite::params![deprecated],
+            )
+            .unwrap();
+        assert!(
+            outbox::pending_entry(&store, &deleted).unwrap().is_none(),
+            "the outbox knows nothing of the delete"
+        );
+
+        let outcome = enable(&store, &with_token(), &reset("https://other.example")).unwrap();
+        assert_eq!(
+            outcome.reset,
+            Some(Dropped {
+                forgets: 1,
+                // Deleted, superseded and deprecated.
+                withdraws: 3,
+            })
+        );
+        let text = outcome.render();
+        assert!(text.contains("1 forgets and 3 withdrawals"), "{text}");
     }
 
     #[test]

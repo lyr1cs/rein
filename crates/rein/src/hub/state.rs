@@ -80,9 +80,17 @@ pub fn is_enabled_database(store: &SqliteStore) -> ReinResult<bool> {
     })
 }
 
-/// The largest value [`raise_rev`] stores. It leaves room for more draws
-/// than a device can make before the counter's 18-digit limit.
-pub const MAX_RAISED_REV: u64 = 100_000_000_000_000_000;
+/// The largest value the `rev` counter is ever stored with: 18 digits, the
+/// most the guards below read, and well inside a signed 64-bit integer.
+pub const REV_CEILING: u64 = 999_999_999_999_999_999;
+
+/// How far above the larger of the stored counter and the clock a `rev`
+/// reported by a hub is believed: 2^40, about 35 years of milliseconds.
+pub const RAISE_HEADROOM: u64 = 1 << 40;
+
+/// Neither [`raise_rev`] nor the clock takes the counter above this. The
+/// distance to [`REV_CEILING`] is left for the draws themselves, one each.
+pub const RAISE_LIMIT: u64 = REV_CEILING - RAISE_HEADROOM;
 
 /// Milliseconds since the Unix epoch; 0 when the clock is before it.
 pub fn now_ms() -> u64 {
@@ -90,6 +98,11 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// `value` as a statement parameter, at most `limit`.
+fn bounded(value: u64, limit: u64) -> i64 {
+    i64::try_from(value.min(limit)).unwrap_or(i64::MAX)
 }
 
 /// The next value of the `rev` counter, by the system clock: see
@@ -100,30 +113,39 @@ pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
 
 /// The next value of the `rev` counter: the larger of the stored value plus
 /// one and `now_ms`. The stored value plus one keeps it strictly increasing
-/// whatever the clock does; the clock keeps a database restored from a
-/// backup above every value the original went on to use after the backup was
-/// taken (as long as that original did not draw more than one `rev` per
-/// millisecond since). The counter never resets and does not depend on the
+/// whatever the clock does. The clock keeps a database restored from a
+/// backup above every value the original went on to use after the backup
+/// was taken, but only while the original's counter tracked the clock: not
+/// when it drew more than one `rev` per millisecond since, and not after a
+/// `stale` answer ([`raise_rev`]) or a clock that stepped back left it
+/// ahead of the clock. The counter never resets and does not depend on the
 /// outbox.
 ///
 /// One statement, so it is atomic on its own in autocommit mode and simply
 /// part of the caller's transaction or savepoint otherwise. It does not
 /// assume the row exists. A stored value that is not a plain decimal number
-/// is left as it is and reported as an error: restarting from the clock
-/// could fall below what the hub has already applied.
+/// of at most 18 digits is left as it is and reported as an error:
+/// restarting from the clock could fall below what the hub has already
+/// applied.
+///
+/// The value never gets a nineteenth digit, so a draw cannot fail for the
+/// length of what an earlier draw or raise stored: the clock counts up to
+/// [`RAISE_LIMIT`] at most, and the result stops at [`REV_CEILING`]. A
+/// counter at that ceiling (2^40 draws above anything a hub or the clock
+/// can put it at) returns the ceiling again; the hub answers a repeated
+/// `rev` with `stale`, so that end is visible, not silent.
 pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
-    // Within the 18 digits the guard below accepts, and at least 1.
-    let now = i64::try_from(now_ms.clamp(1, MAX_RAISED_REV)).unwrap_or(1);
+    let now = bounded(now_ms.max(1), RAISE_LIMIT);
     let next: Option<String> = conn
         .query_row(
             "INSERT INTO hub_state (key, value) VALUES (?1, CAST(?2 AS TEXT))
              ON CONFLICT(key) DO UPDATE
-                SET value = CAST(MAX(CAST(hub_state.value AS INTEGER) + 1, ?2) AS TEXT)
+                SET value = CAST(MIN(MAX(CAST(hub_state.value AS INTEGER) + 1, ?2), ?3) AS TEXT)
               WHERE hub_state.value <> ''
                 AND hub_state.value NOT GLOB '*[^0-9]*'
                 AND length(hub_state.value) <= 18
              RETURNING value",
-            rusqlite::params![KEY_REV, now],
+            rusqlite::params![KEY_REV, now, bounded(REV_CEILING, REV_CEILING)],
             |row| row.get(0),
         )
         .optional()?;
@@ -131,21 +153,40 @@ pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
         .ok_or_else(|| ReinError::Config("hub rev counter is not a number".into()))
 }
 
-/// Raises the `rev` counter to at least `at_least` (the `rev` a hub said it
-/// already has), so the next draw is above it. Never lowers it. A value
-/// above [`MAX_RAISED_REV`] is taken as that limit: no device draws such a
-/// `rev`, and storing it would use up the counter. A counter that cannot be
-/// read is left alone; the next draw reports it.
+/// Raises the `rev` counter towards `at_least` (the `rev` a hub said it
+/// already has), by the system clock: see [`raise_rev_at`].
 pub fn raise_rev(conn: &Connection, at_least: u64) -> ReinResult<()> {
-    let floor = i64::try_from(at_least.min(MAX_RAISED_REV)).unwrap_or(0);
+    raise_rev_at(conn, at_least, now_ms())
+}
+
+/// Raises the `rev` counter to at least `at_least`, so the next draw is
+/// above it. Never lowers it.
+///
+/// What a hub reports is believed only as far as this device could have
+/// got itself: up to [`RAISE_HEADROOM`] above the larger of the stored
+/// counter and `now_ms`, and never above [`RAISE_LIMIT`]. A larger value
+/// raises the counter to that bound and no further, so one answer cannot
+/// use the counter up; a hub whose `rev` for an id really is further ahead
+/// is reached by the following pushes, one bounded step each. A counter
+/// that cannot be read is left alone; the next draw reports it.
+pub fn raise_rev_at(conn: &Connection, at_least: u64, now_ms: u64) -> ReinResult<()> {
     conn.execute(
-        "INSERT INTO hub_state (key, value) VALUES (?1, CAST(?2 AS TEXT))
+        "INSERT INTO hub_state (key, value) VALUES (?1, CAST(MIN(?2, ?3 + ?4, ?5) AS TEXT))
          ON CONFLICT(key) DO UPDATE
-            SET value = CAST(MAX(CAST(hub_state.value AS INTEGER), ?2) AS TEXT)
+            SET value = CAST(MAX(CAST(hub_state.value AS INTEGER),
+                                 MIN(?2,
+                                     MAX(CAST(hub_state.value AS INTEGER), ?3) + ?4,
+                                     ?5)) AS TEXT)
           WHERE hub_state.value <> ''
             AND hub_state.value NOT GLOB '*[^0-9]*'
             AND length(hub_state.value) <= 18",
-        rusqlite::params![KEY_REV, floor],
+        rusqlite::params![
+            KEY_REV,
+            bounded(at_least, REV_CEILING),
+            bounded(now_ms, RAISE_LIMIT),
+            bounded(RAISE_HEADROOM, RAISE_HEADROOM),
+            bounded(RAISE_LIMIT, RAISE_LIMIT),
+        ],
     )?;
     Ok(())
 }
@@ -332,6 +373,47 @@ mod tests {
         assert_eq!(get(conn, KEY_REV).unwrap().as_deref(), Some("4"));
     }
 
+    /// Two connections to one database file draw at the same time, one
+    /// with a statement of its own per draw, one inside a transaction per
+    /// draw as a push does: no value is handed out twice, and each
+    /// connection sees its own values rise.
+    #[test]
+    fn two_connections_drawing_at_once_never_get_the_same_rev() {
+        const DRAWS: usize = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memories.db");
+        drop(SqliteStore::new(&path, "test-model", 3072).unwrap());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = [false, true]
+            .into_iter()
+            .map(|in_transaction| {
+                let path = path.clone();
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let conn = crate::store::pool::open_conn(&path).unwrap();
+                    start.wait();
+                    (0..DRAWS)
+                        .map(|_| {
+                            if in_transaction {
+                                crate::hub::outbox::in_transaction(&conn, || next_rev(&conn))
+                            } else {
+                                next_rev(&conn)
+                            }
+                            .unwrap()
+                        })
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+        let drawn: Vec<Vec<u64>> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        for own in &drawn {
+            assert_eq!(own.len(), DRAWS);
+            assert!(own.windows(2).all(|pair| pair[0] < pair[1]), "rising");
+        }
+        let all: std::collections::BTreeSet<u64> = drawn.iter().flatten().copied().collect();
+        assert_eq!(all.len(), 2 * DRAWS, "every value was drawn once");
+    }
+
     #[test]
     fn next_rev_joins_the_callers_transaction() {
         let store = SqliteStore::in_memory().unwrap();
@@ -409,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn raise_rev_only_raises_and_is_bounded() {
+    fn raise_rev_only_raises_and_leaves_an_unreadable_counter_alone() {
         let store = SqliteStore::in_memory().unwrap();
         let conn = store.conn();
         raise_rev(conn, 10_000).unwrap();
@@ -417,17 +499,83 @@ mod tests {
         assert_eq!(next_rev_at(conn, 0).unwrap(), 10_001);
         raise_rev(conn, 7).unwrap();
         assert_eq!(get(conn, KEY_REV).unwrap().as_deref(), Some("10001"));
-        // A hub cannot use the counter up.
-        raise_rev(conn, u64::MAX).unwrap();
-        assert_eq!(
-            get(conn, KEY_REV).unwrap(),
-            Some(MAX_RAISED_REV.to_string())
-        );
-        assert_eq!(next_rev_at(conn, 0).unwrap(), MAX_RAISED_REV + 1);
-        assert_eq!(next_rev(conn).unwrap(), MAX_RAISED_REV + 2);
         // A counter that cannot be read is left alone.
         set(conn, KEY_REV, "abc").unwrap();
         raise_rev(conn, 5).unwrap();
         assert_eq!(get(conn, KEY_REV).unwrap().as_deref(), Some("abc"));
+    }
+
+    fn stored_rev(conn: &Connection) -> u64 {
+        get(conn, KEY_REV).unwrap().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn a_hostile_stale_rev_raises_the_counter_by_a_bounded_step_only() {
+        const NOW: u64 = 1_800_000_000_000;
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        // No counter yet: bounded by the clock.
+        raise_rev_at(conn, u64::MAX, NOW).unwrap();
+        assert_eq!(stored_rev(conn), NOW + RAISE_HEADROOM);
+        // A counter behind the clock: still bounded by the clock.
+        set(conn, KEY_REV, "5").unwrap();
+        raise_rev_at(conn, u64::MAX, NOW).unwrap();
+        assert_eq!(stored_rev(conn), NOW + RAISE_HEADROOM);
+        // A counter ahead of the clock: bounded by itself.
+        raise_rev_at(conn, u64::MAX, NOW).unwrap();
+        assert_eq!(stored_rev(conn), NOW + 2 * RAISE_HEADROOM);
+        assert_eq!(
+            next_rev_at(conn, NOW).unwrap(),
+            NOW + 2 * RAISE_HEADROOM + 1
+        );
+
+        // However often it is repeated, the counter stays one the parser
+        // reads, and a draw never fails for its length.
+        set(conn, KEY_REV, &(RAISE_LIMIT - 5).to_string()).unwrap();
+        for _ in 0..3 {
+            raise_rev_at(conn, u64::MAX, NOW).unwrap();
+            assert_eq!(stored_rev(conn), RAISE_LIMIT);
+        }
+        assert_eq!(next_rev_at(conn, NOW).unwrap(), RAISE_LIMIT + 1);
+        assert_eq!(next_rev_at(conn, u64::MAX).unwrap(), RAISE_LIMIT + 2);
+        raise_rev_at(conn, u64::MAX, u64::MAX).unwrap();
+        assert_eq!(stored_rev(conn), RAISE_LIMIT + 2, "never lowered");
+
+        // The very end of the counter: no error, and no nineteenth digit.
+        set(conn, KEY_REV, &(REV_CEILING - 1).to_string()).unwrap();
+        assert_eq!(next_rev_at(conn, NOW).unwrap(), REV_CEILING);
+        assert_eq!(next_rev_at(conn, NOW).unwrap(), REV_CEILING);
+        raise_rev_at(conn, u64::MAX, NOW).unwrap();
+        assert_eq!(get(conn, KEY_REV).unwrap().unwrap().len(), 18);
+        assert!(next_rev(conn).is_ok());
+    }
+
+    #[test]
+    fn an_honest_hub_slightly_ahead_raises_the_counter_to_its_rev() {
+        const NOW: u64 = 1_800_000_000_000;
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        assert_eq!(next_rev_at(conn, NOW).unwrap(), NOW);
+        // Another copy of this database drew ahead of this one's clock.
+        raise_rev_at(conn, NOW + 90_000, NOW + 1).unwrap();
+        assert_eq!(stored_rev(conn), NOW + 90_000);
+        assert_eq!(next_rev_at(conn, NOW + 2).unwrap(), NOW + 90_001);
+        // Exactly at the bound, and one past it.
+        raise_rev_at(conn, NOW + 90_001 + RAISE_HEADROOM, NOW).unwrap();
+        assert_eq!(stored_rev(conn), NOW + 90_001 + RAISE_HEADROOM);
+        let at = stored_rev(conn);
+        raise_rev_at(conn, at + RAISE_HEADROOM + 1, NOW).unwrap();
+        assert_eq!(stored_rev(conn), at + RAISE_HEADROOM);
+    }
+
+    #[test]
+    fn a_counter_above_ten_to_the_seventeen_still_follows_the_hub() {
+        const HIGH: u64 = 500_000_000_000_000_000;
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        set(conn, KEY_REV, &HIGH.to_string()).unwrap();
+        raise_rev_at(conn, HIGH + 10, 1_800_000_000_000).unwrap();
+        assert_eq!(stored_rev(conn), HIGH + 10);
+        assert_eq!(next_rev_at(conn, 1_800_000_000_000).unwrap(), HIGH + 11);
     }
 }
