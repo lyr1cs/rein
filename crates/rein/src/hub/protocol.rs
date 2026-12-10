@@ -11,7 +11,7 @@ pub struct PushRequest {
     pub items: Vec<PushItem>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushResponse {
     pub protocol: u32,
     pub results: Vec<PushResult>,
@@ -56,7 +56,7 @@ pub struct WireContributor {
     pub last_seen: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushResult {
     pub origin_id: String,
     pub status: PushStatus,
@@ -76,7 +76,7 @@ pub struct PushResult {
     pub not_removed: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum PushStatus {
     Stored,
@@ -86,7 +86,7 @@ pub enum PushStatus {
     Rejected,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum RejectReason {
     TooLarge,

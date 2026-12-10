@@ -2800,7 +2800,7 @@ impl SqliteStore {
         }
     }
 
-    fn mark_tantivy_dirty(&self) {
+    pub(super) fn mark_tantivy_dirty(&self) {
         if self.db_path.to_str() == Some(":memory:") {
             return;
         }
@@ -3109,6 +3109,58 @@ impl SqliteStore {
                     tracing::warn!(
                         "HNSW delete skipped for {id} (lock unavailable); marking dirty"
                     );
+                    crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
+                }
+            }
+        }
+    }
+
+    /// [`Self::update_tantivy`] and [`Self::remove_from_tantivy`] for
+    /// several memories through one writer and one commit, with the same
+    /// rule while a rebuild runs (mark dirty, write nothing). A failure
+    /// marks the index dirty; the log line carries no id.
+    pub(super) fn write_many_to_tantivy(
+        &self,
+        upserts: &[super::tantivy_fts::IndexedDoc<'_>],
+        deletes: &[&str],
+    ) {
+        if upserts.is_empty() && deletes.is_empty() {
+            return;
+        }
+        if matches!(
+            crate::search::warmup::tantivy_rebuild_state(&self.db_path),
+            crate::search::warmup::TantivyRebuildState::Running
+        ) {
+            self.mark_tantivy_dirty();
+            return;
+        }
+        self.with_tantivy(|t| {
+            if let Err(error) = t.write_many(upserts, deletes) {
+                tracing::debug!(error = %error, "tantivy batch write failed");
+                tracing::warn!("tantivy batch write failed; index marked dirty");
+                self.mark_tantivy_dirty();
+            }
+        });
+    }
+
+    /// [`Self::remove_from_hnsw`] for several ids under one lock: the index
+    /// is opened and saved once. Does nothing for an empty list.
+    pub(super) fn remove_many_from_hnsw(&self, ids: &[&str]) {
+        if ids.is_empty() {
+            return;
+        }
+        let removed = self.with_hnsw_lock(self.dims, |index| {
+            ids.iter().try_for_each(|id| index.delete(id))
+        });
+        match removed {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                tracing::warn!("HNSW delete failed: {error}");
+                crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
+            }
+            None => {
+                if self.db_path.to_str() != Some(":memory:") {
+                    tracing::warn!("HNSW delete skipped (lock unavailable); marking dirty");
                     crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
                 }
             }

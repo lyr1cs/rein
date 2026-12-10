@@ -33,6 +33,16 @@ const BATCH_WRITER_HEAP_PER_THREAD_BYTES: usize = 16_000_000;
 /// Indexing threads for bulk loads (tantivy's own default cap).
 const BATCH_WRITER_MAX_THREADS: usize = 8;
 
+/// One document for [`TantivyFts::write_many`]; `keywords` is the stored
+/// JSON array text, as for [`TantivyFts::insert`].
+pub struct IndexedDoc<'a> {
+    pub id: &'a str,
+    pub topic: &'a str,
+    pub summary: &'a str,
+    pub content: &'a str,
+    pub keywords: &'a str,
+}
+
 /// Bulk-load handle returned by [`TantivyFts::batch`]. Every `insert` goes
 /// through one shared writer; nothing is durable until [`Self::commit`].
 pub struct TantivyBatch<'a> {
@@ -396,6 +406,45 @@ impl TantivyFts {
         }
 
         Ok(results)
+    }
+
+    /// Indexes `upserts` (each replacing the document with its id) and
+    /// takes out `deletes`, through one writer and one commit. As for
+    /// [`Self::insert`], a writer locked by another process marks the index
+    /// dirty and is not an error. Does nothing for two empty lists.
+    pub fn write_many(
+        &self,
+        upserts: &[IndexedDoc<'_>],
+        deletes: &[&str],
+    ) -> Result<(), tantivy::TantivyError> {
+        if upserts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        let mut writer: IndexWriter = match self.index.writer(SINGLE_WRITER_HEAP_BYTES) {
+            Ok(w) => w,
+            Err(tantivy::TantivyError::LockFailure(..)) => {
+                self.mark_dirty();
+                tracing::debug!("tantivy writer locked by another process, marking index dirty");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        for id in deletes {
+            writer.delete_term(tantivy::Term::from_field_text(self.id_field, id));
+        }
+        for doc in upserts {
+            writer.delete_term(tantivy::Term::from_field_text(self.id_field, doc.id));
+            writer.add_document(doc!(
+                self.id_field => doc.id,
+                self.topic_field => doc.topic,
+                self.topic_exact_field => doc.topic,
+                self.summary_field => doc.summary,
+                self.content_field => doc.content,
+                self.keywords_field => doc.keywords,
+            ))?;
+        }
+        writer.commit()?;
+        writer.wait_merging_threads()
     }
 
     /// Delete a document by memory ID.

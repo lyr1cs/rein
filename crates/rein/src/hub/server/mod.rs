@@ -12,11 +12,19 @@
 //! plain functions over a store and a config; printing is left to the
 //! callers.
 //! [`derive`] computes the one memory a group of identical uploads stands
-//! for, without touching the store.
+//! for, without touching the store. [`ingest`] applies what a device
+//! pushed: the upload records and, in the same transaction, the derived
+//! memories.
+//!
+//! On a hub every ordinary write of a memory refuses
+//! ([`refuse_memory_write`], asked by `SqliteStore::guard_memory_write`);
+//! `store/derived.rs`, called by [`ingest`] only, is the one path that
+//! writes them.
 
 pub mod derive;
 #[cfg(test)]
 mod guard_tests;
+pub mod ingest;
 
 use crate::config::ReinConfig;
 use crate::hub::{outbox, state};

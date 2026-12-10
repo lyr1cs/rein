@@ -249,6 +249,44 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Makes `rows` the whole provenance of `memory_id`: the rows it had
+    /// are deleted and these are written as given, with their own
+    /// `first_seen` and `last_seen`. Nothing is normalised or collapsed
+    /// (unlike [`Self::record_provenance`]): the caller hands in rows that
+    /// are already keyed by `(agent, project, origin)`, each key once. One
+    /// transaction: the caller's when one is open, its own otherwise.
+    ///
+    /// The hub's replace path (`store/derived.rs`) is the one caller; the
+    /// set it writes is the one derived from a group's upload records.
+    pub(crate) fn replace_provenance(
+        &self,
+        memory_id: &str,
+        rows: &[ProvenanceRow],
+    ) -> ReinResult<()> {
+        crate::hub::outbox::in_transaction(&self.conn, || {
+            self.conn.execute(
+                "DELETE FROM memory_provenance WHERE memory_id = ?1",
+                rusqlite::params![memory_id],
+            )?;
+            let mut insert = self.conn.prepare_cached(
+                "INSERT INTO memory_provenance
+                     (memory_id, agent, project, origin, first_seen, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for row in rows {
+                insert.execute(rusqlite::params![
+                    memory_id,
+                    row.agent,
+                    row.project,
+                    row.origin,
+                    row.first_seen,
+                    row.last_seen
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
     /// Rows for exactly this memory id, ordered by `first_seen`, then agent,
     /// project and origin.
     pub(crate) fn provenance_for(&self, memory_id: &str) -> ReinResult<Vec<ProvenanceRow>> {
@@ -480,6 +518,42 @@ mod tests {
             updated_at: Utc::now(),
             last_accessed: Utc::now(),
         }
+    }
+
+    /// The hub's replace path: the rows become exactly the given set, with
+    /// the given times and labels as they are, and other memories keep
+    /// theirs.
+    #[test]
+    fn replace_makes_the_given_rows_the_whole_provenance() {
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .record_provenance_at("m1", &who(Some("codex"), Some("old")), T1)
+            .unwrap();
+        store
+            .record_provenance_at("m2", &who(Some("codex"), Some("other")), T1)
+            .unwrap();
+        // Not collapsed, not re-stamped, and a row without agent and
+        // project is kept: the caller's set is written as it is.
+        let rows = vec![row("", "", T2, T2), row("Codex-CLI:run-7", "app", T1, T2)];
+        store.replace_provenance("m1", &rows).unwrap();
+        assert_eq!(store.provenance_for("m1").unwrap(), {
+            let mut expected = rows.clone();
+            expected.reverse();
+            expected
+        });
+        assert_eq!(
+            store.provenance_for("m2").unwrap(),
+            vec![row("codex", "other", T1, T1)]
+        );
+        store.replace_provenance("m1", &[]).unwrap();
+        assert!(store.provenance_for("m1").unwrap().is_empty());
+        assert!(store.conn().is_autocommit());
+
+        // A row that cannot be written leaves the old set in place.
+        store.replace_provenance("m1", &rows).unwrap();
+        let twice = vec![row("a", "p", T1, T1), row("a", "p", T2, T2)];
+        assert!(store.replace_provenance("m1", &twice).is_err());
+        assert_eq!(store.provenance_for("m1").unwrap().len(), 2);
     }
 
     #[test]

@@ -1,0 +1,1849 @@
+use super::*;
+use crate::hub::server::ROLE_SERVER;
+use crate::hub::state;
+use crate::types::traits::MemoryStore;
+use crate::types::MemoryStatus;
+
+const A: &str = "device-a";
+const B: &str = "device-b";
+const T1: &str = "2026-03-02T10:00:00+00:00";
+const T2: &str = "2026-03-03T10:00:00+00:00";
+
+fn add_devices(store: &SqliteStore) {
+    for (n, device) in [A, B].iter().enumerate() {
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_devices (device_id, name, token_hash, created_at)
+                 VALUES (?1, ?2, ?3, 't')",
+                rusqlite::params![device, format!("name-{n}"), format!("hash-{n}")],
+            )
+            .unwrap();
+    }
+}
+
+/// An in-memory hub with two devices.
+fn hub() -> SqliteStore {
+    let store = SqliteStore::in_memory().unwrap();
+    state::set(store.conn(), state::KEY_ROLE, ROLE_SERVER).unwrap();
+    add_devices(&store);
+    store
+}
+
+/// A hub on a file, for what `:memory:` cannot show: side indexes and a
+/// second connection.
+fn file_hub(dir: &tempfile::TempDir) -> SqliteStore {
+    let store = open(dir);
+    state::set(store.conn(), state::KEY_ROLE, ROLE_SERVER).unwrap();
+    add_devices(&store);
+    store
+}
+
+fn open(dir: &tempfile::TempDir) -> SqliteStore {
+    SqliteStore::new(&dir.path().join("hub.db"), "test-model", 8).unwrap()
+}
+
+fn config() -> ReinConfig {
+    ReinConfig::default()
+}
+
+fn contributor(agent: &str, project: &str) -> WireContributor {
+    WireContributor {
+        agent: agent.into(),
+        project: project.into(),
+        origin: "hook".into(),
+        first_seen: T1.into(),
+        last_seen: T1.into(),
+    }
+}
+
+fn upsert(origin_id: &str, rev: u64, content: &str) -> PushItem {
+    PushItem::Upsert {
+        origin_id: origin_id.into(),
+        rev,
+        content_hash: "not looked at".into(),
+        supersedes: vec![],
+        topic: "Deploy Notes".into(),
+        summary: "VPN first".into(),
+        content: content.into(),
+        keywords: vec!["vpn".into()],
+        importance: "medium".into(),
+        layer: "STM".into(),
+        source: "hook".into(),
+        created_at: T1.into(),
+        updated_at: T1.into(),
+        contributors: vec![contributor("codex", "app")],
+    }
+}
+
+/// `item` with one of its upsert fields changed.
+fn with(mut item: PushItem, change: impl FnOnce(&mut UpsertFields<'_>)) -> PushItem {
+    if let PushItem::Upsert {
+        supersedes,
+        topic,
+        summary,
+        keywords,
+        importance,
+        layer,
+        source,
+        created_at,
+        updated_at,
+        contributors,
+        ..
+    } = &mut item
+    {
+        change(&mut UpsertFields {
+            supersedes,
+            topic,
+            summary,
+            keywords,
+            importance,
+            layer,
+            source,
+            created_at,
+            updated_at,
+            contributors,
+        });
+    }
+    item
+}
+
+struct UpsertFields<'a> {
+    supersedes: &'a mut Vec<String>,
+    topic: &'a mut String,
+    summary: &'a mut String,
+    keywords: &'a mut Vec<String>,
+    importance: &'a mut String,
+    layer: &'a mut String,
+    source: &'a mut String,
+    created_at: &'a mut String,
+    updated_at: &'a mut String,
+    contributors: &'a mut Vec<WireContributor>,
+}
+
+fn superseding(origin_id: &str, rev: u64, content: &str, replaced: &[&str]) -> PushItem {
+    with(upsert(origin_id, rev, content), |f| {
+        *f.supersedes = replaced.iter().map(|id| id.to_string()).collect()
+    })
+}
+
+fn withdraw(origin_id: &str, rev: u64) -> PushItem {
+    PushItem::Withdraw {
+        origin_id: origin_id.into(),
+        rev,
+    }
+}
+
+fn forget(origin_id: &str, rev: u64) -> PushItem {
+    PushItem::Forget {
+        origin_id: origin_id.into(),
+        rev,
+    }
+}
+
+fn apply(store: &SqliteStore, device: &str, item: &PushItem) -> PushResult {
+    apply_item(store, &config(), device, item)
+        .expect("the item is applied")
+        .result
+}
+
+/// Applies and checks the status and the echoed `rev`.
+fn expect(store: &SqliteStore, device: &str, item: &PushItem, status: PushStatus) -> PushResult {
+    let result = apply(store, device, item);
+    let sent = match item {
+        PushItem::Upsert { rev, .. }
+        | PushItem::Withdraw { rev, .. }
+        | PushItem::Forget { rev, .. } => *rev,
+    };
+    assert_eq!(result.status, status, "{result:?}");
+    if status != PushStatus::Stale {
+        assert_eq!(
+            result.rev,
+            Some(sent),
+            "an answer echoes the rev it answers"
+        );
+    }
+    assert_eq!(result.reason.is_some(), status == PushStatus::Rejected);
+    result
+}
+
+fn stale(store: &SqliteStore, device: &str, item: &PushItem, recorded: u64) {
+    let result = expect(store, device, item, PushStatus::Stale);
+    assert_eq!(result.rev, Some(recorded), "stale carries the recorded rev");
+    assert!(result.not_removed.is_empty());
+}
+
+fn rows(store: &SqliteStore, sql: &str) -> Vec<String> {
+    store
+        .conn()
+        .prepare(sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+/// Every row the ingest can write, as text (times of writing left out).
+fn snapshot(store: &SqliteStore) -> Vec<String> {
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT 'u|' || device_id || '|' || origin_id || '|' || rev || '|' || state || '|'
+                || quote(group_key) || '|' || quote(topic) || '|' || quote(summary) || '|'
+                || quote(content) || '|' || quote(keywords) || '|' || quote(importance) || '|'
+                || quote(source) || '|' || quote(created_at) || '|' || quote(updated_at)
+           FROM hub_uploads ORDER BY device_id, origin_id",
+        "SELECT 'c|' || device_id || '|' || origin_id || '|' || agent || '|' || project || '|'
+                || origin || '|' || first_seen || '|' || last_seen
+           FROM hub_upload_contributors ORDER BY 1",
+        "SELECT 'g|' || group_key || '|' || memory_id FROM hub_groups ORDER BY 1",
+        "SELECT 'a|' || device_id || '|' || quote(origin_id) || '|' || action || '|' || rev
+           FROM hub_audit ORDER BY seq",
+        "SELECT 'm|' || id || '|' || layer || '|' || topic || '|' || summary || '|' || content
+                || '|' || keywords || '|' || importance || '|' || source || '|' || status || '|'
+                || created_at || '|' || updated_at || '|' || access_count
+           FROM memories ORDER BY id",
+        "SELECT 'e|' || canonical_id || '|' || content FROM memory_evidence ORDER BY 1",
+        "SELECT 'p|' || memory_id || '|' || agent || '|' || project || '|' || origin || '|'
+                || first_seen || '|' || last_seen
+           FROM memory_provenance ORDER BY 1",
+    ] {
+        out.extend(rows(store, sql));
+    }
+    out
+}
+
+struct UploadState {
+    rev: i64,
+    state: String,
+    has_text: bool,
+}
+
+fn upload(store: &SqliteStore, device: &str, origin_id: &str) -> Option<UploadState> {
+    store
+        .conn()
+        .query_row(
+            "SELECT rev, state,
+                    group_key IS NOT NULL OR topic IS NOT NULL OR summary IS NOT NULL
+                    OR content IS NOT NULL OR keywords IS NOT NULL OR importance IS NOT NULL
+                    OR source IS NOT NULL OR created_at IS NOT NULL OR updated_at IS NOT NULL
+               FROM hub_uploads WHERE device_id = ?1 AND origin_id = ?2",
+            [device, origin_id],
+            |row| {
+                Ok(UploadState {
+                    rev: row.get(0)?,
+                    state: row.get(1)?,
+                    has_text: row.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .unwrap()
+}
+
+/// `(rev, state)` of an upload row; a removed row is checked to hold no
+/// text and no contributors.
+fn upload_is(store: &SqliteStore, device: &str, origin_id: &str) -> (i64, String) {
+    let row = upload(store, device, origin_id).expect("an upload row");
+    let contributors: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM hub_upload_contributors WHERE device_id = ?1 AND origin_id = ?2",
+            [device, origin_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if row.state != "held" {
+        assert!(!row.has_text, "a removed upload keeps no text column");
+        assert_eq!(contributors, 0, "a removed upload keeps no contributor");
+    } else {
+        assert!(row.has_text);
+    }
+    (row.rev, row.state)
+}
+
+fn memory_ids(store: &SqliteStore) -> Vec<String> {
+    rows(store, "SELECT id FROM memories ORDER BY id")
+}
+
+/// The one memory of the hub.
+fn only_memory(store: &SqliteStore) -> crate::types::Memory {
+    let ids = memory_ids(store);
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    store.get(&ids[0]).unwrap()
+}
+
+fn provenance(store: &SqliteStore, id: &str) -> Vec<(String, String)> {
+    store
+        .provenance_for(id)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.agent, row.project))
+        .collect()
+}
+
+fn audit_rows(store: &SqliteStore) -> Vec<String> {
+    rows(
+        store,
+        "SELECT device_id || '|' || origin_id || '|' || action || '|' || rev
+           FROM hub_audit ORDER BY seq",
+    )
+}
+
+fn clean(store: &SqliteStore) {
+    let report = verify(store).unwrap();
+    assert!(report.is_clean(), "{report:?}");
+}
+
+// ── upsert ─────────────────────────────────────────────────────────────
+
+#[test]
+fn a_first_upsert_is_stored_and_derives_one_memory() {
+    let store = hub();
+    let item = with(upsert("o1", 3, "  The deploy needs the VPN.\n"), |f| {
+        *f.created_at = "2026-03-02T12:00:00+02:00".into();
+    });
+    let result = expect(&store, A, &item, PushStatus::Stored);
+    assert!(result.not_removed.is_empty());
+    assert_eq!(upload_is(&store, A, "o1"), (3, "held".into()));
+
+    let memory = only_memory(&store);
+    assert_eq!(memory.content, "The deploy needs the VPN.", "trimmed");
+    assert_eq!(
+        memory.topic,
+        crate::ops::normalize_topic_name("Deploy Notes")
+    );
+    assert_eq!(memory.summary, "VPN first");
+    assert_eq!(memory.keywords, ["vpn"]);
+    assert_eq!(
+        memory.layer,
+        crate::types::MemoryLayer::LTM,
+        "whatever the item said"
+    );
+    assert_eq!(memory.source, Source::Hook);
+    assert_eq!(memory.status, MemoryStatus::Active);
+    assert_eq!(memory.created_at.to_rfc3339(), T1, "the upload's instant");
+    assert_eq!(
+        provenance(&store, &memory.id),
+        [("codex".into(), "app".into())]
+    );
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT group_key || '|' || memory_id FROM hub_groups"
+        ),
+        [format!(
+            "{}|{}",
+            derive::group_key("The deploy needs the VPN."),
+            memory.id
+        )]
+    );
+    assert_eq!(
+        rows(&store, "SELECT content FROM memory_evidence"),
+        ["The deploy needs the VPN."]
+    );
+    // Times are stored in one spelling.
+    assert_eq!(
+        rows(&store, "SELECT created_at FROM hub_uploads"),
+        [T1.to_string()]
+    );
+    clean(&store);
+}
+
+#[test]
+fn an_upsert_at_or_below_the_recorded_rev_is_stale_and_changes_nothing() {
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("o1", 5, "first text"),
+        PushStatus::Stored,
+    );
+    let before = snapshot(&store);
+    stale(&store, A, &upsert("o1", 5, "other text"), 5);
+    stale(&store, A, &upsert("o1", 4, "other text"), 5);
+    stale(&store, A, &withdraw("o1", 5), 5);
+    stale(&store, A, &forget("o1", 1), 5);
+    assert_eq!(snapshot(&store), before);
+    // The rev is per device: another device's first item is not stale.
+    expect(
+        &store,
+        B,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+}
+
+#[test]
+fn an_identical_item_replayed_is_stale_and_nothing_changes() {
+    let store = hub();
+    let items = [
+        superseding("o2", 4, "second text", &["o1"]),
+        withdraw("o3", 5),
+        forget("o4", 6),
+    ];
+    expect(
+        &store,
+        A,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+    for item in &items {
+        apply(&store, A, item);
+    }
+    let before = snapshot(&store);
+    for (item, recorded) in items.iter().zip([4, 5, 6]) {
+        stale(&store, A, item, recorded);
+    }
+    assert_eq!(snapshot(&store), before);
+}
+
+#[test]
+fn the_same_fields_at_a_higher_rev_are_unchanged_and_the_rev_advances() {
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+    let memory_before = rows(&store, "SELECT id || updated_at FROM memories");
+    // The same instants in another spelling are the same fields.
+    let again = with(upsert("o1", 2, "first text"), |f| {
+        *f.created_at = "2026-03-02T10:00:00Z".into();
+        *f.updated_at = "2026-03-02T11:00:00+01:00".into();
+        *f.layer = "LTM".into();
+    });
+    let outcome = apply_item(&store, &config(), A, &again).unwrap();
+    assert_eq!(outcome.result.status, PushStatus::Unchanged);
+    assert_eq!(outcome.result.rev, Some(2));
+    assert!(outcome.changed.is_empty());
+    assert_eq!(upload_is(&store, A, "o1"), (2, "held".into()));
+    assert_eq!(
+        rows(&store, "SELECT id || updated_at FROM memories"),
+        memory_before,
+        "the derived row was left alone"
+    );
+
+    // Any stored field that differs makes it `stored`.
+    let changes: [fn(&mut UpsertFields<'_>); 7] = [
+        |f| *f.topic = "Other".into(),
+        |f| *f.summary = "other".into(),
+        |f| f.keywords.push("k".into()),
+        |f| *f.importance = "high".into(),
+        |f| *f.source = "manual".into(),
+        |f| *f.updated_at = T2.into(),
+        |f| f.contributors.push(contributor("claude-code", "app")),
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        let store = hub();
+        expect(
+            &store,
+            A,
+            &upsert("o1", 1, "first text"),
+            PushStatus::Stored,
+        );
+        let item = with(upsert("o1", 2, "first text"), change);
+        expect(&store, A, &item, PushStatus::Stored);
+        assert_eq!(upload_is(&store, A, "o1").0, 2, "change {n}");
+        clean(&store);
+    }
+}
+
+#[test]
+fn an_unchanged_upsert_still_applies_its_supersedes() {
+    let store = hub();
+    expect(&store, A, &upsert("old", 1, "old text"), PushStatus::Stored);
+    expect(
+        &store,
+        A,
+        &upsert("kept", 9, "kept text"),
+        PushStatus::Stored,
+    );
+    expect(&store, A, &upsert("new", 2, "new text"), PushStatus::Stored);
+    let result = expect(
+        &store,
+        A,
+        &superseding("new", 3, "new text", &["old", "kept"]),
+        PushStatus::Unchanged,
+    );
+    assert_eq!(result.not_removed, ["kept"]);
+    assert_eq!(upload_is(&store, A, "old"), (3, "withdrawn".into()));
+    assert_eq!(upload_is(&store, A, "kept"), (9, "held".into()));
+    assert_eq!(memory_ids(&store).len(), 2);
+    clean(&store);
+}
+
+// ── withdraw and forget ────────────────────────────────────────────────
+
+#[test]
+fn a_withdraw_removes_the_text_the_contributors_and_the_memory() {
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+    let result = expect(&store, A, &withdraw("o1", 2), PushStatus::Removed);
+    assert!(result.not_removed.is_empty());
+    assert_eq!(upload_is(&store, A, "o1"), (2, "withdrawn".into()));
+    assert!(memory_ids(&store).is_empty());
+    assert!(rows(&store, "SELECT group_key FROM hub_groups").is_empty());
+    assert!(rows(&store, "SELECT content FROM memory_evidence").is_empty());
+    assert!(rows(&store, "SELECT agent FROM memory_provenance").is_empty());
+    assert!(audit_rows(&store).is_empty(), "a withdraw is not audited");
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT removed_at FROM hub_uploads WHERE removed_at IS NOT NULL"
+        )
+        .len(),
+        1
+    );
+    // A second withdraw at a higher rev only moves the rev.
+    expect(&store, A, &withdraw("o1", 3), PushStatus::Removed);
+    assert_eq!(upload_is(&store, A, "o1"), (3, "withdrawn".into()));
+    clean(&store);
+}
+
+#[test]
+fn a_withdraw_of_an_unknown_id_leaves_a_tombstone_that_makes_a_late_upsert_stale() {
+    let store = hub();
+    expect(&store, A, &withdraw("o1", 5), PushStatus::Removed);
+    assert_eq!(upload_is(&store, A, "o1"), (5, "withdrawn".into()));
+    assert!(memory_ids(&store).is_empty());
+    // Reordered delivery: the upsert the withdraw was meant for arrives late.
+    stale(&store, A, &upsert("o1", 3, "late text"), 5);
+    assert!(memory_ids(&store).is_empty());
+    // The device holds it live again at a later rev.
+    expect(
+        &store,
+        A,
+        &upsert("o1", 6, "live again"),
+        PushStatus::Stored,
+    );
+    assert_eq!(upload_is(&store, A, "o1"), (6, "held".into()));
+    assert_eq!(only_memory(&store).content, "live again");
+    assert!(audit_rows(&store).is_empty());
+    clean(&store);
+}
+
+#[test]
+fn a_forget_removes_like_a_withdraw_and_is_audited() {
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+    expect(&store, A, &forget("o1", 2), PushStatus::Removed);
+    assert_eq!(upload_is(&store, A, "o1"), (2, "forgotten".into()));
+    assert!(memory_ids(&store).is_empty());
+    assert_eq!(audit_rows(&store), ["device-a|o1|forget|2"]);
+
+    // Of an id the hub never saw: a tombstone, audited.
+    expect(&store, A, &forget("o2", 3), PushStatus::Removed);
+    assert_eq!(upload_is(&store, A, "o2"), (3, "forgotten".into()));
+    assert_eq!(audit_rows(&store).len(), 2);
+
+    // A forget upgrades a withdrawn upload.
+    expect(&store, A, &withdraw("o3", 4), PushStatus::Removed);
+    expect(&store, A, &forget("o3", 5), PushStatus::Removed);
+    assert_eq!(upload_is(&store, A, "o3"), (5, "forgotten".into()));
+    assert_eq!(audit_rows(&store).last().unwrap(), "device-a|o3|forget|5");
+
+    // A withdraw never changes `forgotten`; its rev still counts.
+    expect(&store, A, &withdraw("o3", 6), PushStatus::Removed);
+    assert_eq!(upload_is(&store, A, "o3"), (6, "forgotten".into()));
+    assert_eq!(
+        audit_rows(&store).len(),
+        3,
+        "the withdraw wrote no audit row"
+    );
+    // No audit row holds text.
+    assert!(rows(
+        &store,
+        "SELECT sql FROM sqlite_master WHERE name = 'hub_audit' AND sql LIKE '%content%'"
+    )
+    .is_empty());
+    clean(&store);
+}
+
+#[test]
+fn an_upsert_over_a_removed_upload_is_applied_by_the_rev_rule() {
+    let store = hub();
+    // Over `withdrawn`: applied, not audited.
+    expect(
+        &store,
+        A,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+    expect(&store, A, &withdraw("o1", 2), PushStatus::Removed);
+    stale(&store, A, &upsert("o1", 2, "first text"), 2);
+    expect(
+        &store,
+        A,
+        &upsert("o1", 3, "first text"),
+        PushStatus::Stored,
+    );
+    assert_eq!(upload_is(&store, A, "o1"), (3, "held".into()));
+    assert!(audit_rows(&store).is_empty());
+
+    // Over `forgotten`: applied, with an audit row of its own.
+    expect(&store, A, &forget("o1", 4), PushStatus::Removed);
+    stale(&store, A, &upsert("o1", 4, "first text"), 4);
+    expect(
+        &store,
+        A,
+        &upsert("o1", 5, "first text"),
+        PushStatus::Stored,
+    );
+    assert_eq!(upload_is(&store, A, "o1"), (5, "held".into()));
+    assert_eq!(
+        audit_rows(&store),
+        [
+            "device-a|o1|forget|4",
+            "device-a|o1|reupload_after_forget|5"
+        ]
+    );
+    assert_eq!(only_memory(&store).content, "first text");
+    clean(&store);
+}
+
+// ── supersedes ─────────────────────────────────────────────────────────
+
+#[test]
+fn supersedes_removes_what_is_held_below_the_rev_and_names_what_it_keeps() {
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("lower", 2, "lower text"),
+        PushStatus::Stored,
+    );
+    expect(
+        &store,
+        A,
+        &upsert("equal", 7, "equal text"),
+        PushStatus::Stored,
+    );
+    expect(
+        &store,
+        A,
+        &upsert("higher", 9, "higher text"),
+        PushStatus::Stored,
+    );
+    expect(
+        &store,
+        A,
+        &withdraw("withdrawn-low", 3),
+        PushStatus::Removed,
+    );
+    expect(
+        &store,
+        A,
+        &withdraw("withdrawn-high", 20),
+        PushStatus::Removed,
+    );
+    expect(&store, A, &forget("forgotten", 4), PushStatus::Removed);
+    // Another device's upload under one of the listed ids is not this
+    // device's to remove.
+    expect(
+        &store,
+        B,
+        &upsert("lower", 1, "b's text"),
+        PushStatus::Stored,
+    );
+    let audits = audit_rows(&store).len();
+
+    let item = superseding(
+        "new",
+        7,
+        "new text",
+        &[
+            "lower",
+            "equal",
+            "higher",
+            "withdrawn-low",
+            "withdrawn-high",
+            "forgotten",
+            "unknown",
+            "new",
+            "lower",
+        ],
+    );
+    let result = expect(&store, A, &item, PushStatus::Stored);
+    assert_eq!(result.not_removed, ["equal", "higher"]);
+
+    // Held and below the rev: withdrawn at the carrying rev, text gone.
+    assert_eq!(upload_is(&store, A, "lower"), (7, "withdrawn".into()));
+    // Held at or above it: kept as it was.
+    assert_eq!(upload_is(&store, A, "equal"), (7, "held".into()));
+    assert_eq!(upload_is(&store, A, "higher"), (9, "held".into()));
+    // Not held: only the rev is raised, and only upwards.
+    assert_eq!(
+        upload_is(&store, A, "withdrawn-low"),
+        (7, "withdrawn".into())
+    );
+    assert_eq!(
+        upload_is(&store, A, "withdrawn-high"),
+        (20, "withdrawn".into())
+    );
+    assert_eq!(upload_is(&store, A, "forgotten"), (7, "forgotten".into()));
+    // Unknown: nothing is recorded.
+    assert!(upload(&store, A, "unknown").is_none());
+    // Its own id in the list is ignored.
+    assert_eq!(upload_is(&store, A, "new"), (7, "held".into()));
+    assert_eq!(upload_is(&store, B, "lower"), (1, "held".into()));
+    assert_eq!(
+        audit_rows(&store).len(),
+        audits,
+        "a supersede is not audited"
+    );
+
+    let contents = rows(&store, "SELECT content FROM memories ORDER BY content");
+    assert_eq!(
+        contents,
+        ["b's text", "equal text", "higher text", "new text"]
+    );
+    // The raised rev holds: a late upsert of a removed id is stale.
+    stale(&store, A, &upsert("withdrawn-low", 6, "late"), 7);
+    stale(&store, A, &upsert("lower", 7, "late"), 7);
+    clean(&store);
+}
+
+/// Reordered delivery of a replacement: the successor arrives first and
+/// names an id the hub has not seen, then the replaced id's own upsert
+/// arrives late. Rule R6 records nothing for an unknown id, so the late
+/// upsert is applied. This pins what the rule gives.
+#[test]
+fn a_successor_before_the_late_upsert_of_the_id_it_replaces() {
+    let store = hub();
+    let result = expect(
+        &store,
+        A,
+        &superseding("new", 7, "new text", &["old"]),
+        PushStatus::Stored,
+    );
+    assert!(result.not_removed.is_empty());
+    assert!(upload(&store, A, "old").is_none());
+    expect(&store, A, &upsert("old", 4, "old text"), PushStatus::Stored);
+    assert_eq!(upload_is(&store, A, "old"), (4, "held".into()));
+    assert_eq!(memory_ids(&store).len(), 2);
+    clean(&store);
+
+    // When the hub did hold the replaced id, the late upsert is stale.
+    let store = hub();
+    expect(&store, A, &upsert("old", 2, "old text"), PushStatus::Stored);
+    expect(
+        &store,
+        A,
+        &superseding("new", 7, "new text", &["old"]),
+        PushStatus::Stored,
+    );
+    stale(&store, A, &upsert("old", 4, "old text again"), 7);
+    assert_eq!(only_memory(&store).content, "new text");
+    clean(&store);
+}
+
+// ── groups ─────────────────────────────────────────────────────────────
+
+#[test]
+fn two_devices_with_the_same_text_share_one_memory_until_both_withdraw() {
+    let store = hub();
+    let from_a = with(upsert("a1", 1, "The deploy needs the VPN."), |f| {
+        *f.keywords = vec!["vpn".into(), "deploy".into()];
+    });
+    let from_b = with(upsert("b1", 1, " The deploy needs the VPN.  "), |f| {
+        *f.contributors = vec![contributor("claude-code", "site")];
+        *f.created_at = T2.into();
+        *f.keywords = vec!["access".into()];
+        *f.importance = "high".into();
+    });
+    expect(&store, A, &from_a, PushStatus::Stored);
+    let id = only_memory(&store).id;
+    expect(&store, B, &from_b, PushStatus::Stored);
+
+    let memory = only_memory(&store);
+    assert_eq!(memory.id, id, "the group's memory id is drawn once");
+    assert_eq!(rows(&store, "SELECT group_key FROM hub_groups").len(), 1);
+    assert_eq!(memory.keywords, ["access", "deploy", "vpn"]);
+    assert_eq!(memory.importance, Importance::High);
+    let mut who = provenance(&store, &id);
+    who.sort();
+    assert_eq!(
+        who,
+        [
+            ("claude-code".to_string(), "site".to_string()),
+            ("codex".to_string(), "app".to_string())
+        ]
+    );
+    assert_eq!(rows(&store, "SELECT content FROM memory_evidence").len(), 1);
+    clean(&store);
+
+    // Another row refers to the shared memory.
+    expect(
+        &store,
+        A,
+        &upsert("a2", 2, "An unrelated fact."),
+        PushStatus::Stored,
+    );
+    store
+        .conn()
+        .execute(
+            "UPDATE memories SET related_ids = json_array(?1) WHERE id != ?1",
+            [&id],
+        )
+        .unwrap();
+
+    // One device withdraws: the memory stays, attributed to the other.
+    expect(&store, A, &withdraw("a1", 3), PushStatus::Removed);
+    let memory = store.get(&id).expect("the memory stays");
+    assert_eq!(memory.keywords, ["access"]);
+    assert_eq!(memory.created_at.to_rfc3339(), T2);
+    assert_eq!(
+        provenance(&store, &id),
+        [("claude-code".to_string(), "site".to_string())]
+    );
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT related_ids FROM memories WHERE related_ids != '[]'"
+        )
+        .len(),
+        1,
+        "a replacement keeps the references to the id"
+    );
+    clean(&store);
+
+    // Both withdrew: memory and group are gone, the reference is cleaned.
+    expect(&store, B, &forget("b1", 2), PushStatus::Removed);
+    assert!(store.get(&id).is_err());
+    assert_eq!(rows(&store, "SELECT group_key FROM hub_groups").len(), 1);
+    assert_eq!(
+        rows(&store, "SELECT related_ids FROM memories"),
+        ["[]".to_string()]
+    );
+    assert!(rows(
+        &store,
+        &format!("SELECT memory_id FROM memory_provenance WHERE memory_id = '{id}'")
+    )
+    .is_empty());
+    clean(&store);
+}
+
+#[test]
+fn an_edit_moves_the_upload_to_another_group() {
+    // Alone in its group: the old group is emptied and its memory removed.
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+    let first = only_memory(&store).id;
+    let outcome = apply_item(&store, &config(), A, &upsert("o1", 2, "second text")).unwrap();
+    assert_eq!(outcome.result.status, PushStatus::Stored);
+    let memory = only_memory(&store);
+    assert_ne!(memory.id, first, "another text is another group");
+    assert_eq!(memory.content, "second text");
+    assert_eq!(rows(&store, "SELECT group_key FROM hub_groups").len(), 1);
+    assert!(outcome.changed.contains(&ChangedMemory {
+        memory_id: first,
+        vector_dropped: true
+    }));
+    assert!(rows(&store, "SELECT content FROM memory_evidence")
+        .iter()
+        .all(|content| content == "second text"));
+    clean(&store);
+
+    // Shared group: it shrinks and stays.
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("a1", 1, "shared text"),
+        PushStatus::Stored,
+    );
+    expect(
+        &store,
+        B,
+        &with(upsert("b1", 1, "shared text"), |f| {
+            *f.contributors = vec![contributor("claude-code", "site")]
+        }),
+        PushStatus::Stored,
+    );
+    let shared = only_memory(&store).id;
+    expect(
+        &store,
+        A,
+        &upsert("a1", 2, "a's own text"),
+        PushStatus::Stored,
+    );
+    assert_eq!(memory_ids(&store).len(), 2);
+    assert_eq!(
+        provenance(&store, &shared),
+        [("claude-code".to_string(), "site".to_string())]
+    );
+    assert_eq!(store.get(&shared).unwrap().content, "shared text");
+    clean(&store);
+
+    // An edit of everything but the text stays in the group, same id.
+    expect(
+        &store,
+        B,
+        &with(upsert("b1", 2, "shared text"), |f| {
+            *f.topic = "Other".into()
+        }),
+        PushStatus::Stored,
+    );
+    assert_eq!(store.get(&shared).unwrap().topic, "other");
+    clean(&store);
+}
+
+// ── validation ─────────────────────────────────────────────────────────
+
+#[test]
+fn an_item_that_fails_validation_is_rejected_and_changes_nothing() {
+    use RejectReason::{Invalid, TooLarge};
+    let big = |n: usize| "x".repeat(n);
+    // Upserts for `o` go out at rev 2, above the rev recorded for it below.
+    let upsert = |origin_id: &str, rev: u64, content: &str| {
+        super::tests::upsert(origin_id, if rev == 1 { 2 } else { rev }, content)
+    };
+    let cases: Vec<(&str, PushItem, RejectReason)> = vec![
+        ("empty origin id", upsert("", 1, "text"), Invalid),
+        ("long origin id", upsert(&big(129), 1, "text"), Invalid),
+        ("rev 0", upsert("o", 0, "text"), Invalid),
+        (
+            "rev over the ceiling",
+            upsert("o", REV_CEILING + 1, "text"),
+            Invalid,
+        ),
+        ("withdraw: empty origin id", withdraw("", 1), Invalid),
+        ("withdraw: rev 0", withdraw("o", 0), Invalid),
+        ("forget: long origin id", forget(&big(129), 1), Invalid),
+        (
+            "forget: rev over the ceiling",
+            forget("o", u64::MAX),
+            Invalid,
+        ),
+        (
+            "unknown importance",
+            with(upsert("o", 1, "text"), |f| *f.importance = "urgent".into()),
+            Invalid,
+        ),
+        (
+            "importance in another spelling",
+            with(upsert("o", 1, "text"), |f| *f.importance = "High".into()),
+            Invalid,
+        ),
+        (
+            "source the memories table does not allow",
+            with(upsert("o", 1, "text"), |f| *f.source = "hub".into()),
+            Invalid,
+        ),
+        ("empty content", upsert("o", 1, ""), Invalid),
+        ("content of whitespace", upsert("o", 1, " \n\t "), Invalid),
+        (
+            "created_at",
+            with(upsert("o", 1, "text"), |f| {
+                *f.created_at = "yesterday".into()
+            }),
+            Invalid,
+        ),
+        (
+            "updated_at",
+            with(upsert("o", 1, "text"), |f| {
+                *f.updated_at = "2026-13-01".into()
+            }),
+            Invalid,
+        ),
+        (
+            "contributor first_seen",
+            with(upsert("o", 1, "text"), |f| {
+                f.contributors[0].first_seen = "".into()
+            }),
+            Invalid,
+        ),
+        (
+            "contributor last_seen",
+            with(upsert("o", 1, "text"), |f| {
+                f.contributors[0].last_seen = "1".into()
+            }),
+            Invalid,
+        ),
+        (
+            "contributor agent",
+            with(upsert("o", 1, "text"), |f| {
+                f.contributors[0].agent = "x".repeat(257)
+            }),
+            Invalid,
+        ),
+        (
+            "contributor project",
+            with(upsert("o", 1, "text"), |f| {
+                f.contributors[0].project = "x".repeat(257)
+            }),
+            Invalid,
+        ),
+        (
+            "contributor origin",
+            with(upsert("o", 1, "text"), |f| {
+                f.contributors[0].origin = "x".repeat(257)
+            }),
+            Invalid,
+        ),
+        ("content", upsert("o", 1, &big(256 * 1024 + 1)), TooLarge),
+        (
+            "topic",
+            with(upsert("o", 1, "text"), |f| *f.topic = "x".repeat(4097)),
+            TooLarge,
+        ),
+        (
+            "summary",
+            with(upsert("o", 1, "text"), |f| *f.summary = "x".repeat(4097)),
+            TooLarge,
+        ),
+        (
+            "keyword",
+            with(upsert("o", 1, "text"), |f| f.keywords.push("x".repeat(257))),
+            TooLarge,
+        ),
+    ];
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &super::tests::upsert("o", 1, "held text"),
+        PushStatus::Stored,
+    );
+    let before = snapshot(&store);
+    for (name, item, reason) in cases {
+        let outcome = apply_item(&store, &config(), A, &item).unwrap();
+        assert_eq!(outcome.result.status, PushStatus::Rejected, "{name}");
+        assert_eq!(outcome.result.reason, Some(reason), "{name}");
+        assert!(outcome.result.not_removed.is_empty(), "{name}");
+        assert!(outcome.changed.is_empty(), "{name}");
+        assert_eq!(snapshot(&store), before, "{name}");
+    }
+
+    // The limits themselves are accepted.
+    let at_the_limits = with(upsert(&big(128), REV_CEILING, &big(256 * 1024)), |f| {
+        *f.topic = "x".repeat(4096);
+        *f.summary = "x".repeat(4096);
+        *f.keywords = vec!["x".repeat(256)];
+        f.contributors[0].agent = "x".repeat(256);
+        f.contributors[0].project = "x".repeat(256);
+        f.contributors[0].origin = "x".repeat(256);
+    });
+    expect(&store, A, &at_the_limits, PushStatus::Stored);
+    for source in ["manual", "hook", "migration", "supermemory", "proxy"] {
+        let item = with(upsert(source, 5, source), |f| *f.source = source.into());
+        expect(&store, A, &item, PushStatus::Stored);
+    }
+    clean(&store);
+}
+
+/// What a device can send at most in one item goes through: the largest
+/// content it holds, and far more contributors, `supersedes` and keywords
+/// than the old count caps allowed.
+#[test]
+fn a_device_maximal_item_is_accepted() {
+    let store = hub();
+    let item = with(upsert("o1", 9, &"x".repeat(100_000)), |f| {
+        *f.contributors = (0..300)
+            .map(|n| contributor(&format!("agent-{n}"), &format!("project-{n}")))
+            .collect();
+        *f.supersedes = (0..2000)
+            .map(|n| format!("01HZZZZZZZZZZZZZZZZZZZ{n:04}"))
+            .collect();
+        *f.keywords = (0..200).map(|n| format!("keyword-{n}")).collect();
+    });
+    assert!(serde_json::to_vec(&item).unwrap().len() < crate::hub::push::MAX_REQUEST_BYTES);
+    let result = expect(&store, A, &item, PushStatus::Stored);
+    assert!(result.not_removed.is_empty());
+    let memory = only_memory(&store);
+    assert_eq!(memory.content.len(), 100_000);
+    assert_eq!(memory.keywords.len(), 200);
+    assert_eq!(store.provenance_for(&memory.id).unwrap().len(), 300);
+    assert_eq!(rows(&store, "SELECT origin_id FROM hub_uploads").len(), 1);
+    clean(&store);
+}
+
+#[test]
+fn contributors_are_stored_as_sent_and_duplicates_within_an_item_are_one() {
+    let store = hub();
+    let item = with(upsert("o1", 1, "first text"), |f| {
+        *f.contributors = vec![
+            WireContributor {
+                first_seen: T2.into(),
+                last_seen: T2.into(),
+                ..contributor("Codex-CLI:run-7", "app")
+            },
+            WireContributor {
+                first_seen: "2026-03-01T10:00:00Z".into(),
+                last_seen: T1.into(),
+                ..contributor("Codex-CLI:run-7", "app")
+            },
+            WireContributor {
+                origin: "something-new".into(),
+                ..contributor("", "")
+            },
+        ];
+    });
+    expect(&store, A, &item, PushStatus::Stored);
+    let memory = only_memory(&store);
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT agent || '|' || project || '|' || origin || '|' || first_seen || '|'
+                    || last_seen FROM memory_provenance ORDER BY 1"
+        ),
+        [
+            format!("Codex-CLI:run-7|app|hook|2026-03-01T10:00:00+00:00|{T2}"),
+            format!("||something-new|{T1}|{T1}"),
+        ],
+        "labels are not collapsed, the times of one key are merged"
+    );
+    // The same set in another order and spelling is unchanged.
+    let again = with(upsert("o1", 2, "first text"), |f| {
+        *f.contributors = vec![
+            WireContributor {
+                origin: "something-new".into(),
+                ..contributor("", "")
+            },
+            WireContributor {
+                first_seen: "2026-03-01T10:00:00+00:00".into(),
+                last_seen: T2.into(),
+                ..contributor("Codex-CLI:run-7", "app")
+            },
+        ];
+    });
+    expect(&store, A, &again, PushStatus::Unchanged);
+    assert_eq!(only_memory(&store).id, memory.id);
+    clean(&store);
+}
+
+// ── the derived row ────────────────────────────────────────────────────
+
+#[test]
+fn a_replaced_row_leaves_no_old_text_in_its_evidence_and_is_never_an_update() {
+    for foreign_keys in ["ON", "OFF"] {
+        replaced_row_leaves_no_old_text(foreign_keys);
+    }
+}
+
+/// With `foreign_keys` off nothing cascades from the deleted row: the
+/// replace path removes the old evidence itself.
+fn replaced_row_leaves_no_old_text(foreign_keys: &str) {
+    let store = hub();
+    store
+        .conn()
+        .execute_batch(&format!("PRAGMA foreign_keys = {foreign_keys}"))
+        .unwrap();
+    expect(
+        &store,
+        A,
+        &upsert("a1", 1, "shared text"),
+        PushStatus::Stored,
+    );
+    let id = only_memory(&store).id;
+    // B's upload was created earlier, so it leads: summary and topic change.
+    let from_b = with(upsert("b1", 1, "shared text"), |f| {
+        *f.created_at = "2026-01-01T00:00:00Z".into();
+        *f.summary = "B's summary".into();
+        *f.topic = "B topic".into();
+    });
+    expect(&store, B, &from_b, PushStatus::Stored);
+    let memory = store.get(&id).unwrap();
+    assert_eq!(memory.summary, "B's summary");
+    assert_eq!(memory.status, MemoryStatus::Active, "replaced, not updated");
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT canonical_id || '|' || memory_id || '|' || source_topic || '|' || summary
+                    || '|' || content FROM memory_evidence"
+        ),
+        [format!("{id}|{id}|b-topic|B's summary|shared text")]
+    );
+    assert_eq!(memory.support_count, 1);
+    assert_eq!(memory.merge_count, 0);
+    // A's summary and topic survive in A's own upload record and nowhere
+    // in what is derived.
+    for sql in [
+        "SELECT CAST(COUNT(*) AS TEXT) FROM memory_evidence
+          WHERE summary LIKE '%VPN first%' OR source_topic LIKE '%deploy-notes%'",
+        "SELECT CAST(COUNT(*) AS TEXT) FROM memories
+          WHERE summary LIKE '%VPN first%' OR topic LIKE '%deploy-notes%'",
+        "SELECT CAST(COUNT(*) AS TEXT) FROM memories_fts WHERE memories_fts MATCH '\"VPN first\"'",
+    ] {
+        assert_eq!(rows(&store, sql), ["0"], "{sql}");
+    }
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT summary FROM hub_uploads WHERE device_id = 'device-a'"
+        ),
+        ["VPN first"]
+    );
+    clean(&store);
+}
+
+fn vector(n: f32) -> Vec<f32> {
+    let mut v = vec![0.0; 8];
+    v[0] = n;
+    v[1] = 1.0;
+    v
+}
+
+fn has_vector(store: &SqliteStore, id: &str) -> bool {
+    crate::store::vec::get_embedding(store.conn(), id)
+        .unwrap()
+        .is_some()
+}
+
+fn in_hnsw(dir: &tempfile::TempDir, id: &str) -> bool {
+    crate::store::hnsw::HnswIndex::open(&dir.path().join("hub"), 8)
+        .unwrap()
+        .contains(id)
+}
+
+fn tantivy_hits(dir: &tempfile::TempDir, query: &str) -> Vec<String> {
+    let index =
+        crate::store::tantivy_fts::TantivyFts::open_existing(&dir.path().join("hub.tantivy"))
+            .unwrap();
+    index
+        .search(query, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn push(store: &SqliteStore, device: &str, items: Vec<PushItem>) -> PushResponse {
+    receive(
+        store,
+        &config(),
+        device,
+        &PushRequest {
+            protocol: HUB_PROTOCOL_VERSION,
+            items,
+        },
+    )
+    .unwrap()
+}
+
+/// R8: a membership change that leaves topic, summary and content as they
+/// were keeps the vector row, the HNSW entry and the access columns; a
+/// change of the lead's topic drops the vector and starts them fresh.
+#[test]
+fn the_vector_survives_a_membership_change_and_goes_when_the_embedded_text_changes() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(&store, A, vec![upsert("a1", 1, "shared text")]);
+    let id = only_memory(&store).id;
+    crate::store::vec::insert_embedding(store.conn(), &id, &vector(0.5)).unwrap();
+    store.update_hnsw_for_vec_dedup(&id, &vector(0.5));
+    store.record_access(&id).unwrap();
+    store
+        .conn()
+        .execute(
+            "UPDATE memories SET strength = 0.25, last_accessed = '2026-04-01T00:00:00+00:00'
+              WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    assert!(in_hnsw(&dir, &id));
+
+    // B joins with a later upload: A still leads, the keywords and the
+    // provenance change, the embedded text does not.
+    let joins = with(upsert("b1", 1, "shared text"), |f| {
+        *f.created_at = T2.into();
+        *f.keywords = vec!["extra".into()];
+        *f.contributors = vec![contributor("claude-code", "site")];
+    });
+    let outcome = apply_request(
+        &store,
+        &config(),
+        B,
+        &PushRequest {
+            protocol: HUB_PROTOCOL_VERSION,
+            items: vec![joins],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        outcome.changed.get(&id),
+        Some(&false),
+        "the vector was kept"
+    );
+    refresh_indexes(&store, &outcome.changed);
+    let memory = store.get(&id).unwrap();
+    assert_eq!(memory.keywords, ["extra", "vpn"], "the row was replaced");
+    assert!(has_vector(&store, &id));
+    assert!(in_hnsw(&dir, &id));
+    assert_eq!(memory.access_count, 1);
+    assert!((memory.strength - 0.25).abs() < 1e-6);
+    assert_eq!(
+        memory.last_accessed.to_rfc3339(),
+        "2026-04-01T00:00:00+00:00"
+    );
+
+    // B leaves again: still the same embedded text.
+    push(&store, B, vec![withdraw("b1", 2)]);
+    assert!(has_vector(&store, &id));
+    assert!(in_hnsw(&dir, &id));
+    assert_eq!(store.get(&id).unwrap().access_count, 1);
+
+    // B returns with an earlier upload and another topic: it leads now.
+    let leads = with(upsert("b1", 3, "shared text"), |f| {
+        *f.created_at = "2026-01-01T00:00:00Z".into();
+        *f.topic = "Other Topic".into();
+    });
+    push(&store, B, vec![leads]);
+    let memory = store.get(&id).unwrap();
+    assert_eq!(memory.topic, "other-topic");
+    assert!(!has_vector(&store, &id), "the vector row was dropped");
+    assert!(!in_hnsw(&dir, &id), "and the HNSW entry with it");
+    assert_eq!(memory.access_count, 0);
+    assert!((memory.strength - 1.0).abs() < 1e-6);
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT needs_vec_dedup FROM memories WHERE needs_vec_dedup != 0"
+        )
+        .len(),
+        0,
+        "hub code never flags a row for the vec_dedup stage"
+    );
+    clean(&store);
+}
+
+/// Tantivy follows what the request left in the database: the new text is
+/// found, the text of a replaced or removed row is not.
+#[test]
+fn tantivy_is_refreshed_once_after_the_request() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    let response = push(
+        &store,
+        A,
+        vec![
+            upsert("o1", 1, "zebra crossing rules"),
+            upsert("o2", 2, "walrus feeding times"),
+        ],
+    );
+    assert_eq!(response.results.len(), 2);
+    let ids = memory_ids(&store);
+    assert_eq!(tantivy_hits(&dir, "zebra").len(), 1);
+    assert_eq!(tantivy_hits(&dir, "walrus").len(), 1);
+
+    // Same group key is impossible after an edit: o1 moves, o2 is removed.
+    push(
+        &store,
+        A,
+        vec![upsert("o1", 3, "giraffe crossing rules"), forget("o2", 4)],
+    );
+    assert!(tantivy_hits(&dir, "zebra").is_empty());
+    assert!(tantivy_hits(&dir, "walrus").is_empty());
+    let hits = tantivy_hits(&dir, "giraffe");
+    assert_eq!(hits, memory_ids(&store));
+    assert!(!ids.contains(&hits[0]));
+
+    // A replacement in place (the summary changes) is indexed again.
+    push(
+        &store,
+        A,
+        vec![with(upsert("o1", 5, "giraffe crossing rules"), |f| {
+            *f.summary = "okapi".into()
+        })],
+    );
+    assert_eq!(tantivy_hits(&dir, "okapi"), hits);
+}
+
+/// A first upload of 500 items and an edit of all of them, on a file
+/// database with its side indexes: each request is answered far inside
+/// the 30 seconds a device waits.
+#[test]
+fn a_request_of_500_items_is_answered_well_inside_the_device_timeout() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    let items = |rev: u64, tail: &str| -> Vec<PushItem> {
+        (0..500u64)
+            .map(|n| {
+                upsert(
+                    &format!("o{n}"),
+                    rev + n,
+                    &format!("fact number {n} {tail}"),
+                )
+            })
+            .collect()
+    };
+    for (rev, tail) in [(1, "walrus"), (1000, "giraffe")] {
+        let started = std::time::Instant::now();
+        let response = push(&store, A, items(rev, tail));
+        let took = started.elapsed();
+        assert_eq!(response.results.len(), 500);
+        assert!(response
+            .results
+            .iter()
+            .all(|result| result.status == PushStatus::Stored));
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{tail}: {took:?}"
+        );
+    }
+    assert_eq!(memory_ids(&store).len(), 500);
+    assert_eq!(tantivy_hits(&dir, "giraffe").len(), 10);
+    assert!(tantivy_hits(&dir, "walrus").is_empty());
+    clean(&store);
+}
+
+/// A failure in the side indexes never fails the answer.
+#[test]
+fn an_unusable_index_directory_does_not_fail_the_answer() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    // A file where the Tantivy directory would be.
+    std::fs::write(dir.path().join("hub.tantivy"), b"not a directory").unwrap();
+    let response = push(&store, A, vec![upsert("o1", 1, "first text")]);
+    assert_eq!(response.results[0].status, PushStatus::Stored);
+    assert_eq!(only_memory(&store).content, "first text");
+}
+
+// ── requests ───────────────────────────────────────────────────────────
+
+fn statuses(response: &PushResponse) -> Vec<(String, PushStatus)> {
+    response
+        .results
+        .iter()
+        .map(|result| (result.origin_id.clone(), result.status))
+        .collect()
+}
+
+#[test]
+fn a_poison_item_is_rejected_and_the_items_after_it_are_applied() {
+    let store = hub();
+    let response = push(
+        &store,
+        A,
+        vec![
+            upsert("before", 1, "before text"),
+            with(upsert("bad-source", 2, "text"), |f| {
+                *f.source = "nowhere".into()
+            }),
+            with(upsert("bad-time", 3, "text"), |f| {
+                *f.created_at = "soon".into()
+            }),
+            withdraw("", 4),
+            upsert("after", 5, "after text"),
+            withdraw("before", 6),
+        ],
+    );
+    assert_eq!(response.protocol, HUB_PROTOCOL_VERSION);
+    assert_eq!(
+        statuses(&response),
+        [
+            ("before".to_string(), PushStatus::Stored),
+            ("bad-source".to_string(), PushStatus::Rejected),
+            ("bad-time".to_string(), PushStatus::Rejected),
+            (String::new(), PushStatus::Rejected),
+            ("after".to_string(), PushStatus::Stored),
+            ("before".to_string(), PushStatus::Removed),
+        ]
+    );
+    assert_eq!(only_memory(&store).content, "after text");
+    assert!(upload(&store, A, "bad-source").is_none());
+    clean(&store);
+}
+
+/// An item whose transaction fails gets no result, leaves nothing behind
+/// (the upload record is rolled back with the memory it could not derive)
+/// and does not stop the items after it.
+#[test]
+fn a_failing_item_gets_no_result_and_rolls_back_as_a_whole() {
+    let store = hub();
+    store
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_one BEFORE INSERT ON memories
+             WHEN new.content = 'cannot be stored'
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+    expect(&store, A, &upsert("old", 1, "old text"), PushStatus::Stored);
+    let outcome = apply_request(
+        &store,
+        &config(),
+        A,
+        &PushRequest {
+            protocol: HUB_PROTOCOL_VERSION,
+            items: vec![
+                upsert("first", 2, "first text"),
+                superseding("failing", 3, "cannot be stored", &["old"]),
+                upsert("last", 4, "last text"),
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        statuses(&outcome.response),
+        [
+            ("first".to_string(), PushStatus::Stored),
+            ("last".to_string(), PushStatus::Stored)
+        ]
+    );
+    assert_eq!(outcome.failed, 1);
+    assert!(
+        upload(&store, A, "failing").is_none(),
+        "the truth was rolled back"
+    );
+    assert_eq!(
+        upload_is(&store, A, "old"),
+        (1, "held".into()),
+        "and so was the removal the item carried"
+    );
+    assert!(store.conn().is_autocommit());
+    assert_eq!(memory_ids(&store).len(), 3);
+    clean(&store);
+
+    // The device sends it again later: nothing was recorded against it.
+    store.conn().execute_batch("DROP TRIGGER fail_one").unwrap();
+    expect(
+        &store,
+        A,
+        &superseding("failing", 3, "cannot be stored", &["old"]),
+        PushStatus::Stored,
+    );
+    clean(&store);
+}
+
+#[test]
+fn a_request_in_another_protocol_or_on_a_database_that_is_no_hub_applies_nothing() {
+    let store = hub();
+    let request = PushRequest {
+        protocol: HUB_PROTOCOL_VERSION + 1,
+        items: vec![upsert("o1", 1, "first text")],
+    };
+    let error = apply_request(&store, &config(), A, &request).unwrap_err();
+    assert_eq!(error.kind(), OpsErrorKind::BadRequest);
+    assert!(error.to_string().contains(UNSUPPORTED_PROTOCOL));
+    assert!(upload(&store, A, "o1").is_none());
+
+    // An ordinary database must not become a hub by being pushed to.
+    let ordinary = SqliteStore::in_memory().unwrap();
+    let request = PushRequest {
+        protocol: HUB_PROTOCOL_VERSION,
+        items: vec![upsert("o1", 1, "first text"), withdraw("o2", 2)],
+    };
+    for error in [
+        apply_request(&ordinary, &config(), A, &request).unwrap_err(),
+        apply_item(&ordinary, &config(), A, &request.items[0]).unwrap_err(),
+        apply_item(&ordinary, &config(), A, &request.items[1]).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains(NOT_A_HUB), "{error}");
+    }
+    assert!(rows(&ordinary, "SELECT origin_id FROM hub_uploads").is_empty());
+    assert!(!crate::hub::server::is_hub(ordinary.conn()).unwrap());
+    ordinary
+        .store(crate::hub::tests::memory(
+            "t",
+            "an ordinary write still works",
+            crate::types::MemoryLayer::LTM,
+        ))
+        .unwrap();
+}
+
+/// The ordinary write paths stay closed on a hub that received uploads:
+/// the replace path is the only one that reaches a derived row.
+#[test]
+fn a_derived_memory_cannot_be_written_through_the_ordinary_paths() {
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+    let mut memory = only_memory(&store);
+    memory.content = "rewritten".into();
+    for error in [
+        store.update(&memory).unwrap_err(),
+        store.delete(&memory.id).unwrap_err(),
+    ] {
+        assert!(crate::hub::server::is_write_refusal(&error), "{error}");
+    }
+    // And the replace path refuses to run outside a transaction.
+    let derived = derive_group(store.conn(), &derive::group_key("first text"))
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .replace_derived_memory(&memory.id, &derived, 0.1, Utc::now())
+        .is_err());
+    assert!(store.remove_derived_memory(&memory.id).is_err());
+    assert_eq!(only_memory(&store).content, "first text");
+}
+
+// ── verify ─────────────────────────────────────────────────────────────
+
+#[test]
+fn verify_reports_every_way_a_memory_can_differ_from_its_uploads() {
+    let store = hub();
+    for (n, text) in ["one", "two", "three", "four"].iter().enumerate() {
+        expect(
+            &store,
+            A,
+            &upsert(text, n as u64 + 1, text),
+            PushStatus::Stored,
+        );
+    }
+    clean(&store);
+    assert_eq!(verify(&store).unwrap().groups, 4);
+    let id_of = |text: &str| -> String {
+        store
+            .conn()
+            .query_row(
+                "SELECT id FROM memories WHERE content = ?1",
+                [text],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let (one, two, three) = (id_of("one"), id_of("two"), id_of("three"));
+    let conn = store.conn();
+    conn.execute(
+        "UPDATE memories SET keywords = '[\"x\"]' WHERE id = ?1",
+        [&one],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+    conn.execute("DELETE FROM memories WHERE id = ?1", [&two])
+        .unwrap();
+    conn.execute("DELETE FROM hub_groups WHERE memory_id = ?1", [&three])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO hub_groups (group_key, memory_id) VALUES ('no-upload', 'no-memory')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE hub_uploads SET created_at = 'damaged' WHERE origin_id = 'four'",
+        [],
+    )
+    .unwrap();
+
+    let report = verify(&store).unwrap();
+    let mut kinds: Vec<(DifferenceKind, Option<String>)> = report
+        .differences
+        .iter()
+        .map(|difference| (difference.kind, difference.memory_id.clone()))
+        .collect();
+    kinds.sort_by_key(|(kind, _)| format!("{kind:?}"));
+    assert_eq!(
+        kinds,
+        [
+            (DifferenceKind::Differs, Some(one)),
+            (DifferenceKind::EmptyGroup, Some("no-memory".to_string())),
+            (DifferenceKind::MissingRow, Some(two)),
+            (DifferenceKind::NoGroupRow, None),
+            (DifferenceKind::Underivable, Some(id_of("four"))),
+        ]
+    );
+    assert_eq!(report.memories_without_group, [three]);
+    assert!(!report.is_clean());
+    assert!(store.conn().is_autocommit());
+
+    // Each derived field and the provenance set are compared.
+    for change in [
+        "UPDATE memories SET topic = 'x'",
+        "UPDATE memories SET summary = 'x'",
+        "UPDATE memories SET content = 'x'",
+        "UPDATE memories SET importance = 'critical'",
+        "UPDATE memories SET source = 'manual'",
+        "UPDATE memories SET layer = 'STM'",
+        "UPDATE memories SET created_at = '2020-01-01T00:00:00+00:00'",
+        "UPDATE memory_provenance SET last_seen = '2030-01-01T00:00:00+00:00'",
+        "UPDATE memory_provenance SET agent = 'someone'",
+        "DELETE FROM memory_provenance",
+    ] {
+        let store = hub();
+        expect(
+            &store,
+            A,
+            &upsert("o1", 1, "first text"),
+            PushStatus::Stored,
+        );
+        store.conn().execute(change, []).unwrap();
+        let report = verify(&store).unwrap();
+        assert_eq!(report.differences.len(), 1, "{change}");
+        assert_eq!(
+            report.differences[0].kind,
+            DifferenceKind::Differs,
+            "{change}"
+        );
+        // The next item that touches the group puts the row right.
+        expect(
+            &store,
+            B,
+            &with(upsert("b1", 1, "first text"), |f| *f.created_at = T2.into()),
+            PushStatus::Stored,
+        );
+        expect(&store, B, &withdraw("b1", 2), PushStatus::Removed);
+        clean(&store);
+    }
+    // What a hub may change is not a difference.
+    let store = hub();
+    expect(
+        &store,
+        A,
+        &upsert("o1", 1, "first text"),
+        PushStatus::Stored,
+    );
+    store
+        .conn()
+        .execute(
+            "UPDATE memories SET strength = 0.1, access_count = 9, tier = 'cold',
+                    last_accessed = '2020-01-01T00:00:00+00:00', needs_vec_dedup = 1",
+            [],
+        )
+        .unwrap();
+    clean(&store);
+}
+
+// ── concurrency ────────────────────────────────────────────────────────
+
+/// Two devices push the same fifty texts at the same time, each over its
+/// own connection. Every item is answered, and afterwards every group's
+/// memory is what its two uploads derive to.
+#[test]
+fn two_connections_pushing_the_same_texts_leave_every_group_derived() {
+    let dir = tempfile::TempDir::new().unwrap();
+    drop(file_hub(&dir));
+    let path = dir.path().join("hub.db");
+    let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let threads: Vec<_> = [A, B]
+        .into_iter()
+        .map(|device| {
+            let path = path.clone();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let store = SqliteStore::new(&path, "test-model", 8).unwrap();
+                start.wait();
+                let mut stored = 0;
+                // Five requests of ten, so the two interleave.
+                for batch in 0..5u64 {
+                    let items = (0..10u64)
+                        .map(|n| {
+                            let n = batch * 10 + n;
+                            with(
+                                upsert(&format!("{device}-{n}"), n + 1, &format!("fact {n}")),
+                                |f| {
+                                    *f.contributors = vec![contributor(device, "app")];
+                                    *f.keywords = vec![device.to_string()];
+                                },
+                            )
+                        })
+                        .collect();
+                    let response = push(&store, device, items);
+                    stored += response
+                        .results
+                        .iter()
+                        .filter(|result| result.status == PushStatus::Stored)
+                        .count();
+                }
+                stored
+            })
+        })
+        .collect();
+    for thread in threads {
+        assert_eq!(thread.join().unwrap(), 50, "every item was answered");
+    }
+
+    let store = open(&dir);
+    let report = verify(&store).unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(report.groups, 50);
+    assert_eq!(memory_ids(&store).len(), 50);
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT memory_id FROM memory_provenance GROUP BY memory_id HAVING COUNT(*) = 2"
+        )
+        .len(),
+        50,
+        "each memory is attributed to both devices"
+    );
+    assert_eq!(
+        rows(&store, "SELECT content FROM memory_evidence").len(),
+        50
+    );
+}
+
+/// While a group holds an upload, a reader on another connection never
+/// finds its memory missing, however often the row is replaced.
+#[test]
+fn a_reader_never_sees_a_group_without_its_memory() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    for n in 0..5u64 {
+        expect(
+            &store,
+            A,
+            &upsert(&format!("a{n}"), n + 1, &format!("fact {n}")),
+            PushStatus::Stored,
+        );
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let stop = stop.clone();
+        let path = dir.path().join("hub.db");
+        std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let mut looks = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let (groups, orphaned, unattributed): (i64, i64, i64) = conn
+                    .query_row(
+                        "SELECT COUNT(*),
+                                SUM(NOT EXISTS (SELECT 1 FROM memories m
+                                                 WHERE m.id = g.memory_id)),
+                                SUM(NOT EXISTS (SELECT 1 FROM memory_provenance p
+                                                 WHERE p.memory_id = g.memory_id))
+                           FROM hub_groups g",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                assert_eq!(groups, 5);
+                assert_eq!(orphaned, 0, "a group's memory was missing");
+                assert_eq!(unattributed, 0, "a memory had no provenance");
+                looks += 1;
+            }
+            looks
+        })
+    };
+    // B joins and leaves every group, over and over: each is a replacement.
+    for round in 0..40u64 {
+        for n in 0..5u64 {
+            let origin = format!("b{n}");
+            let rev = round * 10 + 1;
+            let joins = with(upsert(&origin, rev, &format!("fact {n}")), |f| {
+                *f.contributors = vec![contributor("claude-code", "site")];
+                *f.keywords = vec![format!("round-{round}")];
+            });
+            expect(&store, B, &joins, PushStatus::Stored);
+            expect(&store, B, &withdraw(&origin, rev + 1), PushStatus::Removed);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(reader.join().unwrap() > 0);
+    clean(&store);
+}

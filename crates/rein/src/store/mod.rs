@@ -2,6 +2,7 @@ pub mod a12_calibration;
 pub mod adaptive;
 pub mod ars_parameter_policy;
 pub(crate) mod dedup_calibration;
+pub(crate) mod derived;
 pub mod fts;
 pub mod hdbscan;
 pub mod hnsw;
