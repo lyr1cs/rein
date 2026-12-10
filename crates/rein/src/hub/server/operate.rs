@@ -170,8 +170,9 @@ pub fn forget_upload(
         Ok(outcome)
     })?;
     // Also when nothing was written: what an earlier request or command
-    // left to do for the indexes or the scrub is done now.
-    ingest::settle(store);
+    // left to do for the indexes or the scrub is done now, and tried again
+    // for a few seconds while something keeps it from finishing.
+    ingest::settle_before_reporting(store);
     Ok(outcome)
 }
 
@@ -239,7 +240,7 @@ pub fn purge_device(
     // Also after a failure, for the batches before it; not after a
     // refusal, which has changed nothing.
     if audited || purged.is_ok() {
-        ingest::settle(store);
+        ingest::settle_before_reporting(store);
     }
     purged?;
     outcome.memories_kept = groups.values().filter(|kept| **kept).count();
@@ -407,7 +408,7 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
     // this command left recorded has nothing else to finish it but a
     // server start.
     if was_hub || !ingest::pending(conn).is_done() {
-        ingest::settle(store);
+        ingest::settle_before_reporting(store);
     }
     Ok(purged)
 }

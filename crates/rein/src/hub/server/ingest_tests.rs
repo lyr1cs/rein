@@ -3305,6 +3305,181 @@ fn a_removal_recorded_while_the_background_settle_runs_is_not_stranded() {
     assert_eq!(tantivy_term_frequency(&dir, "quagga"), 0);
 }
 
+/// A reader on the write-ahead log, as a recall or the GUI is one.
+fn reader_on_the_log(dir: &tempfile::TempDir) -> rusqlite::Connection {
+    let reader = rusqlite::Connection::open(dir.path().join("hub.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+    reader
+}
+
+/// The settle of an operator command tries again while work is left,
+/// each wait twice the one before, and returns as soon as it is done. The
+/// clock and the sleep are the test's: the reader goes during the third
+/// wait.
+#[test]
+fn an_operator_settle_tries_again_until_the_work_is_done() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let reader = std::cell::RefCell::new(Some(reader_on_the_log(&dir)));
+    let start = std::time::Instant::now();
+    let slept = std::cell::RefCell::new(Vec::new());
+    let ms = std::time::Duration::from_millis;
+    let left = settle_retrying(
+        &store,
+        ms(250),
+        ms(5000),
+        &mut || start + slept.borrow().iter().sum::<std::time::Duration>(),
+        &mut |wait| {
+            slept.borrow_mut().push(wait);
+            if slept.borrow().len() == 3 {
+                reader.borrow_mut().take();
+            }
+        },
+    );
+    assert_eq!(left, Settled::default());
+    assert_eq!(*slept.borrow(), [ms(250), ms(500), ms(1000)]);
+    assert_eq!(wal_bytes(&dir), 0);
+}
+
+/// And it gives up once the time it has is over: the last wait is what
+/// was left of it, and what could not be done is returned.
+#[test]
+fn an_operator_settle_gives_up_after_the_time_it_has() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let _reader = reader_on_the_log(&dir);
+    let start = std::time::Instant::now();
+    let slept = std::cell::RefCell::new(Vec::new());
+    let ms = std::time::Duration::from_millis;
+    let left = settle_retrying(
+        &store,
+        ms(250),
+        ms(5000),
+        &mut || start + slept.borrow().iter().sum::<std::time::Duration>(),
+        &mut |wait| slept.borrow_mut().push(wait),
+    );
+    assert!(left.scrub_pending, "{left:?}");
+    assert_eq!(left.reindex_pending, 0);
+    assert_eq!(
+        *slept.borrow(),
+        [ms(250), ms(500), ms(1000), ms(2000), ms(1250)]
+    );
+    // Without any time it tries once.
+    slept.borrow_mut().clear();
+    let left = settle_retrying(&store, ms(250), ms(0), &mut || start, &mut |wait| {
+        slept.borrow_mut().push(wait)
+    });
+    assert!(left.scrub_pending);
+    assert!(slept.borrow().is_empty());
+}
+
+/// The three removal commands settle that way: a reader that goes a
+/// moment after the command began does not leave a `Still to do:` line.
+#[test]
+fn a_removal_command_waits_out_a_reader_that_goes() {
+    use crate::hub::server::operate;
+    let wait_out = |run: &dyn Fn(&SqliteStore)| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = file_hub(&dir);
+        push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+        let reader = reader_on_the_log(&dir);
+        // The reader goes once the command's first scrub has begun and
+        // has had more than its one wait for the log.
+        let (began, has_begun) = std::sync::mpsc::channel::<()>();
+        BEFORE_SCRUB.lock().unwrap().insert(
+            store.db_path().to_path_buf(),
+            Box::new(move || {
+                let _ = began.send(());
+            }),
+        );
+        let releasing = std::thread::spawn(move || {
+            let _ = has_begun.recv_timeout(std::time::Duration::from_secs(10));
+            std::thread::sleep(SCRUB_CHECKPOINT_WAIT * 2);
+            drop(reader);
+        });
+        OPERATOR_PATIENCE.with(|patience| patience.set(CONNECTION_BUSY_WAIT));
+        run(&store);
+        OPERATOR_PATIENCE.with(|patience| patience.set(std::time::Duration::ZERO));
+        releasing.join().unwrap();
+        assert_eq!(operate::render_left_after(&store), "");
+        assert_eq!(wal_bytes(&dir), 0);
+    };
+    wait_out(&|store| {
+        operate::forget_upload(store, &config(), "name-0", "a1").unwrap();
+    });
+    wait_out(&|store| {
+        crate::hub::server::devices::revoke(store, "name-0").unwrap();
+        operate::purge_device(store, &config(), "name-0").unwrap();
+    });
+    wait_out(&|store| {
+        for name in ["name-0", "name-1"] {
+            crate::hub::server::devices::revoke(store, name).unwrap();
+        }
+        crate::hub::server::disable(store, true).unwrap();
+    });
+}
+
+/// What another process left recorded (a removal command that found a
+/// reader on the log) is found by the look a running server takes, with
+/// no push and no start: it starts the background settle. With nothing
+/// recorded, and for a database that is not there, it starts nothing and
+/// creates nothing.
+#[test]
+fn a_look_for_recorded_work_starts_the_background_settle() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let config = file_config(&dir);
+    assert!(settle_later_if_pending_with(&config, SOON, SOON));
+    wait_until("everything is settled", || pending_keys(&store).is_empty());
+    wait_until("the thread has ended", || !settle_is_queued(&store));
+    assert!(tantivy_hits(&dir, "okapi").is_empty());
+    assert!(!in_hnsw(&dir, &id));
+    assert_eq!(settle_threads(&store), 1);
+
+    assert!(!settle_later_if_pending_with(&config, SOON, SOON));
+    assert_eq!(settle_threads(&store), 1, "nothing recorded: no thread");
+
+    let mut absent = config.clone();
+    absent.database.path = dir.path().join("none.db").to_string_lossy().into_owned();
+    assert!(!settle_later_if_pending_with(&absent, SOON, SOON));
+    assert!(!dir.path().join("none.db").exists());
+}
+
+/// A look while a background settle is waiting leaves it alone: its
+/// waits go on growing to the longest instead of starting over.
+#[test]
+fn a_look_does_not_wake_a_background_settle_that_is_waiting() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let reader = reader_on_the_log(&dir);
+    let waits = || {
+        SETTLE_WAITS
+            .lock()
+            .unwrap()
+            .get(store.db_path())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ms = std::time::Duration::from_millis;
+    let config = file_config(&dir);
+    settle_later_with(&config, ms(5), ms(40));
+    wait_until("six waits were chosen", || {
+        assert!(!settle_later_if_pending_with(&config, ms(5), ms(40)));
+        waits().len() >= 6
+    });
+    assert_eq!(
+        waits()[..6],
+        [ms(5), ms(10), ms(20), ms(40), ms(40), ms(40)]
+    );
+    assert_eq!(settle_threads(&store), 1);
+    drop(reader);
+    wait_until("the scrub is done", || pending_keys(&store).is_empty());
+    wait_until("the thread has ended", || !settle_is_queued(&store));
+}
+
 /// An operator's removal that could not finish its index work says so
 /// after its report, with a count and no id; one that finished says
 /// nothing more.

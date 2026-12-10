@@ -379,11 +379,13 @@ pub fn render_left(left: &Settled, hub: bool) -> String {
 /// work there, where no device pushes and no upload is left to remove).
 pub(super) fn finished_by(hub: bool) -> &'static str {
     if hub {
-        "the next push of a device, the next `rein hub upload forget` or `rein hub device \
+        "a server that is running on this database (it looks for such work once a minute), \
+         the next push of a device, the next `rein hub upload forget` or `rein hub device \
          purge`, or the next start of the server, whichever comes first"
     } else {
-        "the next start of the server on this database, or by running `rein hub server \
-         disable --purge` again"
+        "a server that is running on this database (it looks for such work once a minute), \
+         the next start of the server on it, or by running `rein hub server disable --purge` \
+         again"
     }
 }
 
@@ -480,6 +482,67 @@ fn settle_gated(store: &SqliteStore, pass: usize, scrub: bool, wait: IndexWait) 
         settle_scrub(store, token.as_deref());
     }
     pending(conn)
+}
+
+#[cfg(test)]
+thread_local! {
+    // How long an operator command on this thread goes on trying
+    // ([`settle_before_reporting`]). Nothing unless a test sets it: the
+    // tests that leave work on purpose do not wait for it.
+    pub(crate) static OPERATOR_PATIENCE: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// [`settle`] for an operator command that is about to say what it left
+/// ([`render_left`]): while work is left it is tried again, after
+/// [`SETTLE_RETRY_FIRST`] at first and twice as long each time, until
+/// [`CONNECTION_BUSY_WAIT`] has passed since the first try, which is as
+/// long as any rein connection waits for a database another one holds.
+/// What usually keeps a settle from finishing ends within that: a reader
+/// on the write-ahead log (a recall, the GUI, `rein hub server verify`),
+/// another request's index work. A try that itself took that long (the
+/// index writer stayed locked) is not followed by another.
+///
+/// The command line has nothing that tries again after it has returned;
+/// a server that is running on the database looks for what it left
+/// ([`settle_later_if_pending`]).
+pub fn settle_before_reporting(store: &SqliteStore) -> Settled {
+    #[cfg(test)]
+    let for_at_most = OPERATOR_PATIENCE.with(|patience| patience.get());
+    #[cfg(not(test))]
+    let for_at_most = CONNECTION_BUSY_WAIT;
+    settle_retrying(
+        store,
+        SETTLE_RETRY_FIRST,
+        for_at_most,
+        &mut std::time::Instant::now,
+        &mut |wait| std::thread::sleep(wait),
+    )
+}
+
+/// [`settle_before_reporting`] with its first wait, how long it goes on,
+/// its clock and its sleep.
+fn settle_retrying(
+    store: &SqliteStore,
+    first_wait: std::time::Duration,
+    for_at_most: std::time::Duration,
+    now: &mut dyn FnMut() -> std::time::Instant,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Settled {
+    let give_up = now() + for_at_most;
+    let mut wait = first_wait;
+    loop {
+        let left = settle(store);
+        if left.is_done() {
+            return left;
+        }
+        let remaining = give_up.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return left;
+        }
+        sleep(wait.min(remaining));
+        wait = wait.saturating_mul(2);
+    }
 }
 
 /// [`settle`] when the server starts: what the last process left recorded
@@ -592,7 +655,8 @@ impl Drop for QueuedSettle<'_> {
 /// A plain thread the server never joins, not a task of the runtime's
 /// blocking pool, which a shutdown would wait for: if the process ends
 /// first, the records in the database stay and the next request, operator
-/// command or start settles them.
+/// command or start settles them, or the next look of a running server
+/// ([`settle_later_if_pending`]).
 pub fn settle_later(config: &ReinConfig) {
     settle_later_with(config, SETTLE_RETRY_FIRST, SETTLE_RETRY_MOST)
 }
@@ -603,13 +667,85 @@ fn settle_later_with(
     first_wait: std::time::Duration,
     longest_wait: std::time::Duration,
 ) {
+    queue_settle(config, first_wait, longest_wait, true);
+}
+
+/// How often a running server looks whether index or scrub work is
+/// recorded that no thread of it is doing ([`settle_later_if_pending`]):
+/// as often as a background settle that is waiting tries at its slowest.
+pub const SETTLE_LOOK_EVERY: std::time::Duration = SETTLE_RETRY_MOST;
+
+/// Starts the background settle ([`settle_later`]) when the database
+/// records index or scrub work and no background settle is queued or
+/// running for it. For a running server, on a timer
+/// ([`SETTLE_LOOK_EVERY`]): work that another process left (a removal
+/// command on the command line that found a reader on the write-ahead
+/// log) has no request of this server to start it, and after the last
+/// device was purged no push may ever come.
+///
+/// It looks at the records and not at the role. Only a hub writes them,
+/// so on a database that never was one this is two reads of an index
+/// range that find nothing; and what `rein hub server disable --purge`
+/// left on a database that is no hub any more is found too. It reads
+/// through a read-only connection that initialises nothing, creates no
+/// database that is not there, and leaves a settle that is already
+/// waiting alone, so that its waits keep growing. Records that cannot be
+/// read start nothing. Returns whether it started one.
+pub fn settle_later_if_pending(config: &ReinConfig) -> bool {
+    settle_later_if_pending_with(config, SETTLE_RETRY_FIRST, SETTLE_RETRY_MOST)
+}
+
+fn settle_later_if_pending_with(
+    config: &ReinConfig,
+    first_wait: std::time::Duration,
+    longest_wait: std::time::Duration,
+) -> bool {
+    let path = config.resolve_db_path();
+    if path.to_str() == Some(":memory:") || !path.exists() {
+        return false;
+    }
+    if SETTLE_QUEUE.waiting().contains_key(&path) {
+        return false;
+    }
+    let recorded = (|| -> ReinResult<Settled> {
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(SCRUB_CHECKPOINT_WAIT)?;
+        Ok(pending(&conn))
+    })();
+    match recorded {
+        Ok(left) if left.reindex_pending > 0 || left.scrub_pending => {
+            queue_settle(config, first_wait, longest_wait, false)
+        }
+        Ok(_) => false,
+        Err(error) => {
+            tracing::debug!(error = %error, "the database did not open to look for hub work");
+            false
+        }
+    }
+}
+
+/// Queues the background settle for the database and starts its thread.
+/// When one is queued or running already: with `wake` it is asked to run
+/// once more at once (and starts its waits from the first again),
+/// without it nothing is done. Returns whether a thread was started.
+fn queue_settle(
+    config: &ReinConfig,
+    first_wait: std::time::Duration,
+    longest_wait: std::time::Duration,
+    wake: bool,
+) -> bool {
     let path = config.resolve_db_path();
     {
         let mut waiting = SETTLE_QUEUE.waiting();
         if let Some(again) = waiting.get_mut(&path) {
-            *again = true;
-            SETTLE_QUEUE.asked.notify_all();
-            return;
+            if wake {
+                *again = true;
+                SETTLE_QUEUE.asked.notify_all();
+            }
+            return false;
         }
         waiting.insert(path.clone(), false);
     }
@@ -623,7 +759,9 @@ fn settle_later_with(
         tracing::warn!(
             "no thread for the hub's index and scrub work; the next request or start does it"
         );
+        return false;
     }
+    true
 }
 
 /// The body of the background settle's thread ([`settle_later`]).

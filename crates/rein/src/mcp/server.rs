@@ -1574,6 +1574,14 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
     }
 
     let cancel = CancellationToken::new();
+    // What a removal command on the command line left recorded for the
+    // side indexes or the scrub of this database: no request of this
+    // server starts that work, so the server looks for it.
+    tokio::spawn(look_for_hub_work(
+        config.clone(),
+        crate::hub::server::ingest::SETTLE_LOOK_EVERY,
+        cancel.clone(),
+    ));
 
     let session_store_path = crate::mcp::session_store::mcp_session_store_path(&config);
     let session_store = Arc::new(PersistentSessionStore::open(session_store_path.clone()));
@@ -1663,6 +1671,31 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
     cancel.cancel();
     crate::service::remove_pid(pid_name);
     Ok(())
+}
+
+/// Every `every`, until `cancel`: has the background settle started when
+/// the database records index or scrub work that nothing is doing
+/// (`ingest::settle_later_if_pending`). The look is a few reads through a
+/// read-only connection, on the blocking pool; the settle it starts runs
+/// on a thread of its own, which a shutdown does not wait for.
+async fn look_for_hub_work(
+    config: ReinConfig,
+    every: std::time::Duration,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(every) => {}
+        }
+        let config = config.clone();
+        let looked = tokio::task::spawn_blocking(move || {
+            crate::hub::server::ingest::settle_later_if_pending(&config)
+        });
+        if let Err(error) = looked.await {
+            tracing::debug!(error = %error, "the look for recorded hub work did not finish");
+        }
+    }
 }
 
 /// Something connections are accepted from: the listener, or a test's
@@ -3524,6 +3557,36 @@ rein_update: props[content,id,importance] req[content,id]";
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the warmup thread got as far as the warmup");
         wait_until_settled(&config, "after a warmup that panicked");
+    }
+
+    /// A running server finds work that something else recorded (a
+    /// removal command of another process) without a push or a restart,
+    /// and its look ends when the server is told to stop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_server_finds_recorded_hub_work_and_stops_looking_at_shutdown() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = hub_with_recorded_work(&dir, false);
+        let cancel = CancellationToken::new();
+        let looking = tokio::spawn(look_for_hub_work(
+            config.clone(),
+            std::time::Duration::from_millis(20),
+            cancel.clone(),
+        ));
+        let waiting = config.clone();
+        tokio::task::spawn_blocking(move || wait_until_settled(&waiting, "by the server's look"))
+            .await
+            .unwrap();
+        // Recorded again later: found again.
+        record_a_scrub(&config);
+        let waiting = config.clone();
+        tokio::task::spawn_blocking(move || wait_until_settled(&waiting, "by a later look"))
+            .await
+            .unwrap();
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), looking)
+            .await
+            .expect("the look ends when the server stops")
+            .unwrap();
     }
 
     // ── a client that connects and does not send ─────────────────────
