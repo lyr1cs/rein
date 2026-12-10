@@ -735,13 +735,16 @@ async fn handle_api<B>(
 #[allow(clippy::result_large_err)] // BoxedResponse is already a boxed body.
 fn require_push_device<B>(req: &Request<B>) -> Result<String, BoxedResponse> {
     let Some(PushDevice(device_id)) = req.extensions().get::<PushDevice>() else {
-        return Err(json_response_no_store(
-            StatusCode::UNAUTHORIZED,
-            json!({ "error": "unauthorized" }),
-        ));
+        return Err(push_unauthorized());
     };
     require_mutation_marker(req)?;
     Ok(device_id.clone())
+}
+
+/// The one 401 of the device push: no active device of this hub is
+/// behind the request. The same body whatever the reason.
+pub(crate) fn push_unauthorized() -> BoxedResponse {
+    json_response_no_store(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }))
 }
 
 /// The one 503 of the device push: this server cannot receive it now. The
@@ -765,7 +768,11 @@ pub(crate) fn push_unavailable() -> BoxedResponse {
 ///    version → 400;
 /// 3. a database that is not a hub, or lacks a hub server table → 503;
 /// 4. the items are applied (`ingest::receive`) and the answer is 200 with
-///    one result per item that was applied or refused, never cached.
+///    one result per item that was applied or refused, never cached. A
+///    request that stopped at an item that found the database busy is
+///    answered the same way, with the results up to there. One whose
+///    device was revoked or removed while it was applied is answered 401
+///    like any request without a device; what was applied before stays.
 ///
 /// A failure inside the server is a 500 with a fixed text. Who is asking
 /// is settled before any answer that says what this database is. The
@@ -812,18 +819,25 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
             Ok(false) => return unavailable(),
             Err(error) => return failed("role", &error),
         }
-        let response = match ingest::receive(&store, config, &device_id, &request) {
-            Ok(response) => response,
+        let received = match ingest::receive_reporting(&store, config, &device_id, &request) {
+            Ok(received) => received,
             // The role went between the check and the first item.
             Err(error) if error.kind() == crate::types::OpsErrorKind::Conflict => {
                 return unavailable()
             }
+            // The device was revoked or removed while its request was
+            // applied: the items before that stay, the rest is refused.
+            Err(error) if ingest::is_device_not_active(&error) => return push_unauthorized(),
             Err(error) => return failed("receive", &error),
         };
-        if let Err(error) = devices::touch_last_push(conn, &device_id) {
-            tracing::debug!(error = %error, "last push time not written");
+        // Not after a request that stopped because the database was busy:
+        // this write would wait for the same lock before the answer.
+        if !received.busy {
+            if let Err(error) = devices::touch_last_push(conn, &device_id) {
+                tracing::debug!(error = %error, "last push time not written");
+            }
         }
-        match serde_json::to_value(&response) {
+        match serde_json::to_value(&received.response) {
             Ok(body) => json_response_no_store(StatusCode::OK, body),
             Err(error) => failed("answer", &error.into()),
         }

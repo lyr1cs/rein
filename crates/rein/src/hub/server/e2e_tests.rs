@@ -1438,3 +1438,106 @@ fn s10_two_devices_pushing_at_once_leave_a_hub_that_verifies() {
     );
     assert_eq!(forgets[0][0], (2 * (ROUNDS - 3)).to_string());
 }
+
+// ── a request the hub does not go through to its end ───────────────────
+
+/// Runs `body` with `hook` called before each item the hub applies.
+fn with_before_item<T>(
+    hub: &HubServer,
+    hook: impl FnMut(usize) + Send + 'static,
+    body: impl FnOnce() -> T,
+) -> T {
+    let path = hub.store().db_path().to_path_buf();
+    let hooks = || {
+        ingest::BEFORE_ITEM
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    };
+    hooks().insert(path.clone(), Box::new(hook));
+    let out = body();
+    hooks().remove(&path);
+    out
+}
+
+/// I1: the operator revokes and purges a device while one of its requests
+/// is being applied. The hub answers 401, the device reports
+/// `unauthorized` and keeps everything pending, and the hub holds nothing
+/// of the device afterwards.
+#[test]
+fn s12_a_device_revoked_and_purged_during_its_push_leaves_nothing_behind() {
+    let w = world(AuthPolicy::BearerRequired);
+    let ids: Vec<String> = (0..4)
+        .map(|n| w.a.ltm(&format!("s12: memory number {n} of device a")))
+        .collect();
+    let config = w.hub.config.clone();
+    let report = with_before_item(
+        &w.hub,
+        move |index| {
+            if index == 2 {
+                let store = config.open_store().unwrap();
+                devices::revoke(&store, "device-a").unwrap();
+                super::operate::purge_device(&store, &config, "device-a").unwrap();
+            }
+        },
+        || w.a.push(),
+    );
+    assert_eq!(report.result, "unauthorized", "{report:?}");
+    assert_eq!(report.upserted + report.unchanged, 0);
+    assert_eq!(w.hub.recorded().len(), 1, "all four went in one request");
+    assert_eq!(
+        w.hub.rows(
+            "SELECT COUNT(*) FROM hub_uploads WHERE device_id = ?1",
+            &[&w.a_id]
+        )[0][0],
+        "0",
+        "no upload of the purged device came back"
+    );
+    assert_eq!(w.hub.rows("SELECT COUNT(*) FROM memories", &[])[0][0], "0");
+    w.hub.assert_verified();
+    let pending = w.a.pending();
+    for id in &ids {
+        assert!(pending.contains(id), "the device keeps it pending");
+    }
+}
+
+/// I8: another connection holds the hub's database when the second item
+/// of a request is applied. The hub answers with the first item's result
+/// after one wait for the lock; the device keeps the rest pending and the
+/// next push delivers it.
+#[test]
+fn s13_a_busy_hub_answers_what_it_applied_and_the_device_keeps_the_rest() {
+    let w = world(AuthPolicy::BearerRequired);
+    let ids: Vec<String> = (0..4)
+        .map(|n| w.a.ltm(&format!("s13: memory number {n} of device a")))
+        .collect();
+    let path = w.hub.store().db_path().to_path_buf();
+    // Keeps the other connection, and its lock, for as long as the hook
+    // is installed.
+    let mut holders: Vec<rusqlite::Connection> = Vec::new();
+    let started = std::time::Instant::now();
+    let report = with_before_item(
+        &w.hub,
+        move |index| {
+            if index == 1 {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                holders.push(conn);
+            }
+        },
+        || w.a.push(),
+    );
+    let took = started.elapsed();
+    assert_eq!(report.upserted, 1, "{report:?}");
+    assert_eq!(report.unanswered, 3, "{report:?}");
+    assert_eq!(w.hub.held(&w.a_id).len(), 1);
+    assert_eq!(w.a.pending().len(), 3);
+    // One wait of the connection's five seconds, not one per item.
+    assert!(took < std::time::Duration::from_secs(9), "{took:?}");
+    // The hook is gone and with it the other connection's lock.
+    let reports = w.a.settle();
+    assert_eq!(reports.last().unwrap().result, "ok", "{reports:#?}");
+    assert!(w.a.pending().is_empty());
+    assert_eq!(w.hub.held(&w.a_id).len(), ids.len());
+    assert_hub_matches(&w, &w.a, &w.a_id);
+    w.hub.assert_verified();
+}

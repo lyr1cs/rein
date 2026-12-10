@@ -1975,3 +1975,168 @@ fn a_reader_never_sees_a_group_without_its_memory() {
     assert!(reader.join().unwrap() > 0);
     clean(&store);
 }
+
+// ── a request that is not gone through to its end ──────────────────────
+
+/// Runs `body` with `hook` called before each item of a request applied
+/// to the database at `path`.
+pub(crate) fn with_before_item<T>(
+    path: &std::path::Path,
+    hook: impl FnMut(usize) + Send + 'static,
+    body: impl FnOnce() -> T,
+) -> T {
+    let hooks = || BEFORE_ITEM.lock().unwrap_or_else(|p| p.into_inner());
+    hooks().insert(path.to_path_buf(), Box::new(hook));
+    let out = body();
+    hooks().remove(path);
+    out
+}
+
+fn request(items: Vec<PushItem>) -> PushRequest {
+    PushRequest {
+        protocol: HUB_PROTOCOL_VERSION,
+        items,
+    }
+}
+
+/// I1: the device is revoked and purged while its request is being
+/// applied. The items after that store nothing, the request ends as
+/// unauthorized, and nothing of the device is left.
+#[test]
+fn a_device_revoked_and_purged_during_its_request_stores_nothing_more() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    let items = || -> Vec<PushItem> {
+        (0..4u64)
+            .map(|n| upsert(&format!("a{n}"), n + 1, &format!("fact {n}")))
+            .collect()
+    };
+    let operator = open(&dir);
+    let outcome = with_before_item(
+        store.db_path(),
+        move |index| {
+            if index == 2 {
+                crate::hub::server::devices::revoke(&operator, "name-0").unwrap();
+                crate::hub::server::operate::purge_device(&operator, &config(), "name-0").unwrap();
+            }
+        },
+        || apply_request(&store, &config(), A, &request(items())).unwrap(),
+    );
+    assert_eq!(outcome.stopped, Some(Stopped::DeviceNotActive));
+    assert_eq!(outcome.response.results.len(), 2, "what was applied before");
+    assert_eq!(outcome.failed, 0);
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT origin_id FROM hub_uploads WHERE device_id = 'device-a'"
+        ),
+        Vec::<String>::new(),
+        "the purge is not undone"
+    );
+    assert!(memory_ids(&store).is_empty());
+    clean(&store);
+
+    // The whole of the receive path says so, after refreshing the indexes
+    // for what the request did change.
+    let error = receive(&store, &config(), A, &request(items())).unwrap_err();
+    assert!(is_device_not_active(&error), "{error}");
+    assert_eq!(error.kind(), OpsErrorKind::Unauthorized);
+    assert!(memory_ids(&store).is_empty());
+
+    // A device that has no row at all is refused the same way.
+    let error = apply_item(&store, &config(), "nobody", &upsert("x", 1, "a fact")).unwrap_err();
+    assert!(is_device_not_active(&error), "{error}");
+}
+
+/// I8: another connection takes the write lock while a request is being
+/// applied. The first item that finds the database busy ends the request:
+/// no further item waits for the lock.
+#[test]
+fn the_first_busy_item_ends_the_request() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    store
+        .conn()
+        .busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    let other = open(&dir);
+    let items: Vec<PushItem> = (0..5u64)
+        .map(|n| upsert(&format!("a{n}"), n + 1, &format!("fact {n}")))
+        .collect();
+    let begins = crate::hub::outbox::IMMEDIATE_BEGINS.with(std::cell::Cell::get);
+    let outcome = with_before_item(
+        store.db_path(),
+        move |index| {
+            if index == 1 {
+                other.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+            }
+        },
+        || apply_request(&store, &config(), A, &request(items)).unwrap(),
+    );
+    assert_eq!(outcome.stopped, Some(Stopped::Busy));
+    assert_eq!(
+        statuses(&outcome.response),
+        [("a0".to_string(), PushStatus::Stored)],
+        "what was applied is answered"
+    );
+    assert_eq!(outcome.failed, 1, "the item that found the database busy");
+    assert_eq!(
+        crate::hub::outbox::IMMEDIATE_BEGINS.with(std::cell::Cell::get) - begins,
+        2,
+        "the items after the busy one did not wait for the lock"
+    );
+    assert_eq!(outcome.changed.len(), 1);
+}
+
+/// M8: a time that parses and whose one spelling does not parse again
+/// (the year leaves four digits in UTC) is invalid. Stored, it would make
+/// its group underivable.
+#[test]
+fn a_time_whose_normal_spelling_cannot_be_read_back_is_invalid() {
+    let store = hub();
+    let late = "9999-12-31T23:59:59-23:00";
+    assert!(derive::parse_instant(late).is_some(), "it parses as sent");
+    for field in 0..4 {
+        let item = with(upsert("o1", 1, "a fact"), |f| match field {
+            0 => *f.created_at = late.into(),
+            1 => *f.updated_at = late.into(),
+            2 => f.contributors[0].first_seen = late.into(),
+            _ => f.contributors[0].last_seen = late.into(),
+        });
+        let result = expect(&store, A, &item, PushStatus::Rejected);
+        assert_eq!(result.reason, Some(RejectReason::Invalid), "field {field}");
+    }
+    assert!(memory_ids(&store).is_empty());
+}
+
+/// M1: the scrub measures run only for a request in which a forget was
+/// applied to an upload that held text or had been withdrawn.
+#[test]
+fn only_a_forget_that_removed_text_runs_the_scrub() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    let scrubs = || SCRUBS.with(|count| count.get());
+    push(
+        &store,
+        A,
+        vec![upsert("a1", 1, "one fact"), upsert("a2", 2, "another fact")],
+    );
+    push(&store, A, vec![withdraw("a2", 3)]);
+    let before = scrubs();
+    // Stale, of an id the hub never saw, and rejected.
+    push(&store, A, vec![forget("a1", 1)]);
+    push(&store, A, vec![forget("never-seen", 4)]);
+    push(&store, A, vec![forget("a1", 0)]);
+    assert_eq!(scrubs(), before, "no text was removed on request");
+    push(
+        &store,
+        A,
+        vec![upsert("a3", 6, "third fact"), forget("a1", 7)],
+    );
+    assert_eq!(scrubs(), before + 1);
+    push(&store, A, vec![forget("a1", 8)]);
+    assert_eq!(scrubs(), before + 1, "it was forgotten already");
+    // A withdrawn upload's text went without the scrub: its forget runs it.
+    push(&store, A, vec![forget("a2", 9)]);
+    assert_eq!(scrubs(), before + 2);
+}

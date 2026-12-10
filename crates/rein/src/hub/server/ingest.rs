@@ -79,6 +79,10 @@ pub struct ItemOutcome {
     /// The derived memories whose row changed. Empty for an item that was
     /// `stale`, `rejected`, or changed no group's memory.
     pub changed: Vec<ChangedMemory>,
+    /// The item was a forget of an upload the hub had a record of that
+    /// was not forgotten before: one that held text, or a withdrawn one,
+    /// whose text was removed without the scrub measures.
+    pub forgot_text: bool,
 }
 
 /// What applying one request did.
@@ -92,6 +96,87 @@ pub struct RequestOutcome {
     pub changed: BTreeMap<String, bool>,
     /// Items that failed and got no answer.
     pub failed: usize,
+    /// Why the items after the last answered or failed one were not
+    /// looked at, when the request was not gone through to its end.
+    pub stopped: Option<Stopped>,
+    /// A forget of this request was of an upload that held text or had
+    /// been withdrawn (`ItemOutcome::forgot_text`).
+    pub forgot_text: bool,
+}
+
+/// Why [`apply_request`] did not go through a request to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// The device has no row any more, or is revoked: nothing more is
+    /// taken from it ([`DEVICE_NOT_ACTIVE`]).
+    DeviceNotActive,
+    /// Another connection holds the database (SQLite's `BUSY` or
+    /// `LOCKED`). Every further item would wait as long as this one did.
+    Busy,
+}
+
+/// What an item says when its device is revoked or has no row (kind
+/// `Unauthorized`). Fixed text.
+pub const DEVICE_NOT_ACTIVE: &str = "the device is not an active device of this hub";
+
+fn device_not_active() -> ReinError {
+    ReinError::Config(DEVICE_NOT_ACTIVE.into()).with_kind(OpsErrorKind::Unauthorized)
+}
+
+/// Whether `error` is the one an item of a device that is not active
+/// fails with.
+pub fn is_device_not_active(error: &ReinError) -> bool {
+    match error {
+        ReinError::Kinded { inner, .. } => is_device_not_active(inner),
+        ReinError::Config(text) => text == DEVICE_NOT_ACTIVE,
+        _ => false,
+    }
+}
+
+/// Whether `error` is SQLite's `BUSY` or `LOCKED`: another connection
+/// holds the database, which says nothing about the item.
+fn is_contention(error: &ReinError) -> bool {
+    match error {
+        ReinError::Kinded { inner, .. } => is_contention(inner),
+        ReinError::Database(rusqlite::Error::SqliteFailure(failure, _)) => matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+type BeforeItem = Box<dyn FnMut(usize) + Send>;
+
+// Per database file: called with the index of each item of a request
+// before it is applied, for the tests that change the database in the
+// middle of a request (also one the HTTP server applies on its own
+// thread).
+#[cfg(test)]
+pub(crate) static BEFORE_ITEM: std::sync::Mutex<BTreeMap<std::path::PathBuf, BeforeItem>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+thread_local! {
+    // How often the scrub measures of a forget ran on this thread.
+    pub(crate) static SCRUBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn before_item(store: &SqliteStore, index: usize) {
+    let path = store.db_path().to_path_buf();
+    let hook = BEFORE_ITEM
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&path);
+    if let Some(mut hook) = hook {
+        hook(index);
+        BEFORE_ITEM
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path, hook);
+    }
 }
 
 fn not_a_hub() -> ReinError {
@@ -101,22 +186,52 @@ fn not_a_hub() -> ReinError {
 /// Applies a request for `device_id`, refreshes the side indexes for what
 /// it changed, and returns the response. The whole of the receive path
 /// below HTTP.
+///
+/// The scrub measures of a forget run when a forget of the request was
+/// applied to an upload that held text or had been withdrawn, and not for
+/// one that was stale or rejected, of an id the hub has no record of, or
+/// of an upload that was forgotten already. A request that stopped because the device is
+/// no longer active ([`Stopped::DeviceNotActive`]) fails with
+/// [`DEVICE_NOT_ACTIVE`] (kind `Unauthorized`), after the indexes were
+/// refreshed for the items applied before that; those stay applied.
 pub fn receive(
     store: &SqliteStore,
     config: &ReinConfig,
     device_id: &str,
     request: &PushRequest,
 ) -> ReinResult<PushResponse> {
+    receive_reporting(store, config, device_id, request).map(|received| received.response)
+}
+
+/// What [`receive_reporting`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    pub response: PushResponse,
+    /// The request stopped at an item that found the database held by
+    /// another connection ([`Stopped::Busy`]): a write right after it
+    /// would wait for the same lock.
+    pub busy: bool,
+}
+
+/// [`receive`], also saying whether the request stopped at a busy item.
+pub fn receive_reporting(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    device_id: &str,
+    request: &PushRequest,
+) -> ReinResult<Received> {
     let outcome = apply_request(store, config, device_id, request)?;
     refresh_indexes(store, &outcome.changed);
-    if request
-        .items
-        .iter()
-        .any(|item| matches!(item, PushItem::Forget { .. }))
-    {
+    if outcome.forgot_text {
         scrub_after_forget(store);
     }
-    Ok(outcome.response)
+    if outcome.stopped == Some(Stopped::DeviceNotActive) {
+        return Err(device_not_active());
+    }
+    Ok(Received {
+        response: outcome.response,
+        busy: outcome.stopped == Some(Stopped::Busy),
+    })
 }
 
 #[cfg(test)]
@@ -202,6 +317,8 @@ pub(super) fn keep_no_deleted_text(conn: &Connection) {
 /// another device uploaded with the same text, and whatever the file
 /// system or a backup keeps of blocks that were overwritten or truncated.
 pub fn scrub_after_forget(store: &SqliteStore) {
+    #[cfg(test)]
+    SCRUBS.with(|count| count.set(count.get() + 1));
     if !scrub_is_on() {
         return;
     }
@@ -225,7 +342,11 @@ pub fn scrub_after_forget(store: &SqliteStore) {
 
 /// Applies every item of `request` for `device_id`, in order, each in its
 /// own transaction ([`apply_item`]). An item that fails gets no result and
-/// does not stop the items after it.
+/// does not stop the items after it, with two exceptions that end the
+/// request where it is (`stopped`): an item that found the database held
+/// by another connection, since each item after it would wait as long
+/// again, and an item that found its device revoked or without a row.
+/// What was applied before stays applied and answered.
 ///
 /// Fails as a whole, with nothing applied, when the request's `protocol`
 /// is not [`HUB_PROTOCOL_VERSION`] ([`UNSUPPORTED_PROTOCOL`]) or the
@@ -255,22 +376,50 @@ pub fn apply_request(
         },
         changed: BTreeMap::new(),
         failed: 0,
+        stopped: None,
+        forgot_text: false,
     };
-    for item in &request.items {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    for (index, item) in request.items.iter().enumerate() {
+        #[cfg(test)]
+        before_item(store, index);
         match apply_item(store, config, device_id, item) {
             Ok(applied) => {
                 outcome.response.results.push(applied.result);
+                outcome.forgot_text |= applied.forgot_text;
                 for changed in applied.changed {
                     *outcome.changed.entry(changed.memory_id).or_insert(false) |=
                         changed.vector_dropped;
                 }
             }
+            Err(error) if is_device_not_active(&error) => {
+                outcome.stopped = Some(Stopped::DeviceNotActive);
+                break;
+            }
             Err(error) => {
                 // The error can quote stored text; DEBUG only.
                 tracing::debug!(error = %error, "a pushed item was not applied");
                 outcome.failed += 1;
+                if is_contention(&error) {
+                    outcome.stopped = Some(Stopped::Busy);
+                    break;
+                }
             }
         }
+    }
+    match outcome.stopped {
+        Some(Stopped::Busy) => tracing::warn!(
+            answered = outcome.response.results.len(),
+            items = request.items.len(),
+            "a push stopped at an item that found the database busy; the rest was left \
+             unanswered"
+        ),
+        Some(Stopped::DeviceNotActive) => tracing::warn!(
+            answered = outcome.response.results.len(),
+            items = request.items.len(),
+            "a push stopped: its device was revoked or removed while it was applied"
+        ),
+        None => {}
     }
     if outcome.failed > 0 {
         tracing::warn!(
@@ -344,6 +493,7 @@ pub fn apply_item(
                     ..answer(PushStatus::Rejected)
                 },
                 changed: Vec::new(),
+                forgot_text: false,
             })
         }
     };
@@ -352,6 +502,11 @@ pub fn apply_item(
     in_transaction(conn, || {
         if !super::is_hub_for_write(conn)? {
             return Err(not_a_hub());
+        }
+        // Asked inside the transaction: a revoke or a purge that committed
+        // while this request was being applied counts for this item.
+        if !device_is_active(conn, device_id)? {
+            return Err(device_not_active());
         }
         let now = Utc::now();
         let now_text = now.to_rfc3339();
@@ -363,9 +518,11 @@ pub fn apply_item(
                     ..answer(PushStatus::Stale)
                 },
                 changed: Vec::new(),
+                forgot_text: false,
             });
         }
         let mut touched: BTreeSet<String> = BTreeSet::new();
+        let mut forgot_text = false;
         let mut result;
         match (item, upload) {
             (PushItem::Upsert { supersedes, .. }, Some(upload)) => {
@@ -456,6 +613,11 @@ pub fn apply_item(
                 remove_upload(conn, device_id, origin_id, rev_sql, state, &now_text)?;
                 if forget {
                     audit(conn, &now_text, device_id, origin_id, AUDIT_FORGET, rev_sql)?;
+                    // A withdrawn upload counts: its text went without
+                    // the scrub measures, and this forget asks for them.
+                    forgot_text = existing
+                        .as_ref()
+                        .is_some_and(|row| row.state != STATE_FORGOTTEN);
                 }
                 touched.extend(existing.and_then(|row| row.group_key));
                 result = answer(PushStatus::Removed);
@@ -468,8 +630,21 @@ pub fn apply_item(
         for key in &touched {
             changed.extend(rederive(store, config, key, now)?);
         }
-        Ok(ItemOutcome { result, changed })
+        Ok(ItemOutcome {
+            result,
+            changed,
+            forgot_text,
+        })
     })
+}
+
+/// Whether `device_id` has a row in `hub_devices` that is not revoked.
+fn device_is_active(conn: &Connection, device_id: &str) -> ReinResult<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM hub_devices
+                         WHERE device_id = ?1 AND revoked_at IS NULL)",
+    )?;
+    Ok(stmt.query_row(rusqlite::params![device_id], |row| row.get(0))?)
 }
 
 pub(super) const STATE_HELD: &str = "held";
@@ -531,7 +706,8 @@ impl Upload {
 /// or above `REV_CEILING`; and for an upsert an `importance` or `source`
 /// that is not one of the stored spellings, content that is empty after
 /// trimming, a `created_at`, `updated_at`, `first_seen` or `last_seen`
-/// that is not an RFC 3339 time, or a contributor field over
+/// that is not an RFC 3339 time or whose UTC spelling does not read back
+/// as one (a year beyond 9999), or a contributor field over
 /// [`MAX_CONTRIBUTOR_FIELD_BYTES`]. `too_large`: content over
 /// [`MAX_CONTENT_BYTES`], topic or summary over
 /// [`MAX_TOPIC_OR_SUMMARY_BYTES`], a keyword over [`MAX_KEYWORD_BYTES`].
@@ -564,9 +740,14 @@ fn validate(item: &PushItem) -> Result<Option<Upload>, RejectReason> {
     else {
         return Ok(None);
     };
+    // The one spelling must read back as the same instant: it is what is
+    // stored and what every later derivation parses.
     let instant = |text: &str| {
         derive::parse_instant(text)
-            .map(derive::instant_text)
+            .and_then(|at| {
+                let spelled = derive::instant_text(at);
+                (derive::parse_instant(&spelled) == Some(at)).then_some(spelled)
+            })
             .ok_or(RejectReason::Invalid)
     };
     let importance = Importance::from_str(importance)
