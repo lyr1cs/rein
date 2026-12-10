@@ -165,7 +165,7 @@ const MIGRATIONS: &[Migration] = &[
         idempotent: true,
     },
     Migration {
-        version: 6,
+        version: HUB_SCHEMA_VERSION,
         name: "create_hub_outbox",
         up: create_hub_outbox,
         // CREATE TABLE / INDEX / TRIGGER IF NOT EXISTS only; writes no data.
@@ -460,6 +460,9 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
     Ok(())
 }
 
+/// The schema version that adds the hub tables (`create_hub_outbox`).
+const HUB_SCHEMA_VERSION: i64 = 6;
+
 /// v6 forward migration: the hub outbox (`hub/`).
 ///
 /// * `hub_state` — key/value settings: the switch (`enabled`), the hub URL
@@ -478,7 +481,11 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
 /// 'enabled') = '1'`. With no such row the subquery is NULL and the trigger
 /// does not run, so a database that never enabled the hub pays one index
 /// lookup per write and a trigger can never abort the user's write for want
-/// of a row. The bodies use no conflict clause and no upsert.
+/// of a row. For want of a table it does, on every database: SQLite
+/// resolves `hub_state` and `hub_outbox` when the statement that fires the
+/// trigger is prepared, before the `WHEN` is looked at, and the statement
+/// fails with "no such table". `heal_hub_tables` recreates a missing table
+/// on the next open. The bodies use no conflict clause and no upsert.
 ///
 /// The update trigger lists the columns the hub mirrors and compares each
 /// with `IS NOT`: a statement that names one of them but leaves every value
@@ -499,8 +506,15 @@ fn create_memory_provenance(conn: &Connection) -> ReinResult<()> {
 /// Runs inside `apply_migrations`' `BEGIN IMMEDIATE` per the `Migration`
 /// CONTRACT (no own transaction, no pragma toggles).
 fn create_hub_outbox(conn: &Connection) -> ReinResult<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS hub_state (
+    conn.execute_batch(HUB_TABLES_SQL)?;
+    conn.execute_batch(HUB_OUTBOX_TRIGGERS_SQL)?;
+    Ok(())
+}
+
+/// DDL of the three hub tables and the outbox index (see
+/// `create_hub_outbox`); also what `heal_hub_tables` runs. The index is on
+/// `(seq, memory_id)`, the order a push pages the outbox in.
+const HUB_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS hub_state (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
@@ -511,16 +525,12 @@ fn create_hub_outbox(conn: &Connection) -> ReinResult<()> {
             supersedes  TEXT NOT NULL DEFAULT '[]',
             enqueued_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_hub_outbox_seq ON hub_outbox(seq);
+        CREATE INDEX IF NOT EXISTS idx_hub_outbox_seq_id ON hub_outbox(seq, memory_id);
         CREATE TABLE IF NOT EXISTS hub_sent (
             memory_id    TEXT PRIMARY KEY,
             content_hash TEXT NOT NULL,
             sent_at      TEXT NOT NULL
-        );",
-    )?;
-    conn.execute_batch(HUB_OUTBOX_TRIGGERS_SQL)?;
-    Ok(())
-}
+        );";
 
 /// DDL of the four hub outbox triggers (see `create_hub_outbox`).
 const HUB_OUTBOX_TRIGGERS_SQL: &str =
@@ -822,6 +832,7 @@ fn init_schema_with_migrations(
 
     apply_migrations(conn, migrations)?;
     heal_a12_input_epoch_row(conn)?;
+    heal_hub_tables(conn)?;
     heal_oauth_client_name_unique(conn);
     Ok(())
 }
@@ -1020,6 +1031,95 @@ fn heal_a12_input_epoch_row(conn: &Connection) -> ReinResult<()> {
         [],
     )?;
     Ok(())
+}
+
+/// Every-open self-heal for the v6 hub tables and the outbox index.
+///
+/// The `hub_outbox_*` triggers name `hub_state` and `hub_outbox`, and SQLite
+/// resolves a trigger's tables when the statement that fires it is
+/// prepared: while one of the two is missing, every insert into and delete
+/// from `memories`, and every update of a column the update trigger names,
+/// fails with "no such table", whatever the hub switch says. Without
+/// `hub_sent` those writes go through, and a forget and a push fail.
+/// `apply_migrations` never re-runs a stamped migration, so nothing else
+/// brings a missing table back.
+///
+/// Steady state is one read of `sqlite_master` and no write (see
+/// `heal_a12_input_epoch_row` for why an open must not take the write lock
+/// for nothing). When something is missing, `HUB_TABLES_SQL` runs again
+/// (`IF NOT EXISTS` throughout) in one `BEGIN IMMEDIATE`.
+///
+/// A recreated table is empty. An empty `hub_sent` says the hub holds
+/// nothing from this device and an empty `hub_outbox` that nothing is
+/// pending, which is less than the truth. So when one of those two was
+/// recreated and the hub was ever enabled (`hub::state::ever_enabled`), the
+/// same transaction clears `last_reconcile_at`, and the next push
+/// reconciles: every live long-term memory and every id still in
+/// `hub_sent` is looked at again. That does not bring everything back.
+/// Without the old `hub_sent` the device no longer knows what the hub
+/// holds: live long-term memories are uploaded again, and nothing is sent
+/// for a memory that is gone. Without the old `hub_outbox` the forgotten
+/// marks and the lists of replaced ids are gone: a forget that was waiting
+/// goes out as a `withdraw`, or not at all for a tombstone. A recreated
+/// `hub_state` holds no row: the hub then reads as never enabled, with no
+/// URL and a `rev` counter that starts from the clock, until `rein hub
+/// enable` runs again. One WARN line, naming nothing.
+fn heal_hub_tables(conn: &Connection) -> ReinResult<()> {
+    if schema_user_version(conn)? < HUB_SCHEMA_VERSION {
+        return Ok(());
+    }
+    const OBJECTS: [&str; 4] = [
+        "hub_state",
+        "hub_outbox",
+        "hub_sent",
+        "idx_hub_outbox_seq_id",
+    ];
+    let present = |conn: &Connection| -> ReinResult<Vec<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master
+              WHERE (type = 'table' AND name IN ('hub_state', 'hub_outbox', 'hub_sent'))
+                 OR (type = 'index' AND name = 'idx_hub_outbox_seq_id')",
+        )?;
+        let names = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(names)
+    };
+    if present(conn)?.len() == OBJECTS.len() {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let healed = (|| -> ReinResult<bool> {
+        // Read again under the write lock: another open may have healed it.
+        let found = present(conn)?;
+        let missing = |name: &str| !found.iter().any(|have| have == name);
+        if !OBJECTS.iter().any(|name| missing(name)) {
+            return Ok(false);
+        }
+        conn.execute_batch(HUB_TABLES_SQL)?;
+        if (missing("hub_outbox") || missing("hub_sent")) && crate::hub::state::ever_enabled(conn)?
+        {
+            crate::hub::state::set(conn, crate::hub::state::KEY_LAST_RECONCILE_AT, "")?;
+        }
+        // The index alone changes nothing a user can see.
+        Ok(OBJECTS[..3].iter().any(|name| missing(name)))
+    })();
+    match healed {
+        Ok(recreated) => {
+            conn.execute_batch("COMMIT")?;
+            if recreated {
+                tracing::warn!(
+                    "a missing hub table was recreated empty; see `rein doctor` and the Hub Sync \
+                     section of the manual"
+                );
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
 }
 
 /// Apply every migration whose `version` exceeds the DB's current
@@ -4718,7 +4818,7 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
             objects("table", "hub_%"),
             ["hub_outbox", "hub_sent", "hub_state"]
         );
-        assert_eq!(objects("index", "idx_hub_%"), ["idx_hub_outbox_seq"]);
+        assert_eq!(objects("index", "idx_hub_%"), ["idx_hub_outbox_seq_id"]);
         assert_eq!(
             objects("trigger", "hub_%"),
             [
@@ -4776,5 +4876,146 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         assert_eq!(schema_user_version(&conn).unwrap(), 6);
         assert_eq!(hub_rows(&conn), rows);
         assert_eq!(hub_trigger_sql(&conn), triggers);
+    }
+
+    fn hub_object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+            rusqlite::params![kind, name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn hub_state_value(conn: &Connection, key: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM hub_state WHERE key = ?1",
+            rusqlite::params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    /// Migration 6 is stamped, so nothing else recreates a hub table that
+    /// went missing: the next open does, and the outbox index with it.
+    #[test]
+    fn a_missing_hub_table_is_recreated_by_the_next_open() {
+        init_sqlite_vec();
+        for table in ["hub_state", "hub_outbox", "hub_sent"] {
+            let conn = Connection::open_in_memory().expect("open memory db");
+            init_schema(&conn, 4).expect("first open");
+            conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+            assert!(!hub_object_exists(&conn, "table", table));
+
+            init_schema(&conn, 4).expect("second open");
+            assert_eq!(schema_user_version(&conn).unwrap(), 6);
+            for name in ["hub_state", "hub_outbox", "hub_sent"] {
+                assert!(hub_object_exists(&conn, "table", name), "{table}: {name}");
+            }
+            assert!(
+                hub_object_exists(&conn, "index", "idx_hub_outbox_seq_id"),
+                "{table}"
+            );
+            // And a write to `memories` goes through again.
+            insert_memory_with_keywords(&conn, "m1", "2026-01-01T00:00:00+00:00", "[]");
+        }
+    }
+
+    /// The outbox index alone is recreated too, and that resets nothing.
+    #[test]
+    fn a_missing_outbox_index_is_recreated_without_a_reconciliation() {
+        init_sqlite_vec();
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema(&conn, 4).expect("first open");
+        conn.execute_batch(
+            "INSERT INTO hub_state (key, value)
+             VALUES ('ever_enabled', '1'), ('last_reconcile_at', 'then');
+             DROP INDEX idx_hub_outbox_seq_id;",
+        )
+        .unwrap();
+        init_schema(&conn, 4).expect("second open");
+        assert!(hub_object_exists(&conn, "index", "idx_hub_outbox_seq_id"));
+        assert_eq!(
+            hub_state_value(&conn, "last_reconcile_at").as_deref(),
+            Some("then")
+        );
+    }
+
+    /// A recreated `hub_sent` or `hub_outbox` is empty and says less than
+    /// the hub holds or than was pending: once the hub was ever enabled the
+    /// heal clears the reconciliation time, so the next push reconciles. A
+    /// database that never enabled the hub, and an open that finds nothing
+    /// missing, keep the time.
+    #[test]
+    fn a_healed_hub_table_makes_the_next_push_reconcile() {
+        init_sqlite_vec();
+        for table in ["hub_outbox", "hub_sent"] {
+            for (ever, expected) in [
+                (Some("'1'"), ""),
+                (Some("x'ff00'"), ""),
+                (Some("'0'"), "then"),
+                (None, "then"),
+            ] {
+                let conn = Connection::open_in_memory().expect("open memory db");
+                init_schema(&conn, 4).expect("first open");
+                conn.execute_batch(
+                    "INSERT INTO hub_state (key, value) VALUES ('last_reconcile_at', 'then')",
+                )
+                .unwrap();
+                if let Some(value) = ever {
+                    conn.execute_batch(&format!(
+                        "INSERT INTO hub_state (key, value) VALUES ('ever_enabled', {value})"
+                    ))
+                    .unwrap();
+                }
+                init_schema(&conn, 4).expect("an open that finds nothing missing");
+                assert_eq!(
+                    hub_state_value(&conn, "last_reconcile_at").as_deref(),
+                    Some("then"),
+                    "{table} {ever:?}"
+                );
+
+                conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+                init_schema(&conn, 4).expect("the healing open");
+                assert!(hub_object_exists(&conn, "table", table));
+                assert_eq!(
+                    hub_state_value(&conn, "last_reconcile_at").as_deref(),
+                    Some(expected),
+                    "{table} {ever:?}"
+                );
+            }
+        }
+    }
+
+    /// The heal says so once, and names no table path or value.
+    #[test]
+    fn a_healed_hub_table_is_logged_once_at_warn() {
+        init_sqlite_vec();
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema(&conn, 4).expect("first open");
+        conn.execute_batch("DROP TABLE hub_sent; DROP TABLE hub_outbox;")
+            .unwrap();
+        let captured = crate::hub::tests::Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // A second dispatcher keeps the statements enabled for this thread
+        // (see the note in the hub push tests).
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::dispatcher::with_default(&capture, || {
+            init_schema(&conn, 4).expect("the healing open");
+            init_schema(&conn, 4).expect("an open that finds nothing missing");
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("a missing hub table was recreated").count(),
+            1,
+            "{log}"
+        );
     }
 }

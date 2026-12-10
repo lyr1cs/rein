@@ -3950,9 +3950,10 @@ fn format_judge_calibration_surface(
 /// that did not end `ok`. Names the hub by nothing at all.
 ///
 /// Before any of that, also while the switch is off: a WARN that names a
-/// hub table that is missing once hub sync was ever enabled
-/// (`hub::admin::missing_tables`). The notes are recorded whatever the
-/// switch says, and a forget fails without its tables.
+/// hub table that is missing and says what that breaks
+/// (`hub::admin::missing_tables`). And whatever the switch says, a WARN for
+/// an `ever_enabled` that holds anything but the text `1`
+/// (`hub::admin::EVER_ENABLED_DAMAGED`).
 fn check_hub_sync(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
     check_hub_sync_with(store, config, &crate::hub::push::TokenSource::Config)
 }
@@ -3965,12 +3966,25 @@ fn check_hub_sync_with(
     if let Ok(missing) = crate::hub::admin::missing_tables(store) {
         if !missing.is_empty() {
             let named: Vec<String> = missing.iter().map(|table| format!("`{table}`")).collect();
+            // What each table's absence does was observed, not derived:
+            // `hub::tests::a_missing_hub_table_fails_writes_to_memories_as_observed`.
             let consequence = if missing.contains(&"hub_state") {
-                "whether hub sync was ever enabled cannot be read, and nothing is recorded for \
-                 the hub"
+                "storing, changing and deleting memories fail while it is missing, whether or \
+                 not hub sync is in use. rein recreates it empty the next time it opens the \
+                 database (restart the running rein processes); hub sync then counts as never \
+                 enabled until `rein hub enable` is run again"
+            } else if missing.contains(&"hub_outbox") {
+                "storing, changing and deleting memories fail while it is missing, whether or \
+                 not hub sync is in use. rein recreates it empty the next time it opens the \
+                 database (restart the running rein processes); if hub sync was enabled, the \
+                 next push then looks at every long-term memory and everything the hub holds \
+                 again, and a forget that was waiting reaches the hub as a withdrawal at most"
             } else {
-                "hub sync was enabled on this database, and forgetting a memory fails until the \
-                 table is back"
+                "hub sync was enabled on this database, and forgetting a memory fails while it \
+                 is missing. rein recreates it empty the next time it opens the database \
+                 (restart the running rein processes); the next push then uploads every \
+                 long-term memory again, and the hub is not told about memories that are gone \
+                 from this device"
             };
             return warn_in(
                 DoctorCategory::Configuration,
@@ -3995,7 +4009,15 @@ fn check_hub_sync_with(
     };
     let status = &diagnosis.status;
     if !status.enabled {
-        return ok_in(DoctorCategory::Configuration, "hub_sync", "disabled");
+        return if diagnosis.warnings.is_empty() {
+            ok_in(DoctorCategory::Configuration, "hub_sync", "disabled")
+        } else {
+            warn_in(
+                DoctorCategory::Configuration,
+                "hub_sync",
+                format!("disabled; {}", diagnosis.warnings.join("; ")),
+            )
+        };
     }
     let last = match (&status.last_push_result, &status.last_push_at) {
         (Some(result), Some(at)) => match crate::hub::admin::age_of(at, chrono::Utc::now()) {
@@ -4302,10 +4324,12 @@ mod tests {
         }
     }
 
-    /// Once hub sync was enabled, a missing hub table is said by name,
-    /// also while the switch is off: forgets fail without the outbox or
-    /// the record of what was sent, and without `hub_state` nothing is
-    /// recorded for the hub at all.
+    /// A missing hub table is said by name, with what it breaks, also
+    /// while the switch is off. `hub_state` and `hub_outbox` are named in
+    /// the triggers on `memories`: without one of them storing, changing
+    /// and deleting memories fail, whether or not hub sync was ever
+    /// enabled. `hub_sent` is needed only once it was: forgets fail
+    /// without it.
     #[test]
     fn hub_sync_check_warns_about_a_missing_hub_table() {
         for table in ["hub_state", "hub_outbox", "hub_sent"] {
@@ -4318,7 +4342,7 @@ mod tests {
                         }
                         store
                             .conn()
-                            .execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_away"))
+                            .execute_batch(&format!("DROP TABLE {table}"))
                             .unwrap();
                     },
                     true,
@@ -4330,23 +4354,112 @@ mod tests {
                     "{table}: {}",
                     check.message
                 );
+                let breaks_writes = check
+                    .message
+                    .contains("storing, changing and deleting memories fail");
+                assert_eq!(breaks_writes, table != "hub_sent", "{}", check.message);
+                assert_eq!(
+                    check.message.contains("forgetting a memory fails"),
+                    table == "hub_sent",
+                    "{}",
+                    check.message
+                );
+                assert!(
+                    check.message.contains("recreates it empty"),
+                    "{}",
+                    check.message
+                );
                 for secret in ["TESTVALUE", "secret-base-path", "hub.example", "https"] {
                     assert!(!check.message.contains(secret), "{}", check.message);
                 }
             }
         }
-        // Never enabled: the outbox is not needed, and its absence is not
-        // this warning.
-        let never = hub_check(
+        // Never enabled: `hub_sent` is not needed, and its absence is not
+        // this warning. The other two are needed by every write.
+        for table in ["hub_state", "hub_outbox", "hub_sent"] {
+            let never = hub_check(
+                |store| {
+                    store
+                        .conn()
+                        .execute_batch(&format!("DROP TABLE {table}"))
+                        .unwrap();
+                },
+                false,
+            );
+            assert_eq!(
+                never.message.contains("is missing"),
+                table != "hub_sent",
+                "{table}: {never:?}"
+            );
+        }
+        // A damaged `ever_enabled` reads as enabled here too.
+        let damaged = hub_check(
             |store| {
                 store
                     .conn()
-                    .execute_batch("ALTER TABLE hub_sent RENAME TO hub_sent_away")
+                    .execute_batch(
+                        "INSERT INTO hub_state (key, value) VALUES ('ever_enabled', x'ff00');
+                         DROP TABLE hub_sent;",
+                    )
                     .unwrap();
             },
             false,
         );
-        assert!(!never.message.contains("is missing"), "{never:?}");
+        assert!(
+            damaged.message.contains("`hub_sent` is missing"),
+            "{damaged:?}"
+        );
+    }
+
+    /// `ever_enabled` holding anything but the text `1` is reported,
+    /// whatever the switch says, with how it is read.
+    #[test]
+    fn hub_sync_check_warns_about_a_damaged_ever_enabled() {
+        for (value, switched_on) in [
+            ("x'ff00'", false),
+            ("'yes'", false),
+            ("'0'", false),
+            ("x'31'", true),
+        ] {
+            let check = hub_check(
+                |store| {
+                    if switched_on {
+                        hub_enable(store, "https://hub.example/secret-base-path", false);
+                    }
+                    store
+                        .conn()
+                        .execute_batch(&format!(
+                            "INSERT INTO hub_state (key, value) VALUES ('ever_enabled', {value})
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                        ))
+                        .unwrap();
+                },
+                true,
+            );
+            assert_eq!(check.status, CheckStatus::Warn, "{value}: {check:?}");
+            assert!(
+                check.message.contains("`ever_enabled`"),
+                "{value}: {}",
+                check.message
+            );
+            for secret in ["TESTVALUE", "secret-base-path", "hub.example", "https"] {
+                assert!(!check.message.contains(secret), "{}", check.message);
+            }
+        }
+        // The value `rein hub enable` writes is not reported.
+        let intact = hub_check(
+            |store| hub_enable(store, "https://hub.example", false),
+            true,
+        );
+        assert!(!intact.message.contains("ever_enabled"), "{intact:?}");
+        let off = hub_check(
+            |store| {
+                hub_enable(store, "https://hub.example", false);
+                crate::hub::admin::disable(store).unwrap();
+            },
+            true,
+        );
+        assert_eq!(off.status, CheckStatus::Ok, "{off:?}");
     }
 
     #[test]

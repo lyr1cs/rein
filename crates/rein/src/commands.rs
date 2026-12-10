@@ -528,13 +528,19 @@ pub fn handle_hub_status(
 /// Prints the report. A push that did not succeed
 /// (`rein::hub::admin::push_succeeded`: any result but `ok`, `busy` or
 /// `dry_run`) is returned as an error, which makes the process exit with 1.
+/// A push that failed locally is returned as a fixed sentence with the kind
+/// of the error (`rein::hub::admin::render_push_failure`), not its text.
 pub fn handle_hub_push(
     store: &store::SqliteStore,
     config: &ReinConfig,
     dry_run: bool,
     limit: Option<usize>,
 ) -> anyhow::Result<()> {
-    let report = rein::hub::admin::push_now(store, config, dry_run, limit)?;
+    let report = match rein::hub::admin::push_now(store, config, dry_run, limit) {
+        Ok(report) => report,
+        // The error's own text can quote the database path.
+        Err(error) => anyhow::bail!(rein::hub::admin::render_push_failure(&error)),
+    };
     print!("{}", rein::hub::admin::render_push(&report));
     if !rein::hub::admin::push_succeeded(&report) {
         if report.result == "not_accepted" {

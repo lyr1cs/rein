@@ -2,13 +2,17 @@
 //! and records what the hub answered. When it settled at least one row and
 //! was not stopped, it then takes a second look at the rows the walk left
 //! deferred, and at those only: a row that listed them may be gone by then
-//! ([`Pusher::walk`]).
+//! ([`Pusher::walk`]). Last, every id the hub named in `not_removed` in
+//! this push is sent an item of its own, without the defer rule
+//! ([`Pusher::withdraw_unremoved`]).
 //!
 //! No database transaction is open while a request is in flight: an entry
 //! is resolved (reads, plus one short transaction for its `rev`), the
 //! request is sent, and each answered item is then settled in a transaction
-//! of its own. An entry that changes while its request is in flight keeps
-//! its outbox row, because settling deletes by the `seq` that was read.
+//! of its own. The entries of a page that need no item are settled
+//! together, in one transaction for the page ([`Pusher::settle_waiting`]).
+//! An entry that changes while its request is in flight keeps its outbox
+//! row, because settling deletes by the `seq` that was read.
 //!
 //! Before the walk, a push whose last reconciliation is more than a day
 //! back runs the one `rein hub enable` runs ([`reconcile_if_due`]).
@@ -445,6 +449,10 @@ struct Queued {
     /// item is not sent (a real hash only while the counter was not
     /// repaired in this push: [`outbox::restore_marks`]).
     marks: Vec<Mark>,
+    /// Resolved without the defer rule, for an id the hub named in
+    /// `not_removed` in this push ([`Pusher::withdraw_unremoved`]). The
+    /// last look does not hold its withdraw back either.
+    undeferred: bool,
 }
 
 impl Queued {
@@ -541,6 +549,13 @@ struct Pusher<'a> {
     /// on no real hash is put back for an item that is not sent
     /// ([`outbox::restore_marks`]).
     repaired: std::cell::Cell<bool>,
+    /// Entries that need no item and are not settled yet: those of the
+    /// page being walked ([`Pusher::settle_waiting`]).
+    nothing: Vec<Pending>,
+    /// The ids this push's own settles re-marked because the hub named
+    /// them in `not_removed` ([`outbox::settle_with`]), in the order they
+    /// were heard of, each once.
+    unremoved: Vec<String>,
 }
 
 impl<'a> Pusher<'a> {
@@ -564,6 +579,8 @@ impl<'a> Pusher<'a> {
             batch_bytes: 0,
             listed: outbox::Listed::new(),
             repaired: std::cell::Cell::new(false),
+            nothing: Vec::new(),
+            unremoved: Vec::new(),
         }
     }
 
@@ -581,7 +598,8 @@ impl<'a> Pusher<'a> {
 
     fn walk(&mut self, page_size: usize) -> ReinResult<()> {
         // Rows above this were marked, or moved to the tail, after the
-        // push began; they wait for the next one.
+        // push began; they wait for the next one. (All but the rows of ids
+        // the hub names in `not_removed`: `withdraw_unremoved`, below.)
         let bound = outbox::max_seq(self.store)?;
         let mut deferred: Vec<Pending> = Vec::new();
         let mut after: Option<(i64, String)> = None;
@@ -596,14 +614,18 @@ impl<'a> Pusher<'a> {
                     break 'walk;
                 }
                 after = Some((p.seq, p.memory_id.clone()));
-                if let Some(waiting) = self.look(p)? {
+                if let Some(waiting) = self.look(p, false)? {
                     deferred.push(waiting);
                 }
             }
+            // Before the next page is read: what is settled is not on it.
+            self.settle_waiting()?;
             if last_page {
                 break;
             }
         }
+        // A walk that broke off in the middle of a page.
+        self.settle_waiting()?;
         self.flush()?;
 
         // A second look at the deferred rows, once: a row that listed them
@@ -644,17 +666,66 @@ impl<'a> Pusher<'a> {
             if !may_send {
                 match outbox::resolve_listed(self.store, &p, false, &self.listed) {
                     Ok(Resolution::Defer) => self.report.deferred += 1,
-                    Ok(Resolution::Nothing) => self.settle_unsent(&p)?,
+                    Ok(Resolution::Nothing) => self.settle_unsent(p),
                     Ok(_) => {}
                     Err(_) => self.skip(&p)?,
                 }
                 continue;
             }
-            if self.look(p)?.is_some() {
+            if self.look(p, false)?.is_some() {
                 self.report.deferred += 1;
             }
         }
-        self.flush()
+        self.settle_waiting()?;
+        self.flush()?;
+        self.withdraw_unremoved()
+    }
+
+    /// An item of its own for every id the hub named in `not_removed` in
+    /// this push, sent before the push ends and resolved from the id's
+    /// outbox row as it is now, without the defer rule
+    /// ([`outbox::resolve_undeferred`], which says why this one kind of id
+    /// does not wait). Normally a `withdraw`; a `forget` when the id was
+    /// forgotten meanwhile, an upsert when its memory is live again.
+    ///
+    /// Without it such an id could wait for ever. The settle that heard
+    /// `not_removed` gave its row a fresh `seq`, so neither the walk (the
+    /// row is past its bound) nor the second look (the `seq` it read is
+    /// gone) sends anything for it; and when a later push reconciles
+    /// first, the survivor lists the id again, the id is deferred again,
+    /// and the survivor's upsert gets the same answer. The id's own item
+    /// is what the hub answers `stale` with the `rev` it has, which raises
+    /// the counter ([`Pusher::apply`]); the entry then moves to the tail
+    /// like any stale one.
+    ///
+    /// Each id once per push, also when a request of this pass brings
+    /// more of them. Nothing is sent once the push has stopped or reached
+    /// its item limit: the id stays pending and "may hold", and the next
+    /// push resolves it like any entry.
+    fn withdraw_unremoved(&mut self) -> ReinResult<()> {
+        let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            let waiting: Vec<String> = self
+                .unremoved
+                .iter()
+                .filter(|id| !done.contains(*id))
+                .cloned()
+                .collect();
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            for id in waiting {
+                if self.stopped.is_none() && self.queued < self.max_items {
+                    // Its row as it is now: the settle gave it a new `seq`.
+                    if let Some(p) = outbox::pending_entry(self.store, &id)? {
+                        self.look(p, true)?;
+                    }
+                }
+                done.insert(id);
+            }
+            self.settle_waiting()?;
+            self.flush()?;
+        }
     }
 
     /// An entry that could not be resolved: one damaged row must not end
@@ -675,15 +746,36 @@ impl<'a> Pusher<'a> {
         Ok(())
     }
 
-    /// An entry that needs no send is done.
-    fn settle_unsent(&mut self, pending: &Pending) -> ReinResult<()> {
-        outbox::settle(self.store, pending, &Resolution::Nothing, None)?;
+    /// An entry that needs no send is done; it is settled with the others
+    /// of its page ([`Pusher::settle_waiting`]).
+    fn settle_unsent(&mut self, pending: Pending) {
+        self.nothing.push(pending);
+    }
+
+    /// Settles the entries that needed no send and are still waiting for
+    /// it, in one transaction ([`outbox::settle_nothing`]): after a
+    /// reconciliation the outbox holds a row for every long-term memory,
+    /// nearly all of which need nothing. Called at the end of every page,
+    /// before the next one is read, and wherever the walk goes on to
+    /// something that asks whether anything was settled. Which entries are
+    /// examined, in which order, and what each resolves to are as if each
+    /// had been settled at once: no resolution reads another entry's
+    /// outbox row except through the walk's record of listed ids, and an
+    /// entry that needs nothing lists no id the hub holds.
+    fn settle_waiting(&mut self) -> ReinResult<()> {
+        if self.nothing.is_empty() {
+            return Ok(());
+        }
+        let rows = std::mem::take(&mut self.nothing);
+        outbox::settle_nothing(self.store, &rows)?;
         self.settled_any = true;
         Ok(())
     }
 
-    /// Settles an entry that needs no send; queues any other. Returns the
-    /// entry when it is deferred.
+    /// Hands an entry that needs no send to the page's settle; queues any
+    /// other. Returns the entry when it is deferred. With `undeferred` the
+    /// entry is resolved without the defer rule
+    /// ([`Pusher::withdraw_unremoved`]) and is never deferred.
     ///
     /// No resolved item waits behind a request it is not part of: when the
     /// item would not fit into the request that is being filled, what its
@@ -693,9 +785,13 @@ impl<'a> Pusher<'a> {
     /// back" has one exception, here and in [`Pusher::last_look`] and
     /// [`Pusher::abandon`]: once the `rev` counter was repaired in this
     /// push a real hash is not put back, see [`outbox::restore_marks`].)
-    fn look(&mut self, pending: Pending) -> ReinResult<Option<Pending>> {
+    fn look(&mut self, pending: Pending, undeferred: bool) -> ReinResult<Option<Pending>> {
         loop {
-            let drawn = outbox::resolve_to_send(self.store, &pending, &self.listed);
+            let drawn = if undeferred {
+                outbox::resolve_undeferred(self.store, &pending)
+            } else {
+                outbox::resolve_to_send(self.store, &pending, &self.listed)
+            };
             let Drawn {
                 resolution,
                 marks,
@@ -713,7 +809,7 @@ impl<'a> Pusher<'a> {
             let item = match &resolution {
                 Resolution::Defer => return Ok(Some(pending)),
                 Resolution::Nothing => {
-                    self.settle_unsent(&pending)?;
+                    self.settle_unsent(pending);
                     return Ok(None);
                 }
                 Resolution::Upsert { item, .. } => serde_json::to_vec(&**item)?,
@@ -754,6 +850,7 @@ impl<'a> Pusher<'a> {
                 resolution,
                 item,
                 marks,
+                undeferred,
             });
             self.queued += 1;
             return Ok(None);
@@ -792,9 +889,11 @@ impl<'a> Pusher<'a> {
     /// a withdraw is dropped like any other item that may no longer be
     /// sent. A `forget` is never held back by this, and neither is the
     /// withdraw of an id whose own entry is flagged forgotten (its row
-    /// still exists, so it resolved to a withdraw and not a `forget`): the
-    /// walk did not defer it for the flag, and the request that carries
-    /// only such withdraws does not work the set out.
+    /// still exists, so it resolved to a withdraw and not a `forget`), nor
+    /// the withdraw of an id the hub named in `not_removed` in this push
+    /// ([`Pusher::withdraw_unremoved`]): neither was deferred when it was
+    /// resolved, and the request that carries only such withdraws does not
+    /// work the set out.
     ///
     /// With `sent_before` the items already went out once in this push (in
     /// a request the hub refused as a whole): one that is dropped now keeps
@@ -823,9 +922,12 @@ impl<'a> Pusher<'a> {
             // request carries a withdraw.
             let is_withdraw =
                 |queued: &Queued| matches!(queued.resolution, Resolution::Withdraw { .. });
-            // A withdraw whose entry is flagged forgotten was resolved
-            // without the deferral and is not held back here either.
-            let can_wait = |queued: &Queued| is_withdraw(queued) && !queued.pending.forgotten;
+            // A withdraw whose entry is flagged forgotten, and one for an id
+            // the hub said it did not remove, were resolved without the
+            // deferral and are not held back here either.
+            let can_wait = |queued: &Queued| {
+                is_withdraw(queued) && !queued.pending.forgotten && !queued.undeferred
+            };
             if batch
                 .iter()
                 .zip(&current)
@@ -999,7 +1101,8 @@ impl<'a> Pusher<'a> {
     ///
     /// The `not_removed` of every answer that counts for an id is passed on
     /// when the id's upsert is settled ([`outbox::settle_with`]): the
-    /// listed ids the hub kept get an item of their own.
+    /// listed ids the hub kept are remembered and get an item of their own
+    /// before the push ends ([`Pusher::withdraw_unremoved`]).
     fn apply(&mut self, sent: &[&Queued], answer: &PushResponse) -> ReinResult<()> {
         let sent_revs: std::collections::HashMap<&str, Option<u64>> = sent
             .iter()
@@ -1061,13 +1164,18 @@ impl<'a> Pusher<'a> {
             let kept = not_removed
                 .get(queued.pending.memory_id.as_str())
                 .map_or(&[][..], Vec::as_slice);
-            outbox::settle_with(
+            let unremoved = outbox::settle_with(
                 self.store,
                 &queued.pending,
                 &queued.resolution,
                 Some(status),
                 kept,
             )?;
+            for id in unremoved {
+                if !self.unremoved.contains(&id) {
+                    self.unremoved.push(id);
+                }
+            }
             self.settled_any = true;
             match (&queued.resolution, status) {
                 (Resolution::Upsert { .. }, PushStatus::Unchanged) => self.report.unchanged += 1,
@@ -2448,7 +2556,7 @@ mod tests {
 
             with_pusher(&store, |pusher| {
                 for p in outbox::pending(&store, 10_000).unwrap() {
-                    pusher.look(p).unwrap();
+                    pusher.look(p, false).unwrap();
                 }
                 assert_eq!(pusher.batch.len(), 2, "the survivor and one more");
                 if !refuse_batches {
@@ -2869,7 +2977,10 @@ mod tests {
     /// does, without sending it.
     fn queue_everything(pusher: &mut Pusher<'_>) {
         for p in outbox::pending(pusher.store, 10_000).unwrap() {
-            assert!(pusher.look(p).unwrap().is_none(), "nothing is deferred");
+            assert!(
+                pusher.look(p, false).unwrap().is_none(),
+                "nothing is deferred"
+            );
         }
     }
 
@@ -2892,7 +3003,10 @@ mod tests {
             .contains(&old));
 
         with_pusher(&store, |pusher| {
-            assert!(pusher.look(flagged).unwrap().is_none(), "not deferred");
+            assert!(
+                pusher.look(flagged, false).unwrap().is_none(),
+                "not deferred"
+            );
             assert_eq!(pusher.batch.len(), 1);
             assert!(matches!(
                 pusher.batch[0].resolution,
@@ -2924,6 +3038,7 @@ mod tests {
                 resolution: Resolution::Withdraw { rev: 1 },
                 item: Vec::new(),
                 marks: Vec::new(),
+                undeferred: false,
             };
             assert_eq!(pusher.last_look(&[queued], false).unwrap(), [false]);
         });
@@ -3205,7 +3320,7 @@ mod tests {
             with_pusher(&store, |pusher| {
                 // The dropped item is resolved first: its draw is the one
                 // that changes `old` from its hash to `?`.
-                assert!(pusher.look(entry(&first)).unwrap().is_none());
+                assert!(pusher.look(entry(&first), false).unwrap().is_none());
                 assert_eq!(
                     pusher.batch[0].marks,
                     [
@@ -3219,7 +3334,7 @@ mod tests {
                         },
                     ]
                 );
-                assert!(pusher.look(entry(&other)).unwrap().is_none());
+                assert!(pusher.look(entry(&other), false).unwrap().is_none());
                 assert_eq!(pusher.batch.len(), 2);
                 assert!(
                     pusher.batch[1].marks.iter().all(|m| m.memory_id != old),
@@ -3356,7 +3471,7 @@ mod tests {
         let requests = stub.requests().len();
         with_pusher(&store, |pusher| {
             for p in outbox::pending(&store, 10_000).unwrap() {
-                pusher.look(p).unwrap();
+                pusher.look(p, false).unwrap();
             }
             assert_eq!(pusher.batch.len(), 4, "the replaced id waits");
             for (id, _) in &before {
@@ -3380,7 +3495,7 @@ mod tests {
         let requests = stub.requests().len();
         with_pusher(&store, |pusher| {
             for p in outbox::pending(&store, 10_000).unwrap() {
-                pusher.look(p).unwrap();
+                pusher.look(p, false).unwrap();
             }
             // The last look before sending cannot read the outbox.
             store
@@ -4528,9 +4643,9 @@ mod tests {
     /// The hub stored the successor and did not remove the id it replaces
     /// (the successor's `rev` was not above the hub's last one for that
     /// id). The device must not believe the id is gone: it keeps the id as
-    /// maybe held and pending, sends a `withdraw` of its own, learns from
-    /// the `stale` answer how far the counter is behind, and the withdraw
-    /// after that is accepted.
+    /// maybe held and pending, sends a `withdraw` of its own in the same
+    /// push, learns from the `stale` answer how far the counter is behind,
+    /// and the withdraw of the next push is accepted.
     #[test]
     fn a_replaced_id_the_hub_did_not_remove_is_withdrawn_by_an_item_of_its_own() {
         let stub = not_removing_stub();
@@ -4540,23 +4655,23 @@ mod tests {
         let new = stm(&store, "new");
         store.mark_superseded(&old, &new).unwrap();
 
+        // The upsert, and the id's own withdraw with a `rev` the hub is
+        // ahead of.
         let report = push(&store);
         assert_eq!(report.result, "ok");
-        assert_eq!((report.upserted, report.withdrawn), (1, 0));
-        let upsert = all_items(&stub).pop().unwrap();
+        assert_eq!((report.upserted, report.withdrawn, report.stale), (1, 0, 1));
+        let upsert = all_items(&stub)
+            .into_iter()
+            .rfind(|item| item["op"] == "upsert")
+            .unwrap();
         assert_eq!(upsert["origin_id"], new.as_str());
         assert_eq!(upsert["supersedes"], json!([old]));
         assert!(held(&store, &new), "the successor was stored");
         assert!(maybe(&store, &old), "not a tombstone: the hub kept it");
         assert_eq!(outbox_ids(&store), [old.clone()], "and it is pending");
-        assert!(withdrawals(&stub).is_empty(), "not in the same push");
         assert_eq!(report.remaining, 1);
-
-        // Its own withdraw, with a `rev` the hub is ahead of.
-        let report = push(&store);
-        assert_eq!((report.withdrawn, report.stale), (0, 1));
         let sent_withdraws = withdrawals(&stub);
-        assert_eq!(sent_withdraws.len(), 1);
+        assert_eq!(sent_withdraws.len(), 1, "in the same push");
         assert_eq!(sent_withdraws[0]["origin_id"], old.as_str());
         assert!(rev_of(&sent_withdraws[0]) <= hub_rev());
         let counter: u64 = state::get(store.conn(), state::KEY_REV)
@@ -4565,8 +4680,6 @@ mod tests {
             .parse()
             .unwrap();
         assert!(counter >= hub_rev(), "the stale answer raised the counter");
-        assert!(maybe(&store, &old));
-        assert_eq!(outbox_ids(&store), [old.clone()]);
 
         // And the one that is accepted.
         let report = push(&store);
@@ -4582,7 +4695,8 @@ mod tests {
 
     /// `not_removed` is honoured for `unchanged` as for `stored`, and for
     /// a replaced id whose memory row is gone (the source of a
-    /// consolidation): its entry is created when it has none.
+    /// consolidation): its entry is created when it has none, and its own
+    /// withdraw goes out in the same push.
     #[test]
     fn a_replaced_id_without_a_row_or_an_entry_that_was_not_removed_gets_an_entry() {
         let stub = StubServer::start_with(|req| {
@@ -4619,13 +4733,11 @@ mod tests {
         assert_eq!(outbox_ids(&store), [survivor.clone()]);
 
         let report = push(&store);
-        assert_eq!((report.unchanged, report.withdrawn), (1, 0));
+        assert_eq!((report.unchanged, report.withdrawn), (1, 1));
         assert!(held(&store, &survivor));
-        assert!(maybe(&store, source), "kept as maybe held");
-        assert_eq!(outbox_ids(&store), [source], "with an entry of its own");
-
-        let report = push(&store);
-        assert_eq!(report.withdrawn, 1);
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 1);
+        assert_eq!(sent_withdraws[0]["origin_id"], source);
         assert_eq!(sent(&store, source), None);
         assert!(outbox_ids(&store).is_empty());
     }
@@ -5040,10 +5152,10 @@ mod tests {
     // ── `not_removed`, the cases around it ──────────────────────────────
 
     /// The replaced id is forgotten while its successor's upsert is in
-    /// flight, and the hub says it did not remove it: the id is kept as
-    /// maybe held, and the next push sends `forget` for it.
+    /// flight, and the hub says it did not remove it: the id's own item,
+    /// sent in the same push, is a `forget`, not a `withdraw`.
     #[test]
-    fn a_not_removed_id_forgotten_while_the_upsert_was_in_flight_is_forgotten_next() {
+    fn a_not_removed_id_forgotten_while_the_upsert_was_in_flight_is_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("memories.db");
         let mut acted = false;
@@ -5073,15 +5185,13 @@ mod tests {
         let new = stm(&store, "new");
         store.mark_superseded(&old, &new).unwrap();
 
-        let report = push(&store);
-        assert_eq!((report.upserted, report.forgotten), (1, 0));
-        assert!(store.get(&old).is_err(), "forgotten meanwhile");
-        assert!(maybe(&store, &old), "not a tombstone: the hub kept it");
-        assert!(outbox_ids(&store).contains(&old));
-
         let before = stub.requests().len();
         let report = push(&store);
-        assert_eq!((report.result, report.forgotten), ("ok", 1));
+        assert_eq!(
+            (report.result, report.upserted, report.forgotten),
+            ("ok", 1, 1)
+        );
+        assert!(store.get(&old).is_err(), "forgotten meanwhile");
         let later = items_after(&stub, before);
         assert!(later
             .iter()
@@ -5192,11 +5302,13 @@ mod tests {
         assert!(outbox_ids(&store).is_empty());
     }
 
-    /// The hub did not remove an id that a second live row lists as well:
-    /// the id is kept as maybe held and waits for that row, and sends its
-    /// own withdraw only once that row's upsert was accepted.
+    /// The hub did not remove an id that a second live row lists as well,
+    /// and that row's upsert is rejected. The id does not wait for it: the
+    /// hub holds the first survivor and has said that it kept the id, so
+    /// the id's own withdraw goes out in the same push. (Before, it stayed
+    /// deferred behind the second survivor.)
     #[test]
-    fn a_not_removed_id_that_another_live_row_lists_stays_deferred_behind_it() {
+    fn a_not_removed_id_that_another_live_row_lists_is_withdrawn_all_the_same() {
         let accepting = Arc::new(Mutex::new(false));
         let accepting_in_stub = Arc::clone(&accepting);
         let second = Arc::new(Mutex::new(String::new()));
@@ -5211,9 +5323,11 @@ mod tests {
                 .map(|item| {
                     if item["origin_id"] == second.as_str() {
                         json!({"origin_id": item["origin_id"], "status": "rejected"})
-                    } else {
+                    } else if item["op"] == "upsert" {
                         json!({"origin_id": item["origin_id"], "status": "stored",
                                "not_removed": item["supersedes"]})
+                    } else {
+                        json!({"origin_id": item["origin_id"], "status": "removed"})
                     }
                 })
                 .collect();
@@ -5226,33 +5340,31 @@ mod tests {
         *second.lock().unwrap() = other.clone();
 
         let report = push(&store);
-        assert_eq!((report.upserted, report.rejected), (1, 1));
-        assert!(held(&store, &first));
-        assert!(maybe(&store, source), "the hub kept it");
-        let mut pending = outbox_ids(&store);
-        pending.sort();
-        let mut expected = vec![source.to_string(), other.clone()];
-        expected.sort();
-        assert_eq!(pending, expected);
-        assert!(is_deferred(&store, source), "behind the second survivor");
-
-        let report = push(&store);
         assert_eq!(
-            (report.rejected, report.withdrawn, report.deferred),
-            (1, 0, 1)
+            (
+                report.upserted,
+                report.rejected,
+                report.withdrawn,
+                report.deferred
+            ),
+            (1, 1, 1, 0)
         );
-        assert!(withdrawals(&stub).is_empty());
-        assert!(maybe(&store, source));
-
-        // Once the second survivor is accepted the id sends its own item.
-        *accepting.lock().unwrap() = true;
-        let report = push(&store);
-        assert_eq!(report.result, "ok");
-        assert_eq!((report.upserted, report.withdrawn), (1, 1));
+        assert!(held(&store, &first));
         let sent_withdraws = withdrawals(&stub);
         assert_eq!(sent_withdraws.len(), 1);
         assert_eq!(sent_withdraws[0]["origin_id"], source);
-        assert_eq!(sent(&store, source), None);
+        assert_eq!(sent(&store, source), None, "removed, and its row is gone");
+        assert_eq!(outbox_ids(&store), [other.clone()]);
+
+        // The second survivor no longer has anything to replace.
+        *accepting.lock().unwrap() = true;
+        let before = stub.requests().len();
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.withdrawn), (1, 0));
+        let later = items_after(&stub, before);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0]["supersedes"], json!([]));
         assert!(outbox_ids(&store).is_empty());
     }
 
@@ -6238,8 +6350,45 @@ mod tests {
             let report = run_push_with(&store, &config(), PushOptions::default(), settings());
             assert_eq!(report.map(|r| r.result).ok(), Some(expected), "{key}");
         }
-        // `allow_http` that is not text is off: the loopback stub is
-        // reached all the same, and a push goes through.
+        // `allow_http` that is not text is off. With a plain-http hub that
+        // is not on this machine the push therefore ends `config`, at the
+        // URL policy, before a client exists: had the damaged value read
+        // as "allowed", the client would have been built and the guard in
+        // `HubClient::push_body` (unit tests send to loopback only) would
+        // have ended the push `unreachable` instead. Nothing leaves this
+        // process either way; the name is a reserved one.
+        let elsewhere = "http://hub.invalid/base";
+        for (allow_http, expected) in [
+            (rusqlite::types::Value::Blob(vec![0xff, 0x00]), "config"),
+            (rusqlite::types::Value::Blob(b"1".to_vec()), "config"),
+            // The contrast: text `1` passes the policy and is stopped by
+            // that guard, without a request.
+            (rusqlite::types::Value::Text("1".into()), "unreachable"),
+        ] {
+            let store = hub_store(elsewhere);
+            ltm(&store, "pending");
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO hub_state (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![state::KEY_ALLOW_HTTP, allow_http],
+                )
+                .unwrap();
+            let report = push(&store);
+            assert_eq!(report.result, expected, "{allow_http:?}");
+            assert_eq!(report.upserted, 0);
+            assert_eq!(outbox_ids(&store).len(), 1, "still pending");
+            // Ended at the policy, nothing was drawn. (Stopped by the
+            // guard, the item had been drawn and keeps its "may hold".)
+            assert_eq!(
+                sent_rows(&store),
+                i64::from(expected != "config"),
+                "{allow_http:?}"
+            );
+        }
+        assert!(stub.requests().is_empty(), "the stub saw nothing");
+        // And a loopback hub needs no `allow_http`, damaged or not.
         let store = hub_store(&stub.url);
         ltm(&store, "pending");
         store
@@ -6251,5 +6400,310 @@ mod tests {
             )
             .unwrap();
         assert_eq!(push(&store).upserted, 1);
+    }
+
+    // ── an id the hub reported in `not_removed` gets its own withdraw ────
+
+    fn counter(store: &SqliteStore) -> u64 {
+        state::get(store.conn(), state::KEY_REV)
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// The loop this closes: the hub stores a successor and keeps the id it
+    /// replaces (`not_removed`), the id is put in the queue again, and a
+    /// push that reconciles first lists it on the successor again, defers
+    /// it again and gets the same answer, for ever, without the hub ever
+    /// being asked about the id itself. So the id's own `withdraw` goes
+    /// out in the push that heard `not_removed`, undeferred. Its `stale`
+    /// answer raises the counter, and the push after that (one that
+    /// reconciles first) gets the successor's upsert and the withdraw
+    /// accepted.
+    #[test]
+    fn an_id_the_hub_did_not_remove_is_withdrawn_in_the_same_push() {
+        let stub = not_removing_stub();
+        let store = hub_store(&stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        assert!(counter(&store) < hub_rev());
+
+        // Push 1: `stored` with `not_removed`, then the id's own withdraw,
+        // answered `stale` with the hub's higher `rev`.
+        let before = stub.requests().len();
+        let report = push(&store);
+        let sent_now = items_after(&stub, before);
+        assert_eq!(sent_now.len(), 2, "{sent_now:?}");
+        assert_eq!(sent_now[0]["op"], "upsert");
+        assert_eq!(sent_now[0]["supersedes"], json!([old]));
+        assert_eq!(sent_now[1]["op"], "withdraw");
+        assert_eq!(sent_now[1]["origin_id"], old.as_str());
+        assert_eq!(
+            (
+                report.upserted,
+                report.withdrawn,
+                report.stale,
+                report.deferred
+            ),
+            (1, 0, 1, 0)
+        );
+        assert!(counter(&store) >= hub_rev(), "the stale answer raised it");
+        assert!(maybe(&store, &old));
+        assert_eq!(outbox_ids(&store), [old.clone()], "still pending");
+
+        // Push 2 reconciles first: the successor lists the id again, and
+        // its upsert now draws a `rev` above the hub's.
+        reconcile_is_due(&store);
+        let before = stub.requests().len();
+        let report = push(&store);
+        let sent_now = items_after(&stub, before);
+        let upsert = sent_now.iter().find(|item| item["op"] == "upsert").unwrap();
+        assert_eq!(upsert["origin_id"], new.as_str());
+        assert_eq!(upsert["supersedes"], json!([old]));
+        assert!(rev_of(upsert) > hub_rev());
+        assert!(
+            sent_now
+                .iter()
+                .any(|item| item["op"] == "withdraw" && item["origin_id"] == old.as_str()),
+            "an item of its own in this push too: {sent_now:?}"
+        );
+        assert_eq!(report.result, "ok");
+        assert_eq!(report.deferred, 0);
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "a tombstone");
+        assert!(held(&store, &new));
+        assert!(outbox_ids(&store).is_empty(), "nothing is pending");
+    }
+
+    /// The same, against a hub that names the id in `not_removed` every
+    /// time and accepts the id's own withdraw from the second one on: the
+    /// push that reconciles first converges all the same, because the id's
+    /// own withdraw does not wait for the successor that lists it.
+    #[test]
+    fn an_id_the_hub_keeps_reporting_as_not_removed_converges() {
+        let mut withdraws = 0usize;
+        let stub = StubServer::start_with(move |req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    if item["op"] == "upsert" {
+                        return json!({"origin_id": item["origin_id"], "status": "stored",
+                                      "rev": item["rev"], "not_removed": item["supersedes"]});
+                    }
+                    withdraws += 1;
+                    if withdraws == 1 {
+                        json!({"origin_id": item["origin_id"], "status": "stale",
+                               "rev": hub_rev()})
+                    } else {
+                        json!({"origin_id": item["origin_id"], "status": "removed",
+                               "rev": item["rev"]})
+                    }
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+
+        let report = push(&store);
+        assert_eq!((report.upserted, report.stale, report.deferred), (1, 1, 0));
+        assert_eq!(withdrawals(&stub).len(), 1);
+        assert_eq!(outbox_ids(&store), [old.clone()]);
+
+        reconcile_is_due(&store);
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.withdrawn, report.deferred),
+            (1, 1, 0)
+        );
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 2);
+        assert!(sent_withdraws
+            .iter()
+            .all(|item| item["origin_id"] == old.as_str()));
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "a tombstone");
+        assert!(outbox_ids(&store).is_empty(), "nothing is pending");
+    }
+
+    /// The successor is edited while its upsert is in flight, so its entry
+    /// stays and still lists the id the hub did not remove. The id's own
+    /// withdraw goes out in this push all the same: neither the defer rule
+    /// nor the re-check before the request holds it back.
+    #[test]
+    fn a_not_removed_id_is_withdrawn_although_a_live_entry_still_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let mut acted = false;
+        let stub = StubServer::start_with(move |req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    if item["op"] != "upsert" {
+                        return json!({"origin_id": item["origin_id"], "status": "removed"});
+                    }
+                    if !item["supersedes"].as_array().unwrap().is_empty() && !acted {
+                        acted = true;
+                        let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+                        let mut edited = other.get(item["origin_id"].as_str().unwrap()).unwrap();
+                        edited.content = "new, edited meanwhile".into();
+                        other.update(&edited).unwrap();
+                    }
+                    json!({"origin_id": item["origin_id"], "status": "stored",
+                           "not_removed": item["supersedes"]})
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = file_store(&dir, &stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+
+        let report = push(&store);
+        assert_eq!(
+            (report.upserted, report.withdrawn, report.deferred),
+            (1, 1, 0)
+        );
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 1);
+        assert_eq!(sent_withdraws[0]["origin_id"], old.as_str());
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "a tombstone");
+        // The successor's entry was marked again by the edit and stays; it
+        // still lists the id.
+        assert_eq!(outbox_ids(&store), [new.clone()]);
+        assert_eq!(
+            outbox::pending_entry(&store, &new)
+                .unwrap()
+                .unwrap()
+                .supersedes,
+            [old.clone()]
+        );
+
+        let report = push(&store);
+        assert_eq!(
+            (report.result, report.upserted, report.withdrawn),
+            ("ok", 1, 0)
+        );
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// At the item limit the id's own withdraw is not sent by that push;
+    /// the id stays pending as "may hold" and a later push sends it.
+    #[test]
+    fn a_not_removed_id_past_the_item_limit_is_withdrawn_by_the_next_push() {
+        let stub = not_removing_stub();
+        let store = hub_store(&stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+
+        let report = push_limited(&store, 1);
+        assert_eq!((report.upserted, report.stale), (1, 0));
+        assert!(withdrawals(&stub).is_empty());
+        assert!(maybe(&store, &old));
+        assert_eq!(outbox_ids(&store), [old.clone()]);
+
+        let report = push(&store);
+        assert_eq!(report.stale, 1);
+        assert_eq!(withdrawals(&stub).len(), 1);
+    }
+
+    // ── what the rows a reconciliation adds cost ────────────────────────
+
+    /// `rows` long-term memories, all held with their current content, in
+    /// an outbox a reconciliation has just filled; returns how many write
+    /// transactions the push that settles them began.
+    fn begins_to_settle(rows: usize, page_size: usize) -> usize {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        for n in 0..rows {
+            ltm(&store, &format!("memory {n}"));
+        }
+        assert_eq!(push(&store).upserted, rows);
+        reconcile_is_due(&store);
+        let before = stub.requests().len();
+        outbox::IMMEDIATE_BEGINS.with(|count| count.set(0));
+        let report = run_push_with(
+            &store,
+            &config(),
+            PushOptions::default(),
+            Settings {
+                page_size,
+                ..settings()
+            },
+        )
+        .unwrap();
+        let begins = outbox::IMMEDIATE_BEGINS.with(std::cell::Cell::get);
+        assert_eq!((report.result, report.remaining), ("ok", 0));
+        assert_eq!(stub.requests().len(), before, "nothing was sent");
+        assert!(outbox_ids(&store).is_empty());
+        begins
+    }
+
+    /// The rows of a page that need nothing are settled in one write
+    /// transaction, however many they are: one per page, not one per row.
+    #[test]
+    fn a_page_of_rows_that_need_nothing_is_settled_in_one_transaction() {
+        // One page each: the number of rows changes nothing.
+        let few = begins_to_settle(20, PAGE_SIZE);
+        let many = begins_to_settle(120, PAGE_SIZE);
+        assert_eq!(few, many, "per page, not per row");
+        assert!(few <= 3, "the reconciliation and the page: {few}");
+        // Ten rows a page: five more pages, five more transactions.
+        let ten_pages = begins_to_settle(100, 10);
+        let five_pages = begins_to_settle(50, 10);
+        assert_eq!(ten_pages - five_pages, 5);
+    }
+
+    /// The rows a reconciliation adds for memories the hub already holds
+    /// with their current content need nothing from the hub, so they are
+    /// settled whether or not it can be reached: here every one of them is
+    /// gone after a push that ends `unreachable`, and only the changed
+    /// memory, whose item could not be delivered, stays pending. What does
+    /// keep them pending is a push that never walks the queue (here: no
+    /// token) or stops before it reaches them.
+    #[test]
+    fn rows_a_reconciliation_added_settle_although_the_hub_is_unreachable() {
+        let accepting = Arc::new(Mutex::new(true));
+        let accepting_in_stub = Arc::clone(&accepting);
+        let stub = StubServer::start_with(move |req| {
+            if *accepting_in_stub.lock().unwrap() {
+                accept(req)
+            } else {
+                (503, String::new())
+            }
+        });
+        let store = hub_store(&stub.url);
+        let ids: Vec<String> = (0..30)
+            .map(|n| ltm(&store, &format!("memory {n}")))
+            .collect();
+        assert_eq!(push(&store).upserted, 30);
+        *accepting.lock().unwrap() = false;
+        set_content(&store, &ids[0], "changed");
+        reconcile_is_due(&store);
+
+        // No token: the push ends before the lock and reconciles nothing.
+        let report = run_push_with(
+            &store,
+            &config(),
+            PushOptions::default(),
+            settings_without_a_token(),
+        )
+        .unwrap();
+        assert_eq!((report.result, report.remaining), ("unauthorized", 1));
+
+        let report = push(&store);
+        assert_eq!(report.result, "unreachable");
+        assert_eq!(report.remaining, 1, "only the changed memory");
+        assert_eq!(outbox_ids(&store), [ids[0].clone()]);
+        assert!(maybe(&store, &ids[0]), "its item was on the wire");
     }
 }

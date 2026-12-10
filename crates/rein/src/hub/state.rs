@@ -21,8 +21,11 @@
 //! [`get`], [`read`], [`set`], [`is_enabled`], [`raise_rev`] and
 //! [`raise_rev_at`] open none.
 //!
-//! A value that is not text reads as missing ([`get`]); the `rev` counter
-//! has its own test for what can be read ([`draw_rev_at`]).
+//! A value that is not text reads as missing ([`get`]), with two
+//! exceptions: the `rev` counter has its own test for what can be read
+//! ([`draw_rev_at`]), and `ever_enabled` is read by [`ever_enabled`], for
+//! which a row with any value but the text `0` means enabled: missing is
+//! the unsafe side there.
 
 use crate::store::SqliteStore;
 use crate::types::error::{ReinError, ReinResult};
@@ -35,6 +38,7 @@ pub const KEY_ALLOW_HTTP: &str = "allow_http";
 pub const KEY_DB_PATH: &str = "db_path";
 pub const KEY_PUSH_AFTER_GC: &str = "push_after_gc";
 /// `'1'` once `rein hub enable` has run on this database; never cleared.
+/// Read through [`ever_enabled`] only.
 pub const KEY_EVER_ENABLED: &str = "ever_enabled";
 pub const KEY_LAST_PUSH_AT: &str = "last_push_at";
 pub const KEY_LAST_PUSH_RESULT: &str = "last_push_result";
@@ -102,6 +106,52 @@ pub fn set(conn: &Connection, key: &str, value: &str) -> ReinResult<()> {
         rusqlite::params![key, value],
     )?;
     Ok(())
+}
+
+/// Whether `rein hub enable` ever ran on this database, as every reader of
+/// [`KEY_EVER_ENABLED`] decides it: no row means never; a row means
+/// enabled, whatever it holds (a BLOB, text that is not UTF-8, any other
+/// text), except the text `0`. `rein hub enable` writes `1` and nothing
+/// writes `0`, so in practice a row means enabled.
+///
+/// A damaged value must read as enabled: the notes are gated on this
+/// (`crate::hub::outbox`), and a forget whose flag is not written reaches
+/// the hub as a plain `withdraw`. An error (a database without the
+/// `hub_state` table included) is returned; each caller says what it makes
+/// of one.
+pub(crate) fn ever_enabled(conn: &Connection) -> rusqlite::Result<bool> {
+    let stored: Option<bool> = conn
+        .query_row(
+            "SELECT value FROM hub_state WHERE key = ?1",
+            rusqlite::params![KEY_EVER_ENABLED],
+            |row| {
+                Ok(!matches!(
+                    row.get_ref(0)?,
+                    rusqlite::types::ValueRef::Text(b"0")
+                ))
+            },
+        )
+        .optional()?;
+    Ok(stored.unwrap_or(false))
+}
+
+/// Whether [`KEY_EVER_ENABLED`] has a row whose value is not the text `1`
+/// that `rein hub enable` writes: a damaged value, which `rein doctor`
+/// reports ([`ever_enabled`] says how it is read).
+pub(crate) fn ever_enabled_is_damaged(conn: &Connection) -> rusqlite::Result<bool> {
+    let stored: Option<bool> = conn
+        .query_row(
+            "SELECT value FROM hub_state WHERE key = ?1",
+            rusqlite::params![KEY_EVER_ENABLED],
+            |row| {
+                Ok(!matches!(
+                    row.get_ref(0)?,
+                    rusqlite::types::ValueRef::Text(b"1")
+                ))
+            },
+        )
+        .optional()?;
+    Ok(stored.unwrap_or(false))
 }
 
 /// Whether hub sync is switched on. False on any error, including a

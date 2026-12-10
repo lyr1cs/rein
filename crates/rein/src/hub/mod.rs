@@ -4,7 +4,10 @@
 //! Schema version 6 (`store/schema.rs`, `create_hub_outbox`) adds three
 //! tables and four triggers. The triggers only mark a memory id as dirty in
 //! `hub_outbox`; they decide nothing. `hub_state` holds the switch and the
-//! other settings, `hub_sent` what the hub holds from this device.
+//! other settings, `hub_sent` what the hub holds from this device. The
+//! triggers name `hub_state` and `hub_outbox`, so every database needs both
+//! tables, enabled or not; an open recreates a missing one
+//! (`heal_hub_tables`).
 //!
 //! `rein sync`, `src/sync/` and `[sync]` are the Supermemory integration and
 //! have nothing to do with this module.
@@ -20,7 +23,7 @@ pub mod push;
 pub mod state;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::state;
     use crate::store::provenance::{Provenance, ProvenanceOrigin};
     use crate::store::SqliteStore;
@@ -646,5 +649,88 @@ mod tests {
             .unwrap();
         assert_eq!(live as usize, MEMORIES, "nothing was merged");
         assert_eq!(outbox(conn), before, "after the vec-dedup passes");
+    }
+
+    /// What a write to `memories` does while one hub table is missing, as
+    /// observed: SQLite resolves the tables of a trigger's program when the
+    /// statement that fires it is prepared, whatever the trigger's `WHEN`
+    /// then says. So without `hub_outbox` or `hub_state`, storing a memory,
+    /// deleting one and changing a column the update trigger names all fail
+    /// with "no such table", whether the switch is on, off or was never
+    /// set. An update that names none of those columns goes through.
+    /// `hub_sent` is in no trigger: plain writes go through without it, and
+    /// only a forget fails (once the hub was ever enabled). The next open
+    /// recreates a missing table (`store/schema.rs`, `heal_hub_tables`).
+    #[test]
+    fn a_missing_hub_table_fails_writes_to_memories_as_observed() {
+        const NOTE: &str = crate::hub::outbox::FORGET_NOTE_FAILED;
+        for table in ["hub_outbox", "hub_state", "hub_sent"] {
+            for (enabled, ever) in [(Some("1"), true), (Some("0"), true), (None, false)] {
+                let case = format!("{table}, switch {enabled:?}");
+                let store = SqliteStore::in_memory().unwrap();
+                let conn = store.conn();
+                if let Some(value) = enabled {
+                    state::set(conn, state::KEY_ENABLED, value).unwrap();
+                }
+                if ever {
+                    state::set(conn, state::KEY_EVER_ENABLED, "1").unwrap();
+                }
+                let kept = store.store(memory("t", "kept", MemoryLayer::LTM)).unwrap();
+                let gone = store.store(memory("t", "gone", MemoryLayer::LTM)).unwrap();
+                let forgot = store
+                    .store(memory("t", "forgot", MemoryLayer::LTM))
+                    .unwrap();
+                conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+
+                let text = |result: ReinResult<()>| match result {
+                    Ok(()) => "ok".to_string(),
+                    Err(error) => error.to_string(),
+                };
+                let stored = text(
+                    store
+                        .store(memory("t", "new", MemoryLayer::LTM))
+                        .map(|_| ()),
+                );
+                let mut changed = store.get(&kept).unwrap();
+                changed.content = "changed".into();
+                let updated = text(store.update(&changed));
+                let unnamed = conn.execute(
+                    "UPDATE memories SET strength = 0.5 WHERE id = ?1",
+                    rusqlite::params![kept],
+                );
+                let deleted = text(store.delete(&gone));
+                let forgotten = text(store.delete_forgetting(&forgot));
+
+                assert_eq!(unnamed.ok(), Some(1), "{case}");
+                let no_table = format!("database error: no such table: main.{table}");
+                let in_a_trigger = table != "hub_sent";
+                let plain = if in_a_trigger {
+                    no_table.as_str()
+                } else {
+                    "ok"
+                };
+                assert_eq!(stored, plain, "{case}: store");
+                assert_eq!(updated, plain, "{case}: update");
+                assert_eq!(deleted, plain, "{case}: delete");
+                let forget = match (table, ever) {
+                    // Nobody can say the hub was ever enabled: the note
+                    // writes nothing and the delete trigger fails.
+                    ("hub_state", _) | ("hub_outbox", false) => no_table.clone(),
+                    ("hub_sent", false) => "ok".to_string(),
+                    _ => format!("config error: {NOTE}"),
+                };
+                assert_eq!(forgotten, forget, "{case}: forget");
+                // What failed changed nothing.
+                let rows: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                    .unwrap();
+                let expected = match (in_a_trigger, ever) {
+                    (true, _) => 3,
+                    (false, true) => 3, // one stored, one deleted, the forget failed
+                    (false, false) => 2, // one stored, one deleted, one forgotten
+                };
+                assert_eq!(rows, expected, "{case}: rows");
+            }
+        }
     }
 }

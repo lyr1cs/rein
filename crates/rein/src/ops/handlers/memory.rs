@@ -1917,10 +1917,12 @@ mod tests {
             crate::types::Source::Manual,
         );
         let id = store.store(memory).expect("store");
+        // A table the note cannot read. (A table that is missing would be
+        // recreated by the open the op starts with: `heal_hub_tables`.)
         store
             .conn()
-            .execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_away")
-            .expect("rename");
+            .execute_batch("DROP TABLE hub_sent; CREATE TABLE hub_sent (other TEXT);")
+            .expect("replace the table");
 
         let error = runtime
             .forget(ForgetParams { id: id.clone() })

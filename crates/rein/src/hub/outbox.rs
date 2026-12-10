@@ -36,8 +36,10 @@ use rusqlite::{Connection, OptionalExtension};
 ///   first, the id sends that `withdraw` at once, or its own upsert when it
 ///   is live again itself;
 /// - the hub acknowledged a survivor's upsert and named the id in
-///   `not_removed` ([`settle_with`]): the id sends its own `withdraw` once
-///   no live row lists it;
+///   `not_removed` ([`settle_with`]): the id sends its own `withdraw` in
+///   that same push, whether or not a live row lists it
+///   ([`resolve_undeferred`]), or in a later one when that push stopped or
+///   reached its item limit first;
 /// - the `rev` counter was repaired ([`mark_held_as_maybe`]): the id is
 ///   marked dirty and examined again like any pending entry. It sends an
 ///   upsert when its memory is live, a `forget` when its memory is gone
@@ -369,13 +371,15 @@ fn append_supersedes(conn: &Connection, target: &str, ids: &[String]) -> rusqlit
     Ok(())
 }
 
-/// Whether `rein hub enable` ever ran on this database. The notes below
+/// Whether `rein hub enable` ever ran on this database
+/// ([`state::ever_enabled`]: a row under `ever_enabled` with any value but
+/// the text `0`, so a damaged value reads as enabled). The notes below
 /// keep what a later enable could not reconstruct, which only matters once
 /// the hub has been used; before that they record nothing, so a database
 /// that never uses the hub gets no outbox rows. False on any error,
 /// including a database without the hub tables.
 fn hub_ever_enabled(conn: &Connection) -> bool {
-    matches!(state::get(conn, state::KEY_EVER_ENABLED), Ok(Some(value)) if value == "1")
+    state::ever_enabled(conn).unwrap_or(false)
 }
 
 /// A note other than the forget note must never fail the write it rides on.
@@ -464,8 +468,10 @@ pub fn note_resurrections(conn: &Connection, victim: &str) {
 
 /// [`hub_ever_enabled`] for the forget note, which must not be lost to an
 /// error: a database without the `hub_state` table was never enabled, and
-/// any other failure to read the row is returned. Two reads on a database
-/// that never enabled the hub (the schema, then the row).
+/// any other failure to read the row is returned. The row is read like
+/// everywhere ([`state::ever_enabled`]): a damaged value is enabled, and
+/// the flag is written. Two reads on a database that never enabled the hub
+/// (the schema, then the row).
 fn hub_ever_enabled_or_error(conn: &Connection) -> rusqlite::Result<bool> {
     let has_table: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master
@@ -476,19 +482,7 @@ fn hub_ever_enabled_or_error(conn: &Connection) -> rusqlite::Result<bool> {
     if !has_table {
         return Ok(false);
     }
-    let enabled: Option<bool> = conn
-        .query_row(
-            "SELECT value FROM hub_state WHERE key = ?1",
-            rusqlite::params![state::KEY_EVER_ENABLED],
-            |row| {
-                Ok(matches!(
-                    row.get_ref(0)?,
-                    rusqlite::types::ValueRef::Text(b"1")
-                ))
-            },
-        )
-        .optional()?;
-    Ok(enabled.unwrap_or(false))
+    state::ever_enabled(conn)
 }
 
 /// What a forget returns when its note could not be written
@@ -542,6 +536,13 @@ pub fn note_forgotten(conn: &Connection, memory_id: &str) -> rusqlite::Result<()
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many write transactions of their own (`BEGIN IMMEDIATE`, not a
+    /// savepoint) this thread began through [`in_transaction`].
+    pub(crate) static IMMEDIATE_BEGINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Rolls a transaction back when it is dropped while still armed, which is
 /// what happens when the body it was opened for panics.
 struct RollbackOnUnwind<'a> {
@@ -576,6 +577,10 @@ pub(crate) fn in_transaction<T>(
             "ROLLBACK TO hub_outbox; RELEASE hub_outbox",
         )
     };
+    #[cfg(test)]
+    if conn.is_autocommit() {
+        IMMEDIATE_BEGINS.with(|count| count.set(count.get() + 1));
+    }
     conn.execute_batch(begin)?;
     let mut unwinding = RollbackOnUnwind {
         conn,
@@ -823,8 +828,10 @@ thread_local! {
 /// are written together or not at all. Returns what the marking returned.
 /// The caller holds the push lock (see [`mark_for_reconciliation`]).
 ///
-/// It only adds rows and ids to lists. Nothing is reset, no pending row is
-/// moved, `hub_sent` is not written, and nothing is sent: the walk of a
+/// It only adds rows and ids to lists (a list it appends to is written
+/// anew as the ids that could be read: one that could not be read, or held
+/// things that are not ids, loses those). Nothing is reset, no pending row
+/// is moved, `hub_sent` is not written, and nothing is sent: the walk of a
 /// push then resolves each row like any other, and a row whose memory the
 /// hub holds with its current hash, and that replaces nothing the hub
 /// holds, resolves to nothing and is settled without a request. What it
@@ -832,8 +839,8 @@ thread_local! {
 /// (three and the time when no list has to be written; the second of them
 /// inserts a row for every live long-term memory and `hub_sent` id that
 /// has none, which on the daily run is all of them), and then, in the
-/// push, one resolution and one settling transaction for each row it
-/// added.
+/// push, one resolution for each row it added and one settling transaction
+/// for each page of them ([`settle_nothing`]).
 pub fn reconcile(store: &SqliteStore, at: &str) -> ReinResult<usize> {
     #[cfg(test)]
     RECONCILES.with(|count| count.set(count.get() + 1));
@@ -879,6 +886,16 @@ fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pending> {
     })
 }
 
+/// The statement behind [`pending_after`]. Its order is the order of the
+/// index `idx_hub_outbox_seq_id` on `(seq, memory_id)`, so a page is read
+/// off the index without a sort; after a reconciliation thousands of rows
+/// share one `seq`, and an index on `seq` alone would sort that tail again
+/// for every page.
+const PENDING_AFTER_SQL: &str = "SELECT memory_id, seq, forgotten, supersedes FROM hub_outbox
+          WHERE seq <= ?1
+            AND (?2 IS NULL OR seq > ?2 OR (seq = ?2 AND memory_id > ?3))
+          ORDER BY seq, memory_id LIMIT ?4";
+
 /// One page of a walk over the outbox: up to `limit` rows in `seq,
 /// memory_id` order that come after `after` and whose `seq` is at most
 /// `max_seq`. A push reads `max_seq` once before it starts, so an entry
@@ -894,12 +911,7 @@ pub fn pending_after(
         Some((seq, id)) => (Some(seq), id),
         None => (None, ""),
     };
-    let mut stmt = store.conn().prepare(
-        "SELECT memory_id, seq, forgotten, supersedes FROM hub_outbox
-          WHERE seq <= ?1
-            AND (?2 IS NULL OR seq > ?2 OR (seq = ?2 AND memory_id > ?3))
-          ORDER BY seq, memory_id LIMIT ?4",
-    )?;
+    let mut stmt = store.conn().prepare(PENDING_AFTER_SQL)?;
     let rows = stmt
         .query_map(
             rusqlite::params![max_seq, after_seq, after_id, limit],
@@ -1294,7 +1306,7 @@ pub fn resolve_listed(
     draw_rev: bool,
     listed: &Listed,
 ) -> ReinResult<Resolution> {
-    resolve_marking(store, p, draw_rev, listed, &mut Draws::default())
+    resolve_marking(store, p, draw_rev, Some(listed), &mut Draws::default())
 }
 
 /// [`resolve_listed`] for an item that is to be sent: draws its `rev`, and
@@ -1302,6 +1314,29 @@ pub fn resolve_listed(
 /// it can be taken back if the item is not sent after all
 /// ([`restore_marks`]), and whether the draw repaired the `rev` counter.
 pub fn resolve_to_send(store: &SqliteStore, p: &Pending, listed: &Listed) -> ReinResult<Drawn> {
+    resolve_drawing(store, p, Some(listed))
+}
+
+/// [`resolve_to_send`] without the defer rule: the entry is resolved as if
+/// no live row listed its id, so an id the hub holds or may hold and whose
+/// memory is not live sends its own `withdraw` (a `forget` when its entry
+/// is flagged forgotten, its own upsert when the memory is live), also
+/// while a live row lists it.
+///
+/// The one place a held id is resolved without deferring, and for one kind
+/// of id only: one the hub has just named in `not_removed`
+/// ([`settle_with`]). The hub stored the survivor's upsert and said that it
+/// did not remove this id, so the wait is over without what it was for,
+/// and waiting for the survivor's next upsert can go on for ever: that
+/// upsert draws a `rev` that is still not above the one the hub has for
+/// the id, and nothing but an item for the id itself gets the `stale`
+/// answer that raises the counter. The hub holds the survivor's text, so
+/// the withdraw cannot leave it with neither.
+pub fn resolve_undeferred(store: &SqliteStore, p: &Pending) -> ReinResult<Drawn> {
+    resolve_drawing(store, p, None)
+}
+
+fn resolve_drawing(store: &SqliteStore, p: &Pending, listed: Option<&Listed>) -> ReinResult<Drawn> {
     let mut draws = Draws::default();
     let resolution = resolve_marking(store, p, true, listed, &mut draws)?;
     Ok(Drawn {
@@ -1311,11 +1346,13 @@ pub fn resolve_to_send(store: &SqliteStore, p: &Pending, listed: &Listed) -> Rei
     })
 }
 
+/// `listed` is the walk's record of which ids live rows list; `None`
+/// resolves without the defer rule ([`resolve_undeferred`]).
 fn resolve_marking(
     store: &SqliteStore,
     p: &Pending,
     draw_rev: bool,
-    listed: &Listed,
+    listed: Option<&Listed>,
     draws: &mut Draws,
 ) -> ReinResult<Resolution> {
     let conn = store.conn();
@@ -1342,9 +1379,12 @@ fn resolve_marking(
     // while a live row lists it. `listed` is the walk's view of this
     // ([`Listed`]). A forgotten id is never deferred: its `forget` must
     // reach the hub, and a survivor's upsert leaves it out (see `replaced`
-    // below).
-    if !live && !p.forgotten && sent.is_held() && listed.lists(conn, id)? {
-        return Ok(Resolution::Defer);
+    // below). The one exception is an id the hub named in `not_removed`,
+    // which the push resolves without this rule ([`resolve_undeferred`]).
+    if let Some(listed) = listed {
+        if !live && !p.forgotten && sent.is_held() && listed.lists(conn, id)? {
+            return Ok(Resolution::Defer);
+        }
     }
     let Some(row) = row else {
         return Ok(match (&sent, p.forgotten) {
@@ -1532,7 +1572,7 @@ pub fn settle(
     r: &Resolution,
     answer: Option<PushStatus>,
 ) -> ReinResult<()> {
-    settle_with(store, p, r, answer, &[])
+    settle_with(store, p, r, answer, &[]).map(|_| ())
 }
 
 /// [`settle`] with what the hub said about the ids an upsert asked it to
@@ -1542,37 +1582,38 @@ pub fn settle(
 /// applied for the id. A replaced id named there is not taken for removed:
 /// its `hub_sent` row says [`MAYBE_HASH`] (it stays that, or becomes it),
 /// and its outbox row is marked dirty with a fresh `seq`, created when
-/// missing. When this settle deletes the upsert's own row and no other
-/// live row lists the id, its entry sends a `withdraw` of its own in the
-/// next push, and the hub's `stale` answer to that raises the counter to
-/// the `rev` the hub has for the id. When the upsert's row was marked
-/// again meanwhile it stays and still lists the id, which then waits for
-/// that row's next upsert. Ids in `not_removed` that the upsert did not
-/// list are ignored, and so is all of it for anything but an acknowledged
-/// upsert.
+/// missing. Ids in `not_removed` that the upsert did not list are ignored,
+/// and so is all of it for anything but an acknowledged upsert.
+///
+/// Returns the ids it re-marked in this way, each once. The push sends
+/// each of them a `withdraw` of its own before it ends, without the defer
+/// rule ([`resolve_undeferred`]): the hub's `stale` answer to that raises
+/// the counter to the `rev` the hub has for the id, which no upsert of the
+/// survivor would ever learn.
 pub fn settle_with(
     store: &SqliteStore,
     p: &Pending,
     r: &Resolution,
     answer: Option<PushStatus>,
     not_removed: &[String],
-) -> ReinResult<()> {
+) -> ReinResult<Vec<String>> {
     let accepted = matches!(
         answer,
         Some(PushStatus::Stored | PushStatus::Unchanged | PushStatus::Removed)
     );
     match r {
-        Resolution::Defer => return Ok(()),
+        Resolution::Defer => return Ok(Vec::new()),
         Resolution::Nothing => {}
         Resolution::Upsert { .. } | Resolution::Withdraw { .. } | Resolution::Forget { .. } => {
             if !accepted {
-                return Ok(());
+                return Ok(Vec::new());
             }
         }
     }
     let conn = store.conn();
     let id = p.memory_id.as_str();
     in_transaction(conn, || {
+        let mut kept: Vec<String> = Vec::new();
         match r {
             Resolution::Upsert {
                 hash,
@@ -1599,6 +1640,9 @@ pub fn settle_with(
                             rusqlite::params![old, MAYBE_HASH],
                         )?;
                         mark_dirty(conn, old)?;
+                        if !kept.contains(old) {
+                            kept.push(old.clone());
+                        }
                     } else if unsettled.contains(old) {
                         // An item for `old` itself went unanswered before
                         // and may still be on its way. The hub dropped the
@@ -1621,20 +1665,47 @@ pub fn settle_with(
             }
             Resolution::Nothing | Resolution::Defer => {}
         }
-        let deleted = conn.execute(
-            "DELETE FROM hub_outbox WHERE memory_id = ?1 AND seq = ?2",
-            rusqlite::params![id, p.seq],
+        delete_settled(conn, p, matches!(r, Resolution::Nothing))?;
+        Ok(kept)
+    })
+}
+
+/// Deletes `p`'s outbox row if it still has the `seq` that was read. With
+/// `needed_nothing` (the entry resolved to [`Resolution::Nothing`]) a
+/// tombstone whose memory row is gone goes with it: it has no use any
+/// more. It is kept when the entry was marked again meanwhile: that mark
+/// may be a forget, which needs the tombstone to be sent. Runs on the
+/// caller's connection, inside the caller's transaction.
+fn delete_settled(conn: &Connection, p: &Pending, needed_nothing: bool) -> rusqlite::Result<()> {
+    let deleted = conn.execute(
+        "DELETE FROM hub_outbox WHERE memory_id = ?1 AND seq = ?2",
+        rusqlite::params![p.memory_id, p.seq],
+    )?;
+    if deleted > 0 && needed_nothing {
+        conn.execute(
+            "DELETE FROM hub_sent
+              WHERE memory_id = ?1 AND content_hash = ''
+                AND NOT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
+            rusqlite::params![p.memory_id],
         )?;
-        if deleted > 0 && matches!(r, Resolution::Nothing) {
-            // A tombstone has no use once its memory row is gone. Kept when
-            // the entry was marked again meanwhile: that mark may be a
-            // forget, which needs the tombstone to be sent.
-            conn.execute(
-                "DELETE FROM hub_sent
-                  WHERE memory_id = ?1 AND content_hash = ''
-                    AND NOT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
-                rusqlite::params![id],
-            )?;
+    }
+    Ok(())
+}
+
+/// Settles entries that resolved to [`Resolution::Nothing`], all of them in
+/// one transaction: what [`settle`] does for each, without a write
+/// transaction per row. Each row is still deleted by the `(memory_id,
+/// seq)` that was read, so one marked again since stays. The push settles
+/// the rows of one page this way: after a reconciliation nearly every row
+/// is one of these. No rows, no transaction.
+pub fn settle_nothing(store: &SqliteStore, rows: &[Pending]) -> ReinResult<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let conn = store.conn();
+    in_transaction(conn, || {
+        for p in rows {
+            delete_settled(conn, p, true)?;
         }
         Ok(())
     })
@@ -3054,13 +3125,14 @@ mod tests {
     /// no-op and cannot fail the delete.
     #[test]
     fn a_forget_on_a_database_that_never_enabled_the_hub_needs_no_hub_tables() {
-        // Never enabled, tables there: nothing is read but the one row.
+        // Never enabled, and the table the note would read first is gone:
+        // nothing is read but the one `hub_state` row. (`hub_outbox` and
+        // `hub_state` cannot be taken away like this: the delete trigger
+        // names them, see
+        // `a_missing_hub_table_fails_writes_to_memories_as_observed`.)
         let store = SqliteStore::in_memory().unwrap();
         let id = ltm(&store, "text");
-        store
-            .conn()
-            .execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_away")
-            .unwrap();
+        store.conn().execute_batch("DROP TABLE hub_sent").unwrap();
         store.delete_forgetting(&id).unwrap();
         assert!(store.get(&id).is_err());
 
@@ -4579,7 +4651,8 @@ mod tests {
 
     /// A chain that runs in a circle, ends in a missing row or ends in a
     /// deprecated one has no live tip: nothing is listed and the marking
-    /// ends.
+    /// ends. The hub holds every superseded id here, so each would be
+    /// appended to the end of its chain if that end counted as live.
     #[test]
     fn a_chain_without_a_live_end_lists_nothing() {
         let store = enabled_store();
@@ -4601,9 +4674,138 @@ mod tests {
             rusqlite::params![ids[4]],
         )
         .unwrap();
+        for id in &ids[..4] {
+            set_sent(&store, id, "h");
+        }
         conn.execute("DELETE FROM hub_outbox", []).unwrap();
-        assert_eq!(marking(&store).0, 0);
-        assert_eq!(outbox_len(&store), 0);
+        let (added, statements) = marking(&store);
+        assert_eq!(added, 4, "a row for each id the hub holds, and no list");
+        assert_eq!(statements, 3, "no list was written");
+        let mut rows = outbox(&store);
+        rows.sort();
+        let mut held: Vec<String> = ids[..4].to_vec();
+        held.sort();
+        assert_eq!(
+            rows,
+            held.into_iter()
+                .map(|id| (id, false, Vec::new()))
+                .collect::<Vec<_>>(),
+            "no row lists anything, and the deprecated end has no row"
+        );
+    }
+
+    /// What the marking appends, case by case: the superseded long-term
+    /// memory `old` against the live end `tip` of its chain.
+    #[test]
+    fn a_reconciliation_appends_a_replaced_id_exactly_when_it_matters() {
+        #[derive(Debug, Clone, Copy)]
+        enum Tip {
+            /// Held with the hash of its current content.
+            Current,
+            Tombstone,
+            Unknown,
+        }
+        // (what `hub_sent` says of `old`, the tip's layer, what it says of
+        // the tip, whether `old` is appended to the tip's list)
+        let cases: [(Option<&str>, MemoryLayer, Tip, bool); 9] = [
+            (Some("h"), MemoryLayer::LTM, Tip::Current, true),
+            (Some(MAYBE_HASH), MemoryLayer::LTM, Tip::Current, true),
+            (Some(MAYBE_HASH), MemoryLayer::STM, Tip::Unknown, true),
+            (Some(""), MemoryLayer::STM, Tip::Unknown, true),
+            (None, MemoryLayer::STM, Tip::Unknown, true),
+            (Some(""), MemoryLayer::STM, Tip::Current, false),
+            (Some(""), MemoryLayer::STM, Tip::Tombstone, false),
+            (Some("h"), MemoryLayer::STM, Tip::Tombstone, true),
+            (Some(""), MemoryLayer::LTM, Tip::Unknown, false),
+        ];
+        for (old_sent, layer, tip_sent, appended) in cases {
+            let case = format!("{old_sent:?} x {layer:?} {tip_sent:?}");
+            let store = enabled_store();
+            let old = ltm(&store, "old");
+            let tip = store.store(memory("t", "tip", layer)).unwrap();
+            store
+                .conn()
+                .execute(
+                    "UPDATE memories SET superseded_by = ?2 WHERE id = ?1",
+                    rusqlite::params![old, tip],
+                )
+                .unwrap();
+            if let Some(hash) = old_sent {
+                set_sent(&store, &old, hash);
+            }
+            match tip_sent {
+                Tip::Current => {
+                    let current = match resolve(&store, &queue(&store, &tip, false, &["x"]), false)
+                        .unwrap()
+                    {
+                        Resolution::Upsert { hash, .. } => hash,
+                        _ => panic!("{case}: the tip is live and listed"),
+                    };
+                    set_sent(&store, &tip, &current);
+                }
+                Tip::Tombstone => set_sent(&store, &tip, ""),
+                Tip::Unknown => {}
+            }
+            store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
+
+            mark_for_reconciliation(&store).unwrap();
+            let listed = pending_entry(&store, &tip)
+                .unwrap()
+                .map(|row| row.supersedes)
+                .unwrap_or_default();
+            let expected: Vec<String> = if appended {
+                vec![old.clone()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(listed, expected, "{case}");
+
+            // What the push then does with the tip's row.
+            let Some(p) = pending_entry(&store, &tip).unwrap() else {
+                // Short-term, no record, nothing to replace: not looked at.
+                assert!(!appended, "{case}");
+                continue;
+            };
+            let resolution = resolve(&store, &p, true).unwrap();
+            let old_is_held = old_sent.is_some_and(|hash| !hash.is_empty());
+            match (&resolution, tip_sent) {
+                // Held with its current content and nothing to replace.
+                (Resolution::Nothing, Tip::Current) => assert!(!old_is_held, "{case}"),
+                (
+                    Resolution::Upsert {
+                        replaced,
+                        unsettled,
+                        ..
+                    },
+                    _,
+                ) => {
+                    // Sent again although its content is unchanged, naming
+                    // the id the hub holds; or sent because the list or a
+                    // tombstone makes it eligible, naming nothing.
+                    let names: Vec<String> = if old_is_held {
+                        vec![old.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(replaced, &names, "{case}");
+                    assert_eq!(
+                        !unsettled.is_empty(),
+                        old_sent == Some(MAYBE_HASH),
+                        "{case}"
+                    );
+                }
+                _ => panic!("{case}: unexpected resolution"),
+            }
+            settle(&store, &p, &resolution, Some(PushStatus::Stored)).unwrap();
+            // A replaced id the hub held ends as a tombstone (its row
+            // exists); one that was only "may hold" keeps that for an item
+            // of its own; anything else is as it was.
+            let after = match old_sent {
+                Some("h") => Some(String::new()),
+                other => other.map(str::to_string),
+            };
+            assert_eq!(sent(&store, &old), after, "{case}");
+        }
     }
 
     /// When the marking appends to a tip whose stored list cannot be read,
@@ -4673,5 +4875,148 @@ mod tests {
         let value = tracing::dispatcher::with_default(&capture, body);
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         (value, log)
+    }
+
+    /// A value of `ever_enabled` that is not the text `1` must not switch
+    /// the notes off: a forget would then write no flag, and the hub would
+    /// get a plain `withdraw`. Whatever the row holds, except the text
+    /// `0`, reads as enabled.
+    #[test]
+    fn a_damaged_ever_enabled_still_records_every_note() {
+        for damaged in [
+            rusqlite::types::Value::Blob(vec![0xff, 0x00]),
+            rusqlite::types::Value::Blob(b"1".to_vec()),
+            rusqlite::types::Value::Text("yes".into()),
+            rusqlite::types::Value::Text(String::new()),
+            rusqlite::types::Value::Text("1 ".into()),
+        ] {
+            let store = SqliteStore::in_memory().unwrap();
+            let conn = store.conn();
+            conn.execute(
+                "INSERT INTO hub_state (key, value) VALUES ('ever_enabled', ?1)",
+                rusqlite::params![damaged],
+            )
+            .unwrap();
+
+            // A forget of a memory the hub holds is flagged, and the next
+            // resolve says `forget`.
+            let held = ltm(&store, "held");
+            set_sent(&store, &held, "h");
+            store.delete_forgetting(&held).unwrap();
+            let p = entry(&store, &held);
+            assert!(p.forgotten, "{damaged:?}");
+            assert!(
+                matches!(
+                    resolve(&store, &p, false).unwrap(),
+                    Resolution::Forget { .. }
+                ),
+                "{damaged:?}"
+            );
+
+            // A supersede and a resurrection are noted.
+            let old = ltm(&store, "old");
+            set_sent(&store, &old, "h");
+            let survivor = stm(&store, "new");
+            note_superseded(conn, &old, &survivor);
+            assert_eq!(entry(&store, &survivor).supersedes, [old.clone()]);
+            let victim = ltm(&store, "victim");
+            set_sent(&store, &victim, "h");
+            let predecessor = stm(&store, "predecessor");
+            note_resurrected(conn, &victim, &predecessor);
+            assert_eq!(entry(&store, &predecessor).supersedes, [victim]);
+        }
+    }
+
+    /// No row, and the text `0`, read as never enabled: the notes write
+    /// nothing.
+    #[test]
+    fn without_an_ever_enabled_row_or_with_zero_the_notes_do_nothing() {
+        for stored in [None, Some("0")] {
+            let store = SqliteStore::in_memory().unwrap();
+            let conn = store.conn();
+            if let Some(value) = stored {
+                state::set(conn, state::KEY_EVER_ENABLED, value).unwrap();
+            }
+            let held = ltm(&store, "held");
+            set_sent(&store, &held, "h");
+            store.delete_forgetting(&held).unwrap();
+            let old = ltm(&store, "old");
+            set_sent(&store, &old, "h");
+            let survivor = stm(&store, "new");
+            note_superseded(conn, &old, &survivor);
+            note_resurrected(conn, &old, &survivor);
+            assert_eq!(pending_count(&store).unwrap(), 0, "{stored:?}");
+        }
+    }
+
+    /// A page of the walk is read off the `(seq, memory_id)` index, in
+    /// order, without sorting.
+    #[test]
+    fn paging_the_outbox_reads_the_seq_and_id_index_without_a_sort() {
+        let store = enabled_store();
+        for n in 0..50 {
+            ltm(&store, &format!("memory {n}"));
+        }
+        store.conn().execute_batch("ANALYZE").unwrap();
+        for after in [None, Some(7i64)] {
+            let plan: Vec<String> = store
+                .conn()
+                .prepare(&format!("EXPLAIN QUERY PLAN {PENDING_AFTER_SQL}"))
+                .unwrap()
+                .query_map(rusqlite::params![50i64, after, "m", 200i64], |row| {
+                    row.get(3)
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let plan = plan.join(" | ");
+            println!("paging plan (after {after:?}): {plan}");
+            assert!(plan.contains("idx_hub_outbox_seq_id"), "{plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+    }
+
+    /// The rows of a page that need nothing are settled together, each
+    /// still by the `seq` that was read: one marked again since stays.
+    #[test]
+    fn rows_settled_together_keep_the_one_that_was_marked_again() {
+        let store = enabled_store();
+        let ids = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
+        // A tombstone whose memory is gone goes with its settled row.
+        let gone = "gone-and-withdrawn";
+        set_sent(&store, gone, "");
+        mark_dirty(store.conn(), gone).unwrap();
+        let kept_tombstone = "gone-and-marked-again";
+        set_sent(&store, kept_tombstone, "");
+        mark_dirty(store.conn(), kept_tombstone).unwrap();
+        let read: Vec<Pending> = pending(&store, 100).unwrap();
+        assert_eq!(read.len(), 5);
+        // Marked again between the read and the settle.
+        mark_dirty(store.conn(), &ids[1]).unwrap();
+        mark_dirty(store.conn(), kept_tombstone).unwrap();
+
+        IMMEDIATE_BEGINS.with(|count| count.set(0));
+        settle_nothing(&store, &read).unwrap();
+        assert_eq!(IMMEDIATE_BEGINS.with(std::cell::Cell::get), 1);
+        let mut left: Vec<String> = pending(&store, 100)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.memory_id)
+            .collect();
+        left.sort();
+        let mut expected = vec![ids[1].clone(), kept_tombstone.to_string()];
+        expected.sort();
+        assert_eq!(left, expected);
+        assert!(matches!(
+            sent_state(store.conn(), gone).unwrap(),
+            Sent::Unknown
+        ));
+        assert!(matches!(
+            sent_state(store.conn(), kept_tombstone).unwrap(),
+            Sent::Tombstone
+        ));
+        // Nothing to settle: no transaction.
+        settle_nothing(&store, &[]).unwrap();
+        assert_eq!(IMMEDIATE_BEGINS.with(std::cell::Cell::get), 1);
     }
 }

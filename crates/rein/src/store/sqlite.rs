@@ -3127,6 +3127,11 @@ impl SqliteStore {
     /// once hub sync was enabled on the database: before that, and without
     /// the `hub_state` table, there is no flag to write and the note cannot
     /// fail the delete (a failure to read `hub_state` itself still does).
+    /// "Enabled" is `hub::state::ever_enabled`: a damaged value counts as
+    /// enabled, so the flag is written. Without `hub_state` or `hub_outbox`
+    /// the delete itself fails all the same, with the database's "no such
+    /// table": the delete trigger names both (`store/schema.rs`,
+    /// `heal_hub_tables` brings them back on the next open).
     pub fn delete_forgetting(&self, id: &str) -> ReinResult<()> {
         self.delete_in_transaction(
             id,

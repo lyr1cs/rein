@@ -367,8 +367,8 @@ impl HubStatus {
     }
 }
 
-/// The status plus what is wrong with an enabled setup. `warnings` is empty
-/// while hub sync is disabled.
+/// The status plus what is wrong with an enabled setup. While hub sync is
+/// disabled `warnings` holds at most [`EVER_ENABLED_DAMAGED`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubDiagnosis {
     pub status: HubStatus,
@@ -410,19 +410,37 @@ pub(crate) fn diagnose_with(
             warnings.push(format!("the last push ended with `{result}`"));
         }
     }
+    // Whatever the switch says: the notes are gated on this value.
+    if state::ever_enabled_is_damaged(store.conn())? {
+        warnings.push(EVER_ENABLED_DAMAGED.into());
+    }
     Ok(HubDiagnosis { status, warnings })
 }
 
-/// The hub tables a database that enabled hub sync cannot do without and
-/// does not have: `hub_state`, `hub_outbox`, `hub_sent`, in that order.
-/// Empty when all three exist, and also when `hub_state` exists and says
-/// the hub was never enabled (the other two are not used then). Without
-/// `hub_state` nobody can say whether the hub was ever enabled, and the
-/// notes record nothing: it is reported whatever else is there.
+/// The warning for an `ever_enabled` that holds anything but the text `1`.
+pub const EVER_ENABLED_DAMAGED: &str = "the setting `ever_enabled` holds a value other than `1`: \
+any value but `0` is read as \"hub sync was enabled on this database\", `0` as never enabled \
+(`rein hub enable` writes it again)";
+
+/// The hub tables this database cannot do without and does not have:
+/// `hub_state`, `hub_outbox`, `hub_sent`, in that order. Empty when all
+/// three exist.
 ///
-/// Why it matters once the hub was enabled: a forget needs `hub_sent` and
-/// `hub_outbox` and fails as a whole without them
-/// ([`outbox::note_forgotten`]), and the other notes are dropped silently.
+/// `hub_state` and `hub_outbox` are needed by every database: the
+/// `hub_outbox_*` triggers name them, and SQLite resolves a trigger's
+/// tables when the statement that fires it is prepared, so without one of
+/// them storing and deleting a memory, and changing a column the update
+/// trigger names, fail with "no such table", whatever the switch says and
+/// whether or not the hub was ever enabled. `hub_sent` is in no trigger. It
+/// is needed once the hub was ever enabled ([`state::ever_enabled`]; a
+/// damaged value counts as enabled): a forget then fails as a whole without
+/// it ([`outbox::note_forgotten`]). Without `hub_state` nobody can say
+/// whether the hub was ever enabled, and a missing `hub_sent` is reported
+/// with it.
+///
+/// The next open of the database recreates what is missing
+/// (`store/schema.rs`, `heal_hub_tables`), so this is seen only by a
+/// process that opened the database before the table went.
 pub fn missing_tables(store: &SqliteStore) -> ReinResult<Vec<&'static str>> {
     let conn = store.conn();
     let mut missing = Vec::new();
@@ -436,11 +454,13 @@ pub fn missing_tables(store: &SqliteStore) -> ReinResult<Vec<&'static str>> {
             missing.push(table);
         }
     }
-    if missing.is_empty() || missing.contains(&"hub_state") {
-        return Ok(missing);
+    if missing.contains(&"hub_sent")
+        && !missing.contains(&"hub_state")
+        && !state::ever_enabled(conn)?
+    {
+        missing.retain(|table| *table != "hub_sent");
     }
-    let ever_enabled = state::get(conn, state::KEY_EVER_ENABLED)?.as_deref() == Some("1");
-    Ok(if ever_enabled { missing } else { Vec::new() })
+    Ok(missing)
 }
 
 /// How long ago `at` (RFC 3339) was, in one unit: `45s`, `12m`, `3h`, `9d`.
@@ -483,6 +503,39 @@ pub(crate) fn push_now_with(
         },
         settings,
     )
+}
+
+/// What `rein hub push` reports for a push that failed locally (the `Err`
+/// of [`push_now`]): a fixed sentence and the kind of the error, never the
+/// error's own text, which can quote the database path or what is stored.
+/// The text is logged at debug level.
+pub fn render_push_failure(error: &ReinError) -> String {
+    tracing::debug!(error = %error, "hub push failed locally");
+    format!(
+        "hub push failed with a local {} error before it could finish; what it had settled \
+         stays settled, and the rest is still pending. `rein doctor` checks the hub tables",
+        failure_kind(error)
+    )
+}
+
+/// The kind of a local error, in words that quote nothing: the variant,
+/// and for a failure SQLite reported its result code by name.
+fn failure_kind(error: &ReinError) -> String {
+    match error {
+        ReinError::Kinded { inner, .. } => failure_kind(inner),
+        ReinError::Database(rusqlite::Error::SqliteFailure(failure, _)) => {
+            format!("database ({:?})", failure.code)
+        }
+        ReinError::Database(_) => "database".into(),
+        ReinError::Serialization(_) => "serialization".into(),
+        ReinError::Config(_) => "config".into(),
+        ReinError::Io(_) => "io".into(),
+        ReinError::NotFound(_) => "not-found".into(),
+        ReinError::VectorProvenance(_) => "vector".into(),
+        ReinError::Embedding(_) => "embedding".into(),
+        ReinError::Extract(_) => "extraction".into(),
+        ReinError::Network(_) => "network".into(),
+    }
 }
 
 /// Whether `rein hub push` exits with 0 for this report: the result is
@@ -1860,5 +1913,52 @@ mod tests {
         assert_eq!(shown.hub_host.as_deref(), Some("hub.example"));
         assert!(shown.push_after_gc);
         assert!(shown.last_reconcile_at.is_some());
+    }
+
+    /// A local failure is shown as a fixed sentence and a kind. Its own
+    /// text, which can quote the database path, is not.
+    #[test]
+    fn a_local_push_failure_is_reported_without_the_error_text() {
+        let path = "/Users/somebody/.rein/memories.db";
+        let cases = [
+            (
+                ReinError::Database(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                    Some(format!("unable to open database file: {path}")),
+                )),
+                "database (CannotOpen)",
+            ),
+            (
+                ReinError::Database(rusqlite::Error::InvalidPath(path.into())),
+                "database",
+            ),
+            (
+                ReinError::Io(std::io::Error::other(format!("cannot write {path}"))),
+                "io",
+            ),
+            (
+                ReinError::Config(format!("bad setting in {path}")),
+                "config",
+            ),
+            (
+                ReinError::Config(format!("bad setting in {path}"))
+                    .with_kind(crate::types::OpsErrorKind::Conflict),
+                "config",
+            ),
+        ];
+        for (error, kind) in cases {
+            assert!(
+                error.to_string().contains(path),
+                "the raw text has the path"
+            );
+            assert_eq!(
+                render_push_failure(&error),
+                format!(
+                    "hub push failed with a local {kind} error before it could finish; what it \
+                     had settled stays settled, and the rest is still pending. `rein doctor` \
+                     checks the hub tables"
+                )
+            );
+        }
     }
 }
