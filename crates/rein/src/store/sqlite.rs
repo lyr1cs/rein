@@ -10,6 +10,20 @@ use crate::types::*;
 
 use super::{fts, pool, schema, vec};
 
+#[cfg(test)]
+thread_local! {
+    // Makes the batch write to Tantivy on this thread answer that nothing
+    // was written, as it does while the index writer stays locked.
+    pub(crate) static FAIL_TANTIVY_BATCH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    // The same for the batch removal from HNSW.
+    pub(crate) static FAIL_HNSW_BATCH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    // How many batch writes to Tantivy this thread asked for.
+    pub(crate) static TANTIVY_BATCHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Byte cap on canonical `content` after a `MergeInto` append.
 ///
 /// Semantics: compared against `String::len()` (UTF-8 byte count), **not**
@@ -2802,16 +2816,6 @@ impl SqliteStore {
         }
     }
 
-    /// Marks Tantivy and HNSW dirty, which leaves both to the next rebuild
-    /// from the database. Nothing for a database in memory.
-    pub(crate) fn mark_side_indexes_dirty(&self) {
-        if self.db_path.to_str() == Some(":memory:") {
-            return;
-        }
-        self.mark_tantivy_dirty();
-        crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
-    }
-
     pub(super) fn mark_tantivy_dirty(&self) {
         if self.db_path.to_str() == Some(":memory:") {
             return;
@@ -3137,14 +3141,22 @@ impl SqliteStore {
     /// marks the index dirty; the log line carries no id.
     ///
     /// Returns whether the index now holds what `read` returned (always
-    /// for a database in memory, which has no index); `false` whenever the
-    /// index was marked dirty instead.
+    /// for a database in memory, which has no index); `false` when the
+    /// index was marked dirty instead, and when its writer stayed locked
+    /// (nothing written, not marked dirty: the caller calls again).
     pub(super) fn write_many_to_tantivy(
         &self,
         read: impl FnOnce() -> (Vec<super::tantivy_fts::IndexedDoc>, Vec<String>),
     ) -> bool {
         if self.db_path.to_str() == Some(":memory:") {
             return true;
+        }
+        #[cfg(test)]
+        {
+            TANTIVY_BATCHES.with(|count| count.set(count.get() + 1));
+            if FAIL_TANTIVY_BATCH.with(|fail| fail.get()) {
+                return false;
+            }
         }
         if matches!(
             crate::search::warmup::tantivy_rebuild_state(&self.db_path),
@@ -3172,8 +3184,8 @@ impl SqliteStore {
     /// which no longer holds the text.
     ///
     /// Returns whether the index is known to hold no deleted document now
-    /// (always for a database in memory); `false` whenever it was marked
-    /// dirty instead.
+    /// (always for a database in memory); `false` when it was marked dirty
+    /// instead, and when its writer stayed locked (the caller calls again).
     pub(crate) fn purge_tantivy_deletes(&self) -> bool {
         if self.db_path.to_str() == Some(":memory:") {
             return true;
@@ -3204,6 +3216,10 @@ impl SqliteStore {
     pub(super) fn remove_many_from_hnsw(&self, ids: &[&str]) -> bool {
         if ids.is_empty() {
             return true;
+        }
+        #[cfg(test)]
+        if FAIL_HNSW_BATCH.with(|fail| fail.get()) {
+            return false;
         }
         let removed = self.with_hnsw_lock(self.dims, |index| {
             ids.iter().try_for_each(|id| index.delete(id))

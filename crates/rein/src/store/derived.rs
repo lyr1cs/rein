@@ -296,27 +296,23 @@ impl SqliteStore {
         Ok(rows > 0)
     }
 
-    /// Brings Tantivy and HNSW up to date for derived memories that were
-    /// written or removed, from what the database holds now. Call it after
-    /// the transactions committed, once for all ids. `changed` maps a
-    /// memory id to whether its vector may be gone.
+    /// Brings Tantivy up to date for derived memories that were written or
+    /// removed, from what the database holds now. Call it after the
+    /// transactions committed, once for all ids.
     ///
-    /// A row that exists is indexed again in Tantivy and one that does not
-    /// is taken out, all through one writer and one commit. The rows are
-    /// read once the writer is held, so that of two requests that changed
-    /// the same memory the one that writes the index last writes the row
-    /// as it is then. An id whose vector may be gone and that has no vector
-    /// row now is taken out of HNSW, all of them under one lock. Nothing
-    /// fails the caller: what cannot be done marks the index dirty, as
-    /// every store write does, and the next rebuild picks it up.
+    /// A row that exists is indexed again and one that does not is taken
+    /// out, all through one writer and one commit. The rows are read once
+    /// the writer is held, so that of two callers that changed the same
+    /// memory the one that writes the index last writes the row as it is
+    /// then. Nothing fails the caller.
     ///
-    /// Returns whether both indexes now agree with the database for every
-    /// id of `changed`; `false` when something was left to a rebuild.
-    pub(crate) fn refresh_derived_indexes(
-        &self,
-        changed: &std::collections::BTreeMap<String, bool>,
-    ) -> bool {
-        if changed.is_empty() {
+    /// Returns whether the index now agrees with the database for every
+    /// id; `false` when nothing or not everything was written (the writer
+    /// stayed locked, a rebuild is running, a row could not be read, the
+    /// write failed). The caller keeps its record of the ids then and
+    /// calls again.
+    pub(crate) fn refresh_derived_tantivy(&self, ids: &[&str]) -> bool {
+        if ids.is_empty() {
             return true;
         }
         let read_all = std::cell::Cell::new(true);
@@ -324,7 +320,7 @@ impl SqliteStore {
             let mut docs = Vec::new();
             let mut gone = Vec::new();
             let mut unreadable = false;
-            for id in changed.keys() {
+            for id in ids {
                 let row: rusqlite::Result<Option<(String, String, String, String)>> = self
                     .conn
                     .query_row(
@@ -336,14 +332,14 @@ impl SqliteStore {
                 match row {
                     Ok(Some((topic, summary, content, keywords))) => {
                         docs.push(super::tantivy_fts::IndexedDoc {
-                            id: id.clone(),
+                            id: (*id).to_string(),
                             topic,
                             summary,
                             content,
                             keywords,
                         })
                     }
-                    Ok(None) => gone.push(id.clone()),
+                    Ok(None) => gone.push((*id).to_string()),
                     Err(error) => {
                         tracing::debug!(
                             error = %error,
@@ -359,20 +355,27 @@ impl SqliteStore {
             }
             (docs, gone)
         });
+        indexed && read_all.get()
+    }
+
+    /// Takes out of HNSW every id of `ids` that has no vector row now, all
+    /// of them under one lock. For derived memories whose vector may be
+    /// gone, after their transactions committed. Nothing fails the caller.
+    ///
+    /// Returns whether HNSW now holds none of them; `false` when it could
+    /// not be written and was marked dirty instead.
+    pub(crate) fn refresh_derived_hnsw(&self, ids: &[&str]) -> bool {
         let mut unvectored: Vec<&str> = Vec::new();
-        for (id, vector_may_be_gone) in changed {
-            if *vector_may_be_gone {
-                let has_vector: rusqlite::Result<bool> = self.conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM vec_memories WHERE id = ?1)",
-                    rusqlite::params![id],
-                    |row| row.get(0),
-                );
-                if !matches!(has_vector, Ok(true)) {
-                    unvectored.push(id);
-                }
+        for id in ids {
+            let has_vector: rusqlite::Result<bool> = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM vec_memories WHERE id = ?1)",
+                rusqlite::params![id],
+                |row| row.get(0),
+            );
+            if !matches!(has_vector, Ok(true)) {
+                unvectored.push(id);
             }
         }
-        let unvectored_gone = self.remove_many_from_hnsw(&unvectored);
-        indexed && read_all.get() && unvectored_gone
+        self.remove_many_from_hnsw(&unvectored)
     }
 }

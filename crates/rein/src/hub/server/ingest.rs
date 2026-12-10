@@ -178,12 +178,10 @@ pub const KEY_REINDEX_PREFIX: &str = "reindex:";
 /// run ([`settle`]).
 pub const KEY_SCRUB_PENDING: &str = "scrub_pending";
 
-/// When more memories than this wait for their index refresh, they are
-/// not gone through one by one any more: both indexes are marked dirty,
-/// which leaves them to a rebuild from the database, and the records are
-/// dropped. Only an index that could not be written for a long time gets
-/// there.
-pub const MAX_REINDEX_PENDING: usize = 20_000;
+/// How many recorded index refreshes [`settle`] reads and does at a
+/// time: one writer and one commit in Tantivy and one lock on HNSW for as
+/// many, then the next. However many are recorded, all are gone through.
+pub const REINDEX_PASS: usize = 20_000;
 
 /// How long the checkpoint of the scrub, and the removal of the records
 /// of finished work, wait for another connection. They run at the end of
@@ -220,13 +218,24 @@ fn with_a_short_wait<T>(conn: &Connection, body: impl FnOnce() -> T) -> T {
     out
 }
 
-/// What [`settle`] left undone.
+/// What is recorded as still to do for the side indexes and the scrub:
+/// what [`settle`] left undone, and what [`pending`] reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Settled {
     /// Memories whose side indexes are still to be brought up to date.
     pub reindex_pending: usize,
     /// The scrub measures of a forget are still to run, or to be finished.
     pub scrub_pending: bool,
+    /// The records could not be read: whether something is still to do is
+    /// not known, and is taken as yes.
+    pub unread: bool,
+}
+
+impl Settled {
+    /// Nothing is recorded as still to do.
+    pub fn is_done(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Records, in the transaction that changed it, that the side indexes are
@@ -236,13 +245,16 @@ pub struct Settled {
 /// HNSW leaves the row, and [`settle`] finds it.
 ///
 /// The value is a token drawn for this change and whether the memory's
-/// vector may be gone (kept once it was set). [`settle`] removes the row
-/// only while it still holds the token it read, so a change committed
-/// while a refresh was running keeps its own record.
+/// vector may be gone (kept once it was set): `<token>:<0 or 1>`.
+/// [`settle`] removes the row only while it still holds the value it read,
+/// so a change committed while a refresh was running keeps its own record.
+/// A settle that brought Tantivy up to date and could not write HNSW adds
+/// [`TANTIVY_DONE`] to the value, and the record then stands for HNSW
+/// alone; a later change writes it without the mark again.
 pub(super) fn note_reindex(conn: &Connection, memory: &ChangedMemory) -> ReinResult<()> {
     let key = format!("{KEY_REINDEX_PREFIX}{}", memory.memory_id);
     let dropped = memory.vector_dropped
-        || crate::hub::state::get(conn, &key)?.is_some_and(|value| value.ends_with(":1"));
+        || crate::hub::state::get(conn, &key)?.is_some_and(|value| vector_may_be_gone(&value));
     crate::hub::state::set(
         conn,
         &key,
@@ -259,18 +271,83 @@ pub(super) fn note_scrub(conn: &Connection) -> ReinResult<()> {
     crate::hub::state::set(conn, KEY_SCRUB_PENDING, &ulid::Ulid::new().to_string())
 }
 
-/// The recorded index refreshes: `(key, value)` of every row.
-fn pending_reindex(conn: &Connection) -> ReinResult<Vec<(String, String)>> {
+/// What a settle adds to a reindex record once Tantivy holds the memory
+/// as the database does and only HNSW is still to do.
+const TANTIVY_DONE: &str = ":t";
+
+/// Whether a reindex record's value says the memory's vector may be gone.
+fn vector_may_be_gone(value: &str) -> bool {
+    value
+        .strip_suffix(TANTIVY_DONE)
+        .unwrap_or(value)
+        .ends_with(":1")
+}
+
+/// One recorded index refresh.
+struct Reindex {
+    key: String,
+    value: String,
+}
+
+impl Reindex {
+    fn memory_id(&self) -> &str {
+        &self.key[KEY_REINDEX_PREFIX.len()..]
+    }
+
+    fn tantivy_done(&self) -> bool {
+        self.value.ends_with(TANTIVY_DONE)
+    }
+}
+
+/// Up to `limit` recorded index refreshes whose key is above `after`, in
+/// key order.
+fn reindex_page(conn: &Connection, after: &str, limit: usize) -> ReinResult<Vec<Reindex>> {
     // A range over the primary key, not `LIKE`: the prefix ends in `:`,
     // and `;` is the next byte.
     let mut stmt = conn.prepare_cached(
         "SELECT key, value FROM hub_state
-          WHERE key >= 'reindex:' AND key < 'reindex;' AND typeof(value) = 'text'",
+          WHERE key > ?1 AND key < 'reindex;' AND typeof(value) = 'text'
+          ORDER BY key LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(
+            rusqlite::params![after, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| {
+                Ok(Reindex {
+                    key: row.get(0)?,
+                    value: row.get(1)?,
+                })
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// What the database records as still to do for the side indexes and the
+/// scrub. Reads two index ranges of `hub_state` and nothing else. Never
+/// fails: what cannot be read is reported as [`Settled::unread`].
+pub fn pending(conn: &Connection) -> Settled {
+    let read = (|| -> ReinResult<Settled> {
+        let reindex: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM hub_state
+              WHERE key > 'reindex:' AND key < 'reindex;' AND typeof(value) = 'text'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Settled {
+            reindex_pending: usize::try_from(reindex).unwrap_or(usize::MAX),
+            scrub_pending: crate::hub::state::read(conn, KEY_SCRUB_PENDING)?.is_some(),
+            unread: false,
+        })
+    })();
+    read.unwrap_or_else(|error| {
+        tracing::debug!(error = %error, "the records of pending hub work could not be read");
+        Settled {
+            reindex_pending: 0,
+            scrub_pending: false,
+            unread: true,
+        }
+    })
 }
 
 /// Removes a record [`settle`] acted on, unless it was written again.
@@ -288,21 +365,59 @@ fn clear_pending(conn: &Connection, key: &str, value: &str) -> ReinResult<()> {
 /// measures when [`KEY_SCRUB_PENDING`] is set. A record is removed once
 /// its work is done and stays otherwise, for the next call.
 ///
-/// Called at the end of every request ([`receive`]), after every operator
-/// command that removes something, and when the server starts. So what a
-/// killed process left undone is done by whichever of these comes next,
-/// without waiting for a rebuild of the indexes.
+/// The scrub rewrites the Tantivy segments that hold deleted documents,
+/// so it is only of use once the forgotten memory's document is deleted
+/// there. Hence the order: the scrub record is read first, then the index
+/// work is done, and the scrub runs and its record is removed only when
+/// Tantivy was brought up to date for every record that was read, and
+/// only while the record still holds what was read first. A forget
+/// committed after that read has a record of its own, which this call
+/// leaves; a Tantivy refresh that could not be done leaves both.
 ///
-/// Never fails. What it could not do is in the answer.
+/// Returns what the database records as still to do afterwards
+/// ([`pending`]). Never fails.
 pub fn settle(store: &SqliteStore) -> Settled {
+    settle_in_passes(store, REINDEX_PASS)
+}
+
+/// [`settle`] with the number of records one pass takes.
+fn settle_in_passes(store: &SqliteStore, pass: usize) -> Settled {
     let gate = index_gate(store);
     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let reindex_pending = settle_indexes(store);
-    let scrub_pending = settle_scrub(store);
-    Settled {
-        reindex_pending,
-        scrub_pending,
+    settle_gated(store, pass, true)
+}
+
+/// The scrub record as read before the index work.
+enum ScrubRecord {
+    Absent,
+    /// The stored value; `None` for one that is not text.
+    Present(Option<String>),
+}
+
+/// [`settle`], for a caller that holds the index gate. Without `scrub`
+/// only the index work is done.
+fn settle_gated(store: &SqliteStore, pass: usize, scrub: bool) -> Settled {
+    let conn = store.conn();
+    let record = if scrub {
+        match crate::hub::state::read(conn, KEY_SCRUB_PENDING) {
+            Ok(None) => ScrubRecord::Absent,
+            Ok(Some(token)) => ScrubRecord::Present(token),
+            Err(error) => {
+                // Left for a call that can read it.
+                tracing::debug!(error = %error, "the pending scrub could not be read");
+                ScrubRecord::Absent
+            }
+        }
+    } else {
+        ScrubRecord::Absent
+    };
+    let tantivy_current = settle_indexes(store, pass);
+    #[cfg(test)]
+    after_index_settle(store);
+    if let (ScrubRecord::Present(token), true) = (record, tantivy_current) {
+        settle_scrub(store, token.as_deref());
     }
+    pending(conn)
 }
 
 /// [`settle`] when the server starts: what the last process left recorded
@@ -317,13 +432,8 @@ pub fn settle_at_start(config: &ReinConfig) {
             return;
         }
     };
-    let conn = store.conn();
-    let recorded = pending_reindex(conn).is_ok_and(|pending| !pending.is_empty())
-        || !matches!(
-            crate::hub::state::read(conn, KEY_SCRUB_PENDING),
-            Ok(None) | Err(_)
-        );
-    if !recorded {
+    let recorded = pending(store.conn());
+    if recorded.is_done() || recorded.unread {
         return;
     }
     let left = settle(&store);
@@ -383,95 +493,107 @@ pub fn settle_later(config: &ReinConfig) {
 pub fn settle_indexes_only(store: &SqliteStore) -> Settled {
     let gate = index_gate(store);
     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let reindex_pending = settle_indexes(store);
-    let scrub_pending = !matches!(
-        crate::hub::state::read(store.conn(), KEY_SCRUB_PENDING),
-        Ok(None)
-    );
-    Settled {
-        reindex_pending,
-        scrub_pending,
-    }
+    settle_gated(store, REINDEX_PASS, false)
 }
 
-/// The index half of [`settle`]. Returns how many records are left.
-fn settle_indexes(store: &SqliteStore) -> usize {
+/// The index half of [`settle`]: goes through every recorded refresh,
+/// `pass` at a time in key order. Each pass brings Tantivy up to date for
+/// its records that still need it and HNSW for those whose vector may be
+/// gone, and then, in one short transaction, removes the records both are
+/// done for and marks those only HNSW is left for ([`TANTIVY_DONE`]).
+/// While another connection holds the database that transaction is given
+/// up after a short wait and the records stay as they were; the next call
+/// does the (harmless) work again.
+///
+/// Stops at the first pass Tantivy could not be written for: every later
+/// one would wait for the same writer.
+///
+/// Returns whether Tantivy now holds every recorded memory as the
+/// database does: every record was read and every pass wrote it.
+fn settle_indexes(store: &SqliteStore, pass: usize) -> bool {
     let conn = store.conn();
-    let pending = match pending_reindex(conn) {
-        Ok(pending) => pending,
-        Err(error) => {
-            tracing::debug!(error = %error, "pending index refreshes could not be read");
-            return 0;
-        }
-    };
-    if pending.is_empty() {
-        return 0;
-    }
-    let done = if pending.len() > MAX_REINDEX_PENDING {
-        tracing::warn!(
-            memories = pending.len(),
-            "too many memories wait for their index refresh; both indexes are marked dirty \
-             and left to a rebuild"
-        );
-        store.mark_side_indexes_dirty();
-        true
-    } else {
-        let changed: BTreeMap<String, bool> = pending
-            .iter()
-            .map(|(key, value)| {
-                (
-                    key[KEY_REINDEX_PREFIX.len()..].to_string(),
-                    value.ends_with(":1"),
-                )
-            })
-            .collect();
-        store.refresh_derived_indexes(&changed)
-    };
-    if !done {
-        return pending.len();
-    }
-    // One transaction, with a short wait: while another connection holds
-    // the database the records stay, and the next call, which does the
-    // (harmless) work again, removes them.
-    let cleared = with_a_short_wait(conn, || {
-        in_transaction(conn, || {
-            for (key, value) in &pending {
-                clear_pending(conn, key, value)?;
+    let pass = pass.max(1);
+    let mut after = KEY_REINDEX_PREFIX.to_string();
+    loop {
+        let page = match reindex_page(conn, &after, pass) {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::debug!(error = %error, "pending index refreshes could not be read");
+                return false;
             }
-            Ok(())
-        })
-    });
-    match cleared {
-        Ok(()) => 0,
-        Err(error) => {
+        };
+        let Some(last) = page.last() else {
+            return true;
+        };
+        after.clone_from(&last.key);
+        let for_tantivy: Vec<&str> = page
+            .iter()
+            .filter(|record| !record.tantivy_done())
+            .map(Reindex::memory_id)
+            .collect();
+        let tantivy = store.refresh_derived_tantivy(&for_tantivy);
+        let for_hnsw: Vec<&str> = page
+            .iter()
+            .filter(|record| vector_may_be_gone(&record.value))
+            .map(Reindex::memory_id)
+            .collect();
+        let hnsw = store.refresh_derived_hnsw(&for_hnsw);
+        let recorded = with_a_short_wait(conn, || {
+            in_transaction(conn, || {
+                for record in &page {
+                    let tantivy_done = tantivy || record.tantivy_done();
+                    let hnsw_done = hnsw || !vector_may_be_gone(&record.value);
+                    if tantivy_done && hnsw_done {
+                        clear_pending(conn, &record.key, &record.value)?;
+                    } else if tantivy_done && !record.tantivy_done() {
+                        conn.execute(
+                            "UPDATE hub_state SET value = ?3 WHERE key = ?1 AND value = ?2",
+                            rusqlite::params![
+                                record.key,
+                                record.value,
+                                format!("{}{TANTIVY_DONE}", record.value)
+                            ],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        });
+        if let Err(error) = recorded {
             tracing::debug!(error = %error, "finished index refreshes stay recorded");
-            pending.len()
         }
-    }
-}
-
-/// The scrub half of [`settle`]. Returns whether it is still to do.
-fn settle_scrub(store: &SqliteStore) -> bool {
-    let conn = store.conn();
-    let token = match crate::hub::state::read(conn, KEY_SCRUB_PENDING) {
-        Ok(None) => return false,
-        Ok(Some(token)) => token,
-        Err(error) => {
-            tracing::debug!(error = %error, "the pending scrub could not be read");
+        if !tantivy {
             return false;
         }
-    };
+        if page.len() < pass {
+            return true;
+        }
+    }
+}
+
+/// The scrub half of [`settle`], for the record that held `token` when it
+/// was read (`None` for a value that is not text). The record is removed
+/// when the scrub was done and it still holds that value.
+fn settle_scrub(store: &SqliteStore, token: Option<&str>) {
+    let conn = store.conn();
     if !scrub_after_forget(store) {
-        return true;
+        return;
     }
     let cleared = with_a_short_wait(conn, || match token {
-        Some(token) => clear_pending(conn, KEY_SCRUB_PENDING, &token),
-        // A value that is not text: no later removal wrote it.
-        None => crate::hub::state::remove(conn, KEY_SCRUB_PENDING),
+        Some(token) => clear_pending(conn, KEY_SCRUB_PENDING, token),
+        // A value that is not text: no removal wrote it, and one that
+        // was recorded since has replaced it with text.
+        None => conn
+            .execute(
+                "DELETE FROM hub_state WHERE key = ?1 AND typeof(value) != 'text'",
+                rusqlite::params![KEY_SCRUB_PENDING],
+            )
+            .map(|_| ())
+            .map_err(Into::into),
     });
     if let Err(error) = cleared {
         tracing::debug!(error = %error, "a finished scrub stays recorded");
-        return true;
+        return;
     }
     // Removing the record wrote one page of `hub_state` to the log, which
     // was empty: emptied again, so that it ends empty. That page holds no
@@ -481,7 +603,6 @@ fn settle_scrub(store: &SqliteStore) -> bool {
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
         });
     }
-    false
 }
 
 #[cfg(test)]
@@ -494,6 +615,25 @@ type BeforeItem = Box<dyn FnMut(usize) + Send>;
 #[cfg(test)]
 pub(crate) static BEFORE_ITEM: std::sync::Mutex<BTreeMap<std::path::PathBuf, BeforeItem>> =
     std::sync::Mutex::new(BTreeMap::new());
+
+// Per database file: called once, by the next [`settle`], between its
+// index work and its scrub, for the tests that commit a change at that
+// moment.
+#[cfg(test)]
+pub(crate) static AFTER_INDEX_SETTLE: std::sync::Mutex<
+    BTreeMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn after_index_settle(store: &SqliteStore) {
+    let hook = AFTER_INDEX_SETTLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(store.db_path());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -590,6 +730,7 @@ fn receive_with(
         Settled {
             reindex_pending: outcome.changed.len(),
             scrub_pending: false,
+            unread: false,
         }
     } else if scrub_now {
         settle(store)
@@ -819,12 +960,19 @@ pub fn apply_request(
 }
 
 /// Brings Tantivy and HNSW up to date for the memories a request changed.
-/// Never fails: what cannot be done marks the index dirty for the next
-/// rebuild (`SqliteStore::refresh_derived_indexes`). The records of what
-/// was still to do stay ([`settle`] removes them); returns whether both
-/// indexes agree with the database for these memories now.
+/// Never fails. The records of what was still to do stay ([`settle`]
+/// removes them); returns whether both indexes agree with the database
+/// for these memories now.
 pub fn refresh_indexes(store: &SqliteStore, changed: &BTreeMap<String, bool>) -> bool {
-    store.refresh_derived_indexes(changed)
+    let all: Vec<&str> = changed.keys().map(String::as_str).collect();
+    let unvectored: Vec<&str> = changed
+        .iter()
+        .filter(|(_, vector_may_be_gone)| **vector_may_be_gone)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let tantivy = store.refresh_derived_tantivy(&all);
+    let hnsw = store.refresh_derived_hnsw(&unvectored);
+    tantivy && hnsw
 }
 
 /// Applies one item for `device_id` and returns the answer for it.

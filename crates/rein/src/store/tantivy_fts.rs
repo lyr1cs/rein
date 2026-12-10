@@ -33,11 +33,30 @@ const BATCH_WRITER_HEAP_PER_THREAD_BYTES: usize = 16_000_000;
 /// Indexing threads for bulk loads (tantivy's own default cap).
 const BATCH_WRITER_MAX_THREADS: usize = 8;
 /// How long [`TantivyFts::write_many`] and [`TantivyFts::purge_deleted`]
-/// wait for a writer another handle holds before they give up and mark the
-/// index dirty.
+/// wait for a writer another handle holds before they give up.
 const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often they ask again meanwhile.
 const WRITER_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
+#[cfg(test)]
+thread_local! {
+    // A shorter [`WRITER_WAIT`] on this thread, for the tests of a writer
+    // that stays locked.
+    pub(crate) static WRITER_WAIT_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn writer_wait() -> std::time::Duration {
+    WRITER_WAIT_FOR_TEST
+        .with(|wait| wait.get())
+        .unwrap_or(WRITER_WAIT)
+}
+
+#[cfg(not(test))]
+fn writer_wait() -> std::time::Duration {
+    WRITER_WAIT
+}
 
 /// One document for [`TantivyFts::write_many`]; `keywords` is the stored
 /// JSON array text, as for [`TantivyFts::insert`].
@@ -425,17 +444,18 @@ impl TantivyFts {
     /// The index writer, waited for: tantivy refuses a second writer at
     /// once, and the other one is usually another request's that is done
     /// in a moment. Asks again every [`WRITER_RETRY`] for up to
-    /// [`WRITER_WAIT`]; `None`, with the index marked dirty, when the
-    /// writer is still taken then.
+    /// [`WRITER_WAIT`]; `None` when the writer is still taken then. The
+    /// index is not marked dirty for that: both callers are the hub's,
+    /// which keeps a record of what is still to do in the database and
+    /// does it on a later call, so the index need not be built again.
     fn writer_waited_for(&self) -> Result<Option<IndexWriter>, tantivy::TantivyError> {
-        let give_up = std::time::Instant::now() + WRITER_WAIT;
+        let give_up = std::time::Instant::now() + writer_wait();
         loop {
             match self.index.writer(SINGLE_WRITER_HEAP_BYTES) {
                 Ok(writer) => return Ok(Some(writer)),
                 Err(tantivy::TantivyError::LockFailure(..)) => {
                     if std::time::Instant::now() >= give_up {
-                        self.mark_dirty();
-                        tracing::debug!("tantivy writer stayed locked, marking index dirty");
+                        tracing::debug!("tantivy writer stayed locked");
                         return Ok(None);
                     }
                     std::thread::sleep(WRITER_RETRY);
@@ -456,9 +476,10 @@ impl TantivyFts {
     /// its rows first and then waited would write what it read after a
     /// later change was indexed, and leave the index with the older text;
     /// read under the writer, the last write is of the newest rows. A
-    /// writer that stays locked marks the index dirty and is not an error;
-    /// `read` is not called then, and the answer is `false`: nothing was
-    /// written. `true` once the index holds what `read` returned.
+    /// writer that stays locked is not an error; `read` is not called
+    /// then, and the answer is `false`: nothing was written, and the
+    /// caller is to call again. `true` once the index holds what `read`
+    /// returned.
     pub fn write_many(
         &self,
         read: impl FnOnce() -> (Vec<IndexedDoc>, Vec<String>),
@@ -516,10 +537,9 @@ impl TantivyFts {
     /// segments were rewritten.
     ///
     /// A writer another handle holds is waited for, as in
-    /// [`Self::write_many`]; one that stays locked marks the index dirty
-    /// and is not an error: the rebuild that follows writes a new index
-    /// from the database. The answer is `None` then: nothing was rewritten
-    /// and deleted documents may still be there.
+    /// [`Self::write_many`]; one that stays locked is not an error. The
+    /// answer is `None` then: nothing was rewritten, deleted documents may
+    /// still be there, and the caller is to call again.
     pub fn purge_deleted(&self) -> Result<Option<usize>, tantivy::TantivyError> {
         let with_deletes: Vec<tantivy::SegmentId> = self
             .index
@@ -865,6 +885,46 @@ mod tests {
         );
         let results = fts.search("content", None, 300).unwrap();
         assert_eq!(results.len(), 200);
+    }
+
+    /// A writer another handle keeps for longer than this one waits:
+    /// nothing is written and nothing is rewritten, the caller is told so,
+    /// and the index is not marked dirty. The caller keeps its own record
+    /// of what is still to do, so a rebuild of the whole index is not
+    /// called for.
+    #[test]
+    fn a_writer_that_stays_locked_does_not_mark_the_index_dirty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("idx.tantivy");
+        let holder = TantivyFts::open(&path).unwrap();
+        let doc = |id: &str| IndexedDoc {
+            id: id.into(),
+            topic: "topic".into(),
+            summary: "summary".into(),
+            content: "the okapi fact".into(),
+            keywords: "[]".into(),
+        };
+        // Two documents in one segment, one of them deleted.
+        assert!(holder
+            .write_many(|| (vec![doc("m1"), doc("m2")], vec![]))
+            .unwrap());
+        holder.delete("m1").unwrap();
+        let waiting = TantivyFts::open_existing(&path).unwrap();
+        let writer = holder.hold_writer();
+        WRITER_WAIT_FOR_TEST.with(|wait| wait.set(Some(std::time::Duration::from_millis(60))));
+
+        let written = waiting
+            .write_many(|| panic!("nothing is read without the writer"))
+            .unwrap();
+        assert!(!written);
+        assert_eq!(waiting.purge_deleted().unwrap(), None);
+        assert!(
+            !waiting.dirty_marker_path.exists(),
+            "the index is not left to a rebuild"
+        );
+        drop(writer);
+        assert_eq!(waiting.purge_deleted().unwrap(), Some(1));
+        WRITER_WAIT_FOR_TEST.with(|wait| wait.set(None));
     }
 
     /// Codex review 2026-10-10 P2: with eight indexing threads a single

@@ -2528,26 +2528,56 @@ fn the_handlers_receive_leaves_the_scrub_for_after_the_answer() {
     assert!(!received.scrub_pending);
 }
 
-/// More recorded index refreshes than are gone through one by one: both
-/// indexes are marked dirty for a rebuild, and the records go.
+/// More recorded index refreshes than one pass over them takes: they are
+/// done pass after pass. Every document that is gone leaves Tantivy, the
+/// scrub of the forget among them follows, the records go, and neither
+/// index is left to a rebuild.
 #[test]
-fn too_many_pending_index_refreshes_are_left_to_a_rebuild() {
+fn more_pending_index_refreshes_than_one_pass_takes_are_all_done() {
     let dir = tempfile::TempDir::new().unwrap();
-    let store = file_hub(&dir);
+    let (store, id) = removal_without_index_refresh(&dir, forget("a1", 2));
+    // Before and after the memory's own record in key order.
     store
         .conn()
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-             INSERT INTO hub_state (key, value) SELECT 'reindex:m' || i, 't:1' FROM n",
-            [i64::try_from(MAX_REINDEX_PENDING).unwrap()],
+             INSERT INTO hub_state (key, value)
+             SELECT 'reindex:' || CASE WHEN i % 2 = 0 THEN '0' ELSE 'z' END || i, 't:0' FROM n",
+            [i64::try_from(REINDEX_PASS).unwrap() - 1],
         )
         .unwrap();
+    assert_eq!(pending_keys(&store).len(), REINDEX_PASS + 2);
+    let scrubs = SCRUBS.with(|count| count.get());
+
     assert_eq!(settle(&store), Settled::default());
     assert_eq!(pending_keys(&store), Vec::<String>::new());
-    assert_eq!(
-        dirty_markers(&dir),
-        ["hub.tantivy.dirty", "hub.usearch.dirty"]
-    );
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+    assert!(tantivy_hits(&dir, "okapi").is_empty());
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0, "and scrubbed");
+    assert!(!in_hnsw(&dir, &id));
+    assert_eq!(SCRUBS.with(|count| count.get()), scrubs + 1);
+}
+
+/// The same with a pass of two records: seven records are three full
+/// passes and one of a single record, each with its own batch in Tantivy,
+/// and the scrub follows the last.
+#[test]
+fn pending_index_refreshes_are_done_a_pass_at_a_time() {
+    use crate::store::sqlite::TANTIVY_BATCHES;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = removal_without_index_refresh(&dir, forget("a1", 2));
+    for n in 0..6 {
+        state::set(store.conn(), &format!("reindex:zz{n}"), "t:0").unwrap();
+    }
+    let batches = TANTIVY_BATCHES.with(|count| count.get());
+    let scrubs = SCRUBS.with(|count| count.get());
+    assert_eq!(settle_in_passes(&store, 2), Settled::default());
+    assert_eq!(TANTIVY_BATCHES.with(|count| count.get()), batches + 4);
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0);
+    assert!(!in_hnsw(&dir, &id));
+    assert_eq!(SCRUBS.with(|count| count.get()), scrubs + 1);
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
 }
 
 /// I5: a derived memory that goes takes with it what the concept graph
@@ -2697,5 +2727,110 @@ fn settle_leaves_its_records_when_the_database_is_held() {
 
     other.execute_batch("ROLLBACK").unwrap();
     assert_eq!(settle(&store), Settled::default());
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+}
+
+fn tantivy_term_frequency(dir: &tempfile::TempDir, token: &str) -> u64 {
+    crate::store::tantivy_fts::TantivyFts::open_existing(&dir.path().join("hub.tantivy"))
+        .unwrap()
+        .term_doc_freq(token)
+        .unwrap()
+}
+
+/// A forget is committed by another request while a `settle` is between
+/// its index work and its scrub. That settle has not taken the forgotten
+/// memory out of Tantivy, so its scrub cannot have rewritten the segment
+/// that holds it: the forget's scrub record stays, and the settle that
+/// takes the document out also scrubs it.
+#[test]
+fn a_forget_committed_while_a_settle_runs_keeps_its_scrub_record() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(
+        &store,
+        A,
+        vec![
+            upsert("a1", 1, "the okapi fact"),
+            upsert("a2", 2, "the quagga fact"),
+        ],
+    );
+    assert_eq!(tantivy_term_frequency(&dir, "quagga"), 1);
+    // A forget whose request never reached the indexes or the scrub.
+    apply_request(&store, &config(), A, &request(vec![forget("a1", 3)])).unwrap();
+    let path = dir.path().join("hub.db");
+    AFTER_INDEX_SETTLE.lock().unwrap().insert(
+        store.db_path().to_path_buf(),
+        Box::new(move || {
+            let other = SqliteStore::new(&path, "test-model", 8).unwrap();
+            apply_request(&other, &config(), A, &request(vec![forget("a2", 4)])).unwrap();
+        }),
+    );
+
+    let left = settle(&store);
+    assert!(left.scrub_pending, "the second forget is not scrubbed yet");
+    assert_eq!(left.reindex_pending, 1);
+    assert!(pending_keys(&store).contains(&"scrub_pending".to_string()));
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0, "the first is");
+
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(
+        tantivy_term_frequency(&dir, "quagga"),
+        0,
+        "no segment keeps the forgotten document"
+    );
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+}
+
+/// The Tantivy refresh could not be done (its writer stayed locked, or a
+/// rebuild is running): the forgotten document is still in the index, so
+/// the scrub is not run and its record stays with the reindex record.
+#[test]
+fn a_scrub_waits_for_a_tantivy_refresh_that_could_not_be_done() {
+    use crate::store::sqlite::FAIL_TANTIVY_BATCH;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let scrubs = SCRUBS.with(|count| count.get());
+
+    FAIL_TANTIVY_BATCH.with(|fail| fail.set(true));
+    let left = settle(&store);
+    FAIL_TANTIVY_BATCH.with(|fail| fail.set(false));
+    assert_eq!(left.reindex_pending, 1);
+    assert!(left.scrub_pending);
+    assert_eq!(SCRUBS.with(|count| count.get()), scrubs, "no scrub yet");
+    assert_eq!(pending_keys(&store).len(), 2);
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 1);
+
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(SCRUBS.with(|count| count.get()), scrubs + 1);
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0);
+}
+
+/// HNSW could not be written while Tantivy could. The record stays for
+/// HNSW alone: the settles after it do not index the memory in Tantivy
+/// again, and the scrub does not wait for HNSW.
+#[test]
+fn an_hnsw_failure_leaves_a_record_that_does_not_reindex_tantivy() {
+    use crate::store::sqlite::{FAIL_HNSW_BATCH, TANTIVY_BATCHES};
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let batches = || TANTIVY_BATCHES.with(|count| count.get());
+    let before = batches();
+
+    FAIL_HNSW_BATCH.with(|fail| fail.set(true));
+    let left = settle(&store);
+    assert_eq!(left.reindex_pending, 1, "HNSW is still to do");
+    assert!(!left.scrub_pending, "the scrub ran: Tantivy was done");
+    assert_eq!(batches(), before + 1);
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0);
+    assert!(in_hnsw(&dir, &id));
+
+    let left = settle(&store);
+    assert_eq!(left.reindex_pending, 1);
+    assert_eq!(batches(), before + 1, "Tantivy is not written again");
+    FAIL_HNSW_BATCH.with(|fail| fail.set(false));
+
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(batches(), before + 1);
+    assert!(!in_hnsw(&dir, &id));
     assert_eq!(pending_keys(&store), Vec::<String>::new());
 }
