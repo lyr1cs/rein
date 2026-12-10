@@ -248,6 +248,35 @@ pub fn note_resurrected(conn: &Connection, victim: &str, predecessor: &str) {
     }
 }
 
+/// `victim`, the live end of a supersede chain, is about to be deleted:
+/// every memory it had superseded becomes live again, and each is noted
+/// with [`note_resurrected`]. Call while the victim's row still exists.
+///
+/// On a database where the hub was never enabled this reads one `hub_state`
+/// row and nothing else. Never fails: an error while looking for the
+/// predecessors is dropped like any other note's, so the delete this rides
+/// on goes through.
+pub fn note_resurrections(conn: &Connection, victim: &str) {
+    if !hub_ever_enabled(conn) {
+        return;
+    }
+    let predecessors = (|| -> rusqlite::Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT id FROM memories WHERE superseded_by = ?1")?;
+        let rows = stmt
+            .query_map(rusqlite::params![victim], |row| row.get(0))?
+            .collect();
+        rows
+    })();
+    match predecessors {
+        Ok(predecessors) => {
+            for predecessor in &predecessors {
+                note_resurrected(conn, victim, predecessor);
+            }
+        }
+        Err(error) => note_failed("resurrections", &error),
+    }
+}
+
 /// The user is forgetting `memory_id`. When the hub holds or may hold it,
 /// or held it before it was withdrawn, or the id merely has an outbox row,
 /// flag its outbox row so the push sends `forget` if the hub turns out to
@@ -314,32 +343,90 @@ pub(crate) fn in_transaction<T>(
     result
 }
 
-/// Marks what `rein hub enable` must look at again: every live long-term
-/// memory and every id in `hub_sent`, held or tombstone. The second set
-/// catches deletes, supersedes and edits made while the switch was off, and
-/// a restored backup whose `hub_sent` is stale. Returns how many ids were
-/// marked. Safe to repeat.
+/// Marks what `rein hub enable` must look at again, and returns how many
+/// ids were marked. Safe to repeat.
+///
+/// - Every live long-term memory.
+/// - Every id in `hub_sent`, held, maybe held or tombstone. This catches
+///   deletes, supersedes and edits made while the switch was off, and a
+///   restored backup whose `hub_sent` is stale.
+/// - For every long-term memory that was superseded and whose
+///   `superseded_by` chain ends in a live memory: that live memory, with
+///   the superseded id added to its `supersedes` list. Supersedes from
+///   before the hub was ever enabled left no note, and a short-term
+///   successor would otherwise never be sent.
+///
+/// Not recoverable here: the sources of a consolidation done before the hub
+/// was ever enabled. Their rows are gone, and nothing says which memory
+/// replaced them.
 pub fn mark_for_reconciliation(store: &SqliteStore) -> ReinResult<usize> {
     let conn = store.conn();
     in_transaction(conn, || {
-        let ids: Vec<String> = {
+        let mut marked: std::collections::BTreeSet<String> = {
             let mut stmt = conn.prepare(
                 "SELECT id FROM memories
                   WHERE layer = 'LTM' AND superseded_by IS NULL AND status != 'deprecated'
                  UNION
-                 SELECT memory_id FROM hub_sent
-                 ORDER BY 1",
+                 SELECT memory_id FROM hub_sent",
             )?;
             let rows = stmt
                 .query_map([], |row| row.get(0))?
-                .collect::<Result<Vec<String>, _>>()?;
+                .collect::<Result<_, _>>()?;
             rows
         };
-        for id in &ids {
+        for id in &marked {
             mark_dirty(conn, id)?;
         }
-        Ok(ids.len())
+        let superseded: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM memories
+                  WHERE layer = 'LTM' AND superseded_by IS NOT NULL
+                  ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            rows
+        };
+        for old in superseded {
+            if let Some(tip) = live_tip(conn, &old)? {
+                append_supersedes(conn, &tip, &[old])?;
+                marked.insert(tip);
+            }
+        }
+        Ok(marked.len())
     })
+}
+
+/// The live memory at the end of `memory_id`'s `superseded_by` chain.
+/// `None` when the chain ends in a row that is missing or deprecated, runs
+/// in a circle, or when `memory_id` is not superseded at all.
+fn live_tip(conn: &Connection, memory_id: &str) -> rusqlite::Result<Option<String>> {
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(memory_id.to_string());
+    let mut current = memory_id.to_string();
+    loop {
+        let row: Option<(Option<String>, String)> = conn
+            .query_row(
+                "SELECT superseded_by, status FROM memories WHERE id = ?1",
+                rusqlite::params![current],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            None => return Ok(None),
+            Some((None, status)) => {
+                let live = status != "deprecated" && current != memory_id;
+                return Ok(live.then_some(current));
+            }
+            Some((Some(next), _)) => {
+                if !visited.insert(next.clone()) {
+                    return Ok(None);
+                }
+                current = next;
+            }
+        }
+    }
 }
 
 /// Up to `limit` outbox rows in `seq, memory_id` order.
@@ -809,6 +896,7 @@ mod tests {
     use crate::store::provenance::{Provenance, ProvenanceOrigin};
     use crate::types::traits::MemoryStore;
     use crate::types::*;
+    use rusqlite::Connection;
     use serde_json::{json, Value};
 
     fn enabled_store() -> SqliteStore {
@@ -2303,6 +2391,55 @@ mod tests {
         assert_eq!(outbox_len(&store), 1);
     }
 
+    /// The resurrection note rides on every delete of a chain's live end.
+    /// It must look nothing up on a database that never enabled the hub,
+    /// and must not be able to fail the delete.
+    #[test]
+    fn the_resurrection_note_reads_nothing_unless_enabled_and_never_fails() {
+        // No hub tables and no `memories` table: any query would fail.
+        let bare = Connection::open_in_memory().unwrap();
+        note_resurrections(&bare, "victim");
+        // Ever enabled, but `memories` cannot be read: the error is
+        // dropped.
+        bare.execute_batch(
+            "CREATE TABLE hub_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO hub_state VALUES ('ever_enabled', '1');",
+        )
+        .unwrap();
+        note_resurrections(&bare, "victim");
+
+        // Through the store: with the outbox table gone the notes cannot
+        // be written, and the delete still resurrects the predecessor.
+        let store = enabled_store();
+        let predecessor = stm(&store, "predecessor");
+        let tip = ltm(&store, "tip");
+        store.mark_superseded(&predecessor, &tip).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "DROP TRIGGER hub_outbox_memories_ai;
+                 DROP TRIGGER hub_outbox_memories_au;
+                 DROP TRIGGER hub_outbox_memories_ad;
+                 DROP TRIGGER hub_outbox_provenance_ai;
+                 DROP TABLE hub_outbox;",
+            )
+            .unwrap();
+        store.delete(&tip).unwrap();
+        assert!(store.get(&predecessor).unwrap().superseded_by.is_none());
+
+        // Enabled: each resurrected predecessor is noted, as before.
+        let store = enabled_store();
+        let one = stm(&store, "one");
+        let two = stm(&store, "two");
+        let tip = ltm(&store, "tip");
+        store.mark_superseded(&one, &tip).unwrap();
+        store.mark_superseded(&two, &tip).unwrap();
+        store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
+        store.delete(&tip).unwrap();
+        assert_eq!(entry(&store, &one).supersedes, [tip.clone()]);
+        assert_eq!(entry(&store, &two).supersedes, [tip.clone()]);
+    }
+
     #[test]
     fn the_notes_record_once_the_hub_was_ever_enabled_whatever_the_switch_says() {
         for switch in ["1", "0"] {
@@ -2345,15 +2482,17 @@ mod tests {
 
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
         state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
-        // Four ids in hub_sent, plus the one live long-term memory not there.
-        assert_eq!(mark_for_reconciliation(&store).unwrap(), 5);
+        // Four ids in hub_sent, the one live long-term memory not there,
+        // and the live successor of the superseded long-term memory.
+        assert_eq!(mark_for_reconciliation(&store).unwrap(), 6);
         assert_eq!(outbox_len(&store), 6);
         assert!(entry(&store, &forgotten).forgotten);
         assert_eq!(
             mark_for_reconciliation(&store).unwrap(),
-            5,
+            6,
             "safe to repeat"
         );
+        assert_eq!(entry(&store, &successor).supersedes, [superseded.clone()]);
 
         let items = drain(&store);
         let mut seen: Vec<(String, String)> = items

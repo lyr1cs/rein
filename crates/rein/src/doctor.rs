@@ -3944,7 +3944,6 @@ fn format_judge_calibration_surface(
     )
 }
 
-/// v0.27.1 — rolling 24h judge_call_ledger usage vs daily_call_cap.
 /// Hub sync: OK `disabled` while off; when on, the pending count and the
 /// last push, with a WARN for a missing token, plain http to a host that
 /// is not loopback, another database than the enabled one, or a last push
@@ -3985,6 +3984,7 @@ fn check_hub_sync(store: &crate::store::SqliteStore, config: &ReinConfig) -> Doc
     }
 }
 
+/// v0.27.1 — rolling 24h judge_call_ledger usage vs daily_call_cap.
 fn check_judge_call_ledger(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
     if !config.ars.llm_judge.enabled {
         return ok_in(
@@ -4208,6 +4208,8 @@ mod tests {
             hub_url: url.to_string(),
             allow_http,
             push_after_gc: true,
+            moved: false,
+            reset: false,
         };
         crate::hub::admin::enable(store, &ReinConfig::default(), &opts).unwrap();
     }

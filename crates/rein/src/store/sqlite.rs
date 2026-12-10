@@ -3349,20 +3349,11 @@ pub(super) fn clean_memory_refs(conn: &Connection, memory_id: &str) -> ReinResul
         .unwrap_or(None);
     if victim_successor.is_none() {
         // Hub outbox: each predecessor that comes back to life stands for
-        // the victim at the hub. Noted while the victim's row still exists;
-        // never fails and does not depend on the hub switch. A splice (the
+        // the victim at the hub. Noted while the victim's row still exists.
+        // It looks nothing up unless the hub was ever enabled, never fails
+        // the delete, and does not depend on the hub switch. A splice (the
         // other branch) resurrects nothing.
-        let resurrected: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT id FROM memories WHERE superseded_by = ?1")?;
-            let rows = stmt
-                .query_map(rusqlite::params![memory_id], |r| r.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-            rows
-        };
-        for predecessor in &resurrected {
-            crate::hub::outbox::note_resurrected(conn, memory_id, predecessor);
-        }
+        crate::hub::outbox::note_resurrections(conn, memory_id);
     }
     conn.execute(
         "UPDATE memories SET superseded_by = ?2 WHERE superseded_by = ?1",

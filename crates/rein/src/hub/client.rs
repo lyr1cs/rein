@@ -43,8 +43,13 @@ pub enum PushError {
 pub struct Transport {
     pub connect_timeout: Duration,
     pub timeout: Duration,
-    /// Whether the system and environment proxy settings apply.
+    /// Whether the system and environment proxy settings apply. They never
+    /// apply to a hub on a loopback host, whatever this says.
     pub use_proxy: bool,
+    /// A proxy to route through, standing in for one the system or the
+    /// environment would configure; tests must not change either.
+    #[cfg(test)]
+    pub(crate) test_proxy: Option<std::net::SocketAddr>,
 }
 
 impl Default for Transport {
@@ -53,6 +58,8 @@ impl Default for Transport {
             connect_timeout: Duration::from_secs(5),
             timeout: Duration::from_secs(30),
             use_proxy: true,
+            #[cfg(test)]
+            test_proxy: None,
         }
     }
 }
@@ -128,8 +135,18 @@ impl HubClient {
             .connect_timeout(transport.connect_timeout)
             .timeout(transport.timeout)
             .redirect(reqwest::redirect::Policy::none());
-        if !transport.use_proxy {
+        // A hub on this machine is never reached through a proxy: the
+        // request carries the bearer token, and a proxy configured for the
+        // system or in the environment is somewhere else.
+        let use_proxy = transport.use_proxy && !endpoint.host_str().is_some_and(is_loopback_host);
+        if !use_proxy {
             builder = builder.no_proxy();
+        }
+        #[cfg(test)]
+        if let Some(proxy) = transport.test_proxy.filter(|_| use_proxy) {
+            let proxy =
+                reqwest::Proxy::all(format!("http://{proxy}")).map_err(|_| PushError::Config)?;
+            builder = builder.proxy(proxy);
         }
         let http = builder.build().map_err(|_| PushError::Config)?;
         Ok(Self {
@@ -156,6 +173,14 @@ impl HubClient {
 
     /// Sends an already serialized [`PushRequest`].
     pub(crate) async fn push_body(&self, body: Vec<u8>) -> Result<PushResponse, PushError> {
+        // In this crate's unit tests nothing is ever sent to a host that is
+        // not loopback, whatever URL, token or transport a test ends up
+        // with. (Other test binaries build the library without this; the
+        // tests themselves must only use loopback stubs.)
+        #[cfg(test)]
+        if !self.endpoint.host_str().is_some_and(is_loopback_host) {
+            return Err(PushError::Unreachable);
+        }
         let response = self
             .http
             .post(self.endpoint.clone())
@@ -205,6 +230,7 @@ impl Transport {
             connect_timeout: Duration::from_secs(2),
             timeout: Duration::from_secs(5),
             use_proxy: false,
+            test_proxy: None,
         }
     }
 }
@@ -428,6 +454,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hub_on_a_loopback_host_is_never_reached_through_a_proxy() {
+        // A proxy is configured and proxies are allowed, as on a machine
+        // with HTTP_PROXY set. The bearer token must not go to it.
+        let hub = StubServer::start_with(|_| (200, OK_BODY.to_string()));
+        let proxy = StubServer::start_with(|_| (200, OK_BODY.to_string()));
+        let proxy_addr: std::net::SocketAddr =
+            proxy.url.trim_start_matches("http://").parse().unwrap();
+        let port = hub.url.rsplit(':').next().unwrap();
+        for url in [hub.url.clone(), format!("http://localhost:{port}")] {
+            let transport = Transport {
+                use_proxy: true,
+                test_proxy: Some(proxy_addr),
+                ..Transport::for_test()
+            };
+            let before = hub.requests().len();
+            let client = HubClient::with_transport(&url, TOKEN, false, transport).unwrap();
+            let answer = client.push(&request()).await;
+            assert!(
+                proxy.requests().is_empty(),
+                "{url}: the proxy saw a request: {:?}",
+                proxy
+                    .requests()
+                    .first()
+                    .map(|r| r.header("authorization").is_some())
+            );
+            assert!(answer.is_ok(), "{url}");
+            assert_eq!(hub.requests().len(), before + 1, "{url}: sent directly");
+        }
+    }
+
+    /// The guard in `push_body`: a unit test cannot send to another host
+    /// even with a usable token and the production transport. It answers at
+    /// once, without a lookup or a connection.
+    #[tokio::test]
+    async fn a_unit_test_cannot_send_to_a_host_that_is_not_loopback() {
+        for url in [
+            "https://hub.example",
+            "https://192.0.2.1",
+            "http://[2001:db8::1]",
+        ] {
+            let client = HubClient::new(url, TOKEN, true).unwrap();
+            let started = std::time::Instant::now();
+            assert_eq!(
+                client.push(&request()).await.err(),
+                Some(PushError::Unreachable),
+                "{url}"
+            );
+            assert!(started.elapsed() < Duration::from_millis(500), "{url}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_refused_connection_is_unreachable() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -448,7 +526,7 @@ mod tests {
         let transport = Transport {
             connect_timeout: Duration::from_millis(500),
             timeout: Duration::from_millis(200),
-            use_proxy: false,
+            ..Transport::for_test()
         };
         let client = HubClient::with_transport(&stub.url, TOKEN, false, transport).unwrap();
         let started = std::time::Instant::now();

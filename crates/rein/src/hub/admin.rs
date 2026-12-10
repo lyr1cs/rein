@@ -6,6 +6,7 @@
 //! hub by host only, and the token is only ever reported as set or missing.
 
 use crate::config::ReinConfig;
+use crate::hub::outbox::Resolution;
 use crate::hub::push::{self, PushOptions, PushReport, Settings, HUB_TOKEN_SECRET};
 use crate::hub::{client, outbox, state};
 use crate::store::SqliteStore;
@@ -20,6 +21,21 @@ pub struct EnableOptions {
     pub hub_url: String,
     pub allow_http: bool,
     pub push_after_gc: bool,
+    /// `--moved`: the hub enabled before is reachable at this new address.
+    pub moved: bool,
+    /// `--reset`: forget what this device believes the hub holds and
+    /// upload everything again.
+    pub reset: bool,
+}
+
+/// What `--reset` dropped: removals that were waiting to be sent to the
+/// hub enabled before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dropped {
+    pub forgets: usize,
+    /// Withdrawals, including those a successor's upsert would have
+    /// carried in its `supersedes`.
+    pub withdraws: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,25 +46,50 @@ pub struct EnableOutcome {
     pub pending: usize,
     pub push_after_gc: bool,
     pub token_missing: bool,
-    /// The hub URL names another hub than the one enabled before: what the
-    /// device believed the old hub holds was dropped.
-    pub hub_changed: bool,
+    /// Set by `--reset`: what the device believed the hub holds was
+    /// dropped, along with these pending removals.
+    pub reset: Option<Dropped>,
+    /// `--moved` was given and the address did change.
+    pub moved: bool,
 }
+
+/// What `rein hub enable` says when the endpoint differs from the one
+/// enabled before and neither `--moved` nor `--reset` was given. It names
+/// no URL.
+pub const CHOOSE_MOVED_OR_RESET: &str = "the hub URL differs from the one hub sync was enabled \
+with, and rein cannot tell whether it is the same hub. Nothing was changed. Run the command \
+again with one of: --moved (the same hub is reachable at a new address: keep what this device \
+knows the hub holds and what is waiting to be sent) or --reset (a different hub: forget what \
+this device believes the hub holds and upload everything again; removals still waiting for the \
+old hub are dropped)";
 
 /// Switches hub sync on for this database.
 ///
 /// The URL is checked by the client's policy before anything is written.
-/// The settings and the reconciliation marking are one transaction, so a
-/// failure leaves the database as it was. Safe to repeat with the same hub.
-/// A URL whose scheme, host or port differs from the one enabled before is
-/// another hub: `hub_sent` and the outbox are emptied in the same
-/// transaction before the marking, so everything is uploaded to it; the
-/// `rev` counter goes on.
+/// The whole change is made under the push lock (an in-memory database has
+/// none): while a push runs, `enable` reports that and changes nothing. The
+/// settings and the reconciliation marking are one transaction, so a
+/// failure leaves the database as it was. Safe to repeat with the same
+/// endpoint.
+///
+/// Whether another URL is the same hub is not something a URL can say. When
+/// a hub URL is recorded and the new endpoint differs from it in scheme,
+/// host, port or base path, `enable` refuses ([`CHOOSE_MOVED_OR_RESET`])
+/// unless the caller chose: `moved` keeps `hub_sent` and the outbox;
+/// `reset` empties both in the same transaction before the marking, so
+/// everything is uploaded again, and reports how many pending removals for
+/// the old hub that drops. `reset` with an unchanged endpoint is allowed.
+/// The `rev` counter goes on in every case.
 pub fn enable(
     store: &SqliteStore,
     config: &ReinConfig,
     opts: &EnableOptions,
 ) -> ReinResult<EnableOutcome> {
+    if opts.moved && opts.reset {
+        return Err(ReinError::Config(
+            "--moved and --reset cannot be used together".into(),
+        ));
+    }
     let endpoint = client::endpoint(&opts.hub_url, opts.allow_http).map_err(|_| {
         ReinError::Config(
             "the hub URL is not usable: give an https:// URL without credentials, query or \
@@ -67,22 +108,56 @@ pub fn enable(
             )
         })?)
     };
+    // A push reads `hub_sent` and the outbox between its requests; this
+    // must not empty or re-mark them under it.
+    let _lock =
+        if db_path.is_none() {
+            None
+        } else {
+            let path =
+                crate::ops::adaptive::database_lock_path(store.db_path(), push::PUSH_LOCK_SUFFIX);
+            match crate::ops::adaptive::SingleFlightLock::try_acquire(
+                &path,
+                std::time::SystemTime::now(),
+            ) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => {
+                    return Err(ReinError::Config(
+                        "a hub push is running on this database; nothing was changed. Run `rein \
+                     hub enable` again when it has finished"
+                            .into(),
+                    ))
+                }
+                Err(_) => return Err(ReinError::Config(
+                    "the push lock next to the database could not be taken; nothing was changed"
+                        .into(),
+                )),
+            }
+        };
     let flag = |on: bool| if on { "1" } else { "0" };
     let conn = store.conn();
-    let hub_changed = outbox::in_transaction(conn, || {
-        // Another hub holds nothing from this device: what is recorded
-        // about the old one, and what was waiting to be sent to it, would
-        // keep unchanged memories from ever reaching the new one.
-        let hub_changed = match state::get(conn, state::KEY_HUB_URL)? {
+    let (changed, reset) = outbox::in_transaction(conn, || {
+        let changed = match state::get(conn, state::KEY_HUB_URL)? {
             Some(stored) if !stored.trim().is_empty() => {
-                hub_identity(&stored).as_ref() != hub_identity(endpoint.as_str()).as_ref()
+                // `allow_http` only widens the policy; here it normalizes.
+                client::endpoint(&stored, true).ok().as_ref() != Some(&endpoint)
             }
             _ => false,
         };
-        if hub_changed {
+        if changed && !opts.moved && !opts.reset {
+            return Err(ReinError::Config(CHOOSE_MOVED_OR_RESET.into()));
+        }
+        let reset = if opts.reset {
+            // Another hub holds nothing from this device: what is recorded
+            // about the old one, and what was waiting to be sent to it,
+            // would keep unchanged memories from ever reaching the new one.
+            let dropped = pending_removals(store)?;
             conn.execute("DELETE FROM hub_sent", [])?;
             conn.execute("DELETE FROM hub_outbox", [])?;
-        }
+            Some(dropped)
+        } else {
+            None
+        };
         state::set(conn, state::KEY_ENABLED, "1")?;
         state::set(conn, state::KEY_EVER_ENABLED, "1")?;
         state::set(conn, state::KEY_HUB_URL, opts.hub_url.trim())?;
@@ -92,37 +167,51 @@ pub fn enable(
             state::set(conn, state::KEY_DB_PATH, path)?;
         }
         outbox::mark_for_reconciliation(store)?;
-        Ok(hub_changed)
+        Ok((changed, reset))
     })?;
     Ok(EnableOutcome {
         host,
         pending: outbox::pending_count(store)?,
         push_after_gc: opts.push_after_gc,
         token_missing: config.secret(HUB_TOKEN_SECRET).is_none(),
-        hub_changed,
+        reset,
+        moved: changed && opts.moved,
     })
 }
 
-/// What makes two hub URLs the same hub: scheme, host and port (the
-/// scheme's default when none is written). `None` for text that is not a
-/// URL, which is the same hub as nothing.
-fn hub_identity(url: &str) -> Option<(String, String, Option<u16>)> {
-    let url = reqwest::Url::parse(url.trim()).ok()?;
-    Some((
-        url.scheme().to_string(),
-        url.host_str()?.to_string(),
-        url.port_or_known_default(),
-    ))
+/// The removals the outbox would send right now: forgets, and withdrawals
+/// including the entries deferred to a successor's `supersedes`. Reads
+/// only. An entry that cannot be resolved counts as neither.
+fn pending_removals(store: &SqliteStore) -> ReinResult<Dropped> {
+    let mut dropped = Dropped {
+        forgets: 0,
+        withdraws: 0,
+    };
+    for p in outbox::pending(store, usize::MAX)? {
+        match outbox::resolve(store, &p, false) {
+            Ok(Resolution::Forget { .. }) => dropped.forgets += 1,
+            Ok(Resolution::Withdraw { .. } | Resolution::Defer) => dropped.withdraws += 1,
+            _ => {}
+        }
+    }
+    Ok(dropped)
 }
 
 impl EnableOutcome {
     /// What `rein hub enable` prints.
     pub fn render(&self) -> String {
         let mut out = format!("Hub sync is enabled for {}.\n", self.host);
-        if self.hub_changed {
+        if let Some(dropped) = self.reset {
+            out.push_str(&format!(
+                "Reset: this device forgot what it believed the hub holds and will upload \
+                 everything again. Dropped without being sent to the hub enabled before: {} \
+                 forgets and {} withdrawals; that hub keeps those memories.\n",
+                dropped.forgets, dropped.withdraws
+            ));
+        } else if self.moved {
             out.push_str(
-                "This is a different hub than before: this device will upload everything to it \
-                 again, and the old hub keeps what it had.\n",
+                "The hub's address was changed. What this device knows about the hub, and what \
+                 is waiting to be sent to it, was kept.\n",
             );
         }
         out.push_str(&format!("Pending items: {}. ", self.pending));
@@ -299,13 +388,24 @@ pub fn push_now(
     dry_run: bool,
     limit: Option<usize>,
 ) -> ReinResult<PushReport> {
-    push::run_push(
+    push_now_with(store, config, dry_run, limit, Settings::default())
+}
+
+pub(crate) fn push_now_with(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    dry_run: bool,
+    limit: Option<usize>,
+    settings: Settings,
+) -> ReinResult<PushReport> {
+    push::run_push_with(
         store,
         config,
         PushOptions {
             dry_run,
             max_items: limit,
         },
+        settings,
     )
 }
 
@@ -391,7 +491,9 @@ pub fn wants_push_after_gc(store: &SqliteStore, cli_surface: bool, dry_run: bool
 
 /// The push that follows a gc run: at most [`GC_PUSH_MAX_ITEMS`] items.
 /// Returns the result word; `error` stands for a local failure. Never
-/// fails: a push that did not complete is logged and left for the next one.
+/// fails: a push that did not end `ok` is logged here as one WARN line
+/// carrying only that word (next to whatever WARN the push itself wrote
+/// when it stopped) and left for the next one.
 pub fn push_after_gc(store: &SqliteStore, config: &ReinConfig) -> &'static str {
     push_after_gc_with(store, config, Settings::default())
 }
@@ -442,6 +544,22 @@ mod tests {
             hub_url: url.to_string(),
             allow_http: false,
             push_after_gc: true,
+            moved: false,
+            reset: false,
+        }
+    }
+
+    fn moved(url: &str) -> EnableOptions {
+        EnableOptions {
+            moved: true,
+            ..opts(url)
+        }
+    }
+
+    fn reset(url: &str) -> EnableOptions {
+        EnableOptions {
+            reset: true,
+            ..opts(url)
         }
     }
 
@@ -519,7 +637,8 @@ mod tests {
                 pending: 2,
                 push_after_gc: true,
                 token_missing: true,
-                hub_changed: false,
+                reset: None,
+                moved: false,
             }
         );
         assert_eq!(get(&store, state::KEY_ENABLED).as_deref(), Some("1"));
@@ -553,12 +672,13 @@ mod tests {
             &store,
             &with_token(),
             &EnableOptions {
-                hub_url: "http://hub.example".into(),
                 allow_http: true,
                 push_after_gc: false,
+                ..moved("http://hub.example")
             },
         )
         .unwrap();
+        assert!(again.moved);
         assert_eq!((again.pending, again.token_missing), (2, false));
         assert!(!again.push_after_gc);
         assert_eq!(get(&store, state::KEY_ALLOW_HTTP).as_deref(), Some("1"));
@@ -672,7 +792,8 @@ mod tests {
             pending: 2,
             push_after_gc: true,
             token_missing: true,
-            hub_changed: false,
+            reset: None,
+            moved: false,
         };
         assert_eq!(
             outcome.render(),
@@ -697,28 +818,46 @@ mod tests {
     }
 
     #[test]
-    fn the_enable_text_says_when_the_hub_changed() {
+    fn the_enable_text_says_what_a_reset_dropped_and_when_the_address_moved() {
         let outcome = EnableOutcome {
             host: "new-hub.example".into(),
             pending: 3,
             push_after_gc: false,
             token_missing: false,
-            hub_changed: true,
+            reset: Some(Dropped {
+                forgets: 2,
+                withdraws: 5,
+            }),
+            moved: false,
         };
         let text = outcome.render();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "Hub sync is enabled for new-hub.example.");
         assert_eq!(
             lines[1],
-            "This is a different hub than before: this device will upload everything to it \
-             again, and the old hub keeps what it had."
+            "Reset: this device forgot what it believed the hub holds and will upload everything \
+             again. Dropped without being sent to the hub enabled before: 2 forgets and 5 \
+             withdrawals; that hub keeps those memories."
         );
         assert!(lines[2].starts_with("Pending items: 3. "));
-        let same = EnableOutcome {
-            hub_changed: false,
+        let moved = EnableOutcome {
+            reset: None,
+            moved: true,
+            ..outcome.clone()
+        };
+        assert_eq!(
+            moved.render().lines().nth(1),
+            Some(
+                "The hub's address was changed. What this device knows about the hub, and what \
+                 is waiting to be sent to it, was kept."
+            )
+        );
+        let plain = EnableOutcome {
+            reset: None,
+            moved: false,
             ..outcome
         };
-        assert!(!same.render().contains("different hub"));
+        assert!(!plain.render().contains("Reset") && !plain.render().contains("address"));
     }
 
     fn sent_rows(store: &SqliteStore) -> usize {
@@ -737,35 +876,162 @@ mod tests {
         report
     }
 
+    /// Everything `enable` may change, as text.
+    fn hub_rows(store: &SqliteStore) -> Vec<String> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT 'state', key, value FROM hub_state ORDER BY key",
+            "SELECT 'outbox', memory_id, seq || '/' || forgotten || '/' || supersedes \
+             FROM hub_outbox ORDER BY memory_id",
+            "SELECT 'sent', memory_id, content_hash FROM hub_sent ORDER BY memory_id",
+        ] {
+            let mut stmt = store.conn().prepare(sql).unwrap();
+            let found = stmt
+                .query_map([], |r| {
+                    Ok(format!(
+                        "{}|{}|{}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            rows.extend(found);
+        }
+        rows
+    }
+
+    /// Enabled for hub A with three memories held, one deleted and one
+    /// forgotten since (both still waiting to be sent), and one superseded.
+    /// Returns the ids of the live long-term memories.
+    fn enabled_with_pending_removals(store: &SqliteStore, hub_a: &StubServer) -> Vec<String> {
+        enable(store, &with_token(), &opts(&hub_a.url)).unwrap();
+        let kept = vec![ltm(store, "one"), ltm(store, "two"), ltm(store, "three")];
+        let deleted = ltm(store, "deleted after the push to the old hub");
+        let forgotten = ltm(store, "forgotten after the push to the old hub");
+        let superseded = ltm(store, "superseded after the push to the old hub");
+        assert_eq!(push_ok(store).upserted, 6);
+        store.delete(&deleted).unwrap();
+        store.delete_forgetting(&forgotten).unwrap();
+        store.mark_superseded(&superseded, &kept[0]).unwrap();
+        kept
+    }
+
     #[test]
-    fn enabling_another_hub_forgets_what_the_old_hub_holds_and_uploads_everything() {
+    fn a_different_endpoint_is_refused_until_the_user_says_moved_or_reset() {
+        let hub_a = accepting_stub();
+        let store = SqliteStore::in_memory().unwrap();
+        enabled_with_pending_removals(&store, &hub_a);
+        let before = hub_rows(&store);
+        let port: u16 = hub_a.url.rsplit(':').next().unwrap().parse().unwrap();
+        for other in [
+            format!("http://localhost:{port}"),
+            format!("http://127.0.0.1:{}", port.wrapping_add(1).max(1024)),
+            format!("https://127.0.0.1:{port}"),
+            format!("{}/base", hub_a.url),
+            format!("{}/base/", hub_a.url),
+        ] {
+            let err = enable(&store, &with_token(), &opts(&other)).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("--moved") && text.contains("--reset"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("127.0.0.1") && !text.contains("localhost"),
+                "{text}"
+            );
+            assert!(!text.contains(&port.to_string()), "{text}");
+            assert_eq!(hub_rows(&store), before, "{other}: nothing changed");
+        }
+        // The same endpoint written differently is not a change.
+        let upper = hub_a.url.replace("http://", "HTTP://");
+        for same in [hub_a.url.clone(), format!("{}/", hub_a.url), upper] {
+            let outcome = enable(&store, &with_token(), &opts(&same)).unwrap();
+            assert_eq!((outcome.reset, outcome.moved), (None, false), "{same}");
+            assert_eq!(sent_rows(&store), 6, "{same}");
+        }
+        // Both flags at once say nothing.
+        let both = EnableOptions {
+            moved: true,
+            reset: true,
+            ..opts(&hub_a.url)
+        };
+        assert!(enable(&store, &with_token(), &both).is_err());
+
+        // The default port written out is the same endpoint too.
+        let store = SqliteStore::in_memory().unwrap();
+        enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+        assert!(enable(&store, &with_token(), &opts("https://hub.example:443")).is_ok());
+        assert!(enable(&store, &with_token(), &opts("https://hub.example:8443")).is_err());
+        // Still the same hub after a disable.
+        disable(&store).unwrap();
+        assert!(enable(&store, &with_token(), &opts("https://hub.example")).is_ok());
+        assert!(enable(&store, &with_token(), &opts("https://other.example")).is_err());
+    }
+
+    #[test]
+    fn moved_keeps_what_the_hub_holds_and_what_is_waiting() {
         let hub_a = accepting_stub();
         let hub_b = accepting_stub();
         let store = SqliteStore::in_memory().unwrap();
-        let first = enable(&store, &with_token(), &opts(&hub_a.url)).unwrap();
-        assert!(!first.hub_changed, "the first enable changes nothing");
-        let kept = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
-        let deleted = ltm(&store, "deleted after the push to the old hub");
-        assert_eq!(push_ok(&store).upserted, 4);
-        // Left in the outbox for hub A: a withdraw that hub B must not get.
-        store.delete(&deleted).unwrap();
-        assert_eq!(outbox::pending_count(&store).unwrap(), 1);
-        let rev_before = get(&store, state::KEY_REV);
+        enabled_with_pending_removals(&store, &hub_a);
+        let requests_to_a = hub_a.requests().len();
 
-        let outcome = enable(&store, &with_token(), &opts(&hub_b.url)).unwrap();
-        assert!(outcome.hub_changed);
+        let outcome = enable(&store, &with_token(), &moved(&hub_b.url)).unwrap();
+        assert_eq!((outcome.reset, outcome.moved), (None, true));
+        assert_eq!(sent_rows(&store), 6, "what the hub holds is kept");
+        assert_eq!(get(&store, state::KEY_HUB_URL), Some(hub_b.url.clone()));
+
+        // The removals that were waiting go to the new address.
+        let report = push_ok(&store);
+        assert_eq!((report.withdrawn, report.forgotten), (1, 1));
+        let ops: Vec<String> = hub_b
+            .requests()
+            .iter()
+            .flat_map(items)
+            .map(|item| item["op"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ops.iter().filter(|op| *op == "forget").count(), 1);
+        assert_eq!(ops.iter().filter(|op| *op == "withdraw").count(), 1);
         assert_eq!(
-            sent_rows(&store),
-            0,
-            "nothing is believed about the new hub"
+            ops.iter().filter(|op| *op == "upsert").count(),
+            1,
+            "only the survivor that replaces the superseded memory: {ops:?}"
         );
+        assert_eq!(hub_a.requests().len(), requests_to_a);
+        // With an unchanged address the flag changes nothing.
+        let again = enable(&store, &with_token(), &moved(&hub_b.url)).unwrap();
+        assert!(!again.moved);
+    }
+
+    #[test]
+    fn reset_forgets_what_the_hub_holds_says_what_it_drops_and_uploads_everything() {
+        let hub_a = accepting_stub();
+        let hub_b = accepting_stub();
+        let store = SqliteStore::in_memory().unwrap();
+        let kept = enabled_with_pending_removals(&store, &hub_a);
+        let rev_before = get(&store, state::KEY_REV);
+        let requests_to_a = hub_a.requests().len();
+
+        let outcome = enable(&store, &with_token(), &reset(&hub_b.url)).unwrap();
         assert_eq!(
-            outcome.pending, 3,
-            "every live long-term memory, nothing else"
+            outcome.reset,
+            Some(Dropped {
+                forgets: 1,
+                // The deleted memory, and the superseded one its survivor's
+                // upsert would have removed.
+                withdraws: 2,
+            })
         );
+        assert!(!outcome.moved);
+        assert!(outcome.render().contains("1 forgets and 2 withdrawals"));
+        assert_eq!(sent_rows(&store), 0, "nothing is believed about the hub");
+        assert_eq!(outcome.pending, 3, "every live long-term memory");
         assert_eq!(get(&store, state::KEY_REV), rev_before, "rev never resets");
 
-        let requests_to_a = hub_a.requests().len();
         assert_eq!(push_ok(&store).upserted, 3);
         let mut sent_to_b: Vec<String> = hub_b
             .requests()
@@ -777,7 +1043,7 @@ mod tests {
             })
             .collect();
         sent_to_b.sort();
-        let mut expected = kept.to_vec();
+        let mut expected = kept.clone();
         expected.sort();
         assert_eq!(sent_to_b, expected);
         assert_eq!(
@@ -786,67 +1052,120 @@ mod tests {
             "the old hub hears nothing"
         );
         assert_eq!(sent_rows(&store), 3);
+
+        // With an unchanged address: allowed, and everything goes again.
+        let again = enable(&store, &with_token(), &reset(&hub_b.url)).unwrap();
+        assert_eq!(
+            again.reset,
+            Some(Dropped {
+                forgets: 0,
+                withdraws: 0
+            })
+        );
+        assert_eq!(sent_rows(&store), 0);
+        assert_eq!(push_ok(&store).upserted, 3);
+        // On a database that never enabled hub sync it drops nothing.
+        let fresh = SqliteStore::in_memory().unwrap();
+        let first = enable(&fresh, &with_token(), &reset("https://hub.example")).unwrap();
+        assert_eq!(
+            first.reset,
+            Some(Dropped {
+                forgets: 0,
+                withdraws: 0
+            })
+        );
     }
 
     #[test]
-    fn enabling_the_same_hub_again_resets_nothing() {
+    fn enable_waits_for_no_push_and_changes_nothing_while_one_runs() {
+        use crate::ops::adaptive::{database_lock_path, SingleFlightLock};
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir);
+        ltm(&store, "long term");
+        let lock = database_lock_path(store.db_path(), push::PUSH_LOCK_SUFFIX);
+        let holder = SingleFlightLock::try_acquire(&lock, std::time::SystemTime::now())
+            .unwrap()
+            .expect("the test holds the push lock");
+        let err = enable(&store, &with_token(), &opts("https://hub.example")).unwrap_err();
+        assert!(err.to_string().contains("push is running"), "{err}");
+        assert_eq!(state_rows(&store), 0, "nothing was written");
+        assert_eq!(outbox::pending_count(&store).unwrap(), 0);
+
+        drop(holder);
+        let outcome = enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+        assert_eq!(outcome.pending, 1);
+        // The lock was released again: a second enable takes it.
+        assert!(enable(&store, &with_token(), &opts("https://hub.example")).is_ok());
+    }
+
+    #[test]
+    fn enable_finds_long_term_memories_superseded_before_the_hub_was_ever_enabled() {
         let stub = accepting_stub();
         let store = SqliteStore::in_memory().unwrap();
+        let stm = |text: &str| store.store(memory("t", text, MemoryLayer::STM)).unwrap();
+        // Long-term, replaced by a short-term one.
+        let old = ltm(&store, "old");
+        let tip = stm("short-term successor");
+        store.mark_superseded(&old, &tip).unwrap();
+        // A chain: long-term, short-term, short-term.
+        let first = ltm(&store, "first of a chain");
+        let middle = stm("middle");
+        let last = stm("end of the chain");
+        store.mark_superseded(&first, &middle).unwrap();
+        store.mark_superseded(&middle, &last).unwrap();
+        // A chain that ends in nothing live: a deprecated tip, a missing one.
+        let lost = ltm(&store, "its successor is deprecated");
+        let deprecated = stm("deprecated successor");
+        store.mark_superseded(&lost, &deprecated).unwrap();
+        let dangling = ltm(&store, "its successor is gone");
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET status = 'deprecated' WHERE id = ?1",
+                rusqlite::params![deprecated],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET superseded_by = 'no-such-id' WHERE id = ?1",
+                rusqlite::params![dangling],
+            )
+            .unwrap();
+        // A short-term memory replaced by a short-term one: not sent.
+        let plain = stm("short-term, replaced");
+        let plain_tip = stm("short-term tip");
+        store.mark_superseded(&plain, &plain_tip).unwrap();
+        assert_eq!(outbox::pending_count(&store).unwrap(), 0, "never enabled");
+
         enable(&store, &with_token(), &opts(&stub.url)).unwrap();
-        for text in ["one", "two", "three"] {
-            ltm(&store, text);
-        }
-        assert_eq!(push_ok(&store).upserted, 3);
+        let rows = outbox::pending(&store, 100).unwrap();
+        let listed = |id: &str| -> Option<Vec<String>> {
+            rows.iter()
+                .find(|p| p.memory_id == id)
+                .map(|p| p.supersedes.clone())
+        };
+        assert_eq!(listed(&tip), Some(vec![old.clone()]));
+        assert_eq!(listed(&last), Some(vec![first.clone()]));
+        assert_eq!(rows.len(), 2, "nothing else: {:?}", hub_rows(&store));
 
-        // The same URL, the same URL written differently, and another base
-        // path on the same scheme, host and port.
-        let upper = stub.url.replace("http://", "HTTP://");
-        for url in [
-            stub.url.clone(),
-            format!("{}/", stub.url),
-            upper,
-            format!("{}/base", stub.url),
-        ] {
-            let again = enable(&store, &with_token(), &opts(&url)).unwrap();
-            assert!(!again.hub_changed, "{url}");
-            assert_eq!(sent_rows(&store), 3, "{url}");
-            assert_eq!(again.pending, 3, "marked for another look, as always");
-        }
-        // Still the same hub after a disable.
-        disable(&store).unwrap();
-        assert!(
-            !enable(&store, &with_token(), &opts(&stub.url))
-                .unwrap()
-                .hub_changed
-        );
-        assert_eq!(sent_rows(&store), 3);
-    }
-
-    #[test]
-    fn another_scheme_host_or_port_is_another_hub() {
-        for (before, after) in [
-            ("https://hub.example", "https://other.example"),
-            ("https://hub.example", "https://hub.example:8443"),
-            ("http://127.0.0.1:9", "https://127.0.0.1:9"),
-        ] {
-            let store = SqliteStore::in_memory().unwrap();
-            enable(&store, &with_token(), &opts(before)).unwrap();
-            store
-                .conn()
-                .execute(
-                    "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES ('h', 'x', 't')",
-                    [],
-                )
-                .unwrap();
-            let outcome = enable(&store, &with_token(), &opts(after)).unwrap();
-            assert!(outcome.hub_changed, "{before} -> {after}");
-            assert_eq!(sent_rows(&store), 0, "{before} -> {after}");
-        }
-        // The default port written out is the same hub.
-        let store = SqliteStore::in_memory().unwrap();
-        enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
-        let same = enable(&store, &with_token(), &opts("https://hub.example:443")).unwrap();
-        assert!(!same.hub_changed);
+        assert_eq!(push_ok(&store).upserted, 2);
+        let sent: Vec<Value> = stub.requests().iter().flat_map(items).collect();
+        let mut ids: Vec<&str> = sent
+            .iter()
+            .map(|i| i["origin_id"].as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        let mut expected = vec![tip.as_str(), last.as_str()];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
+        assert!(sent
+            .iter()
+            .all(|i| i["layer"] == "STM" && i["supersedes"] == json!([])));
+        // Enabling again finds the same and sends nothing new.
+        enable(&store, &with_token(), &opts(&stub.url)).unwrap();
+        let report = push_ok(&store);
+        assert_eq!((report.upserted, report.remaining), (0, 0));
     }
 
     #[test]
@@ -992,7 +1311,7 @@ mod tests {
     fn no_listing_shows_the_whole_token() {
         let config = with_token();
         let store = SqliteStore::in_memory().unwrap();
-        let outcome = enable(&store, &config, &opts("https://hub.example")).unwrap();
+        let outcome = enable(&store, &config, &opts("http://127.0.0.1:9")).unwrap();
         let hub_status = status(&store, &config).unwrap();
         let diagnosis = diagnose(&store, &config).unwrap();
         let providers = crate::ops::handlers::providers::collect(&config, Some(&store));
@@ -1003,7 +1322,7 @@ mod tests {
             format!("{diagnosis:?}"),
             crate::ops::handlers::providers::render_human(&providers),
             serde_json::to_string(&providers).unwrap(),
-            render_push(&push_now(&store, &config, true, None).unwrap()),
+            render_push(&push_now_with(&store, &config, true, None, test_settings()).unwrap()),
         ];
         for output in &outputs {
             assert!(!output.contains(TOKEN), "{output}");
@@ -1036,7 +1355,7 @@ mod tests {
         state::set(store.conn(), state::KEY_LAST_PUSH_RESULT, "ok").unwrap();
         assert!(diagnose(&store, &with_token()).unwrap().warnings.is_empty());
         // Plain http to a loopback host is fine too.
-        enable(&store, &with_token(), &opts("http://127.0.0.1:9")).unwrap();
+        enable(&store, &with_token(), &moved("http://127.0.0.1:9")).unwrap();
         assert!(diagnose(&store, &with_token()).unwrap().warnings.is_empty());
     }
 
@@ -1158,24 +1477,28 @@ mod tests {
         assert!(text.lines().count() == 3, "a hint for `partial`: {text}");
     }
 
+    /// Every push here goes through the test transport to a loopback stub:
+    /// whatever token the developer's environment holds, nothing can leave
+    /// the machine.
     #[test]
     fn push_now_reports_and_the_report_reads_as_text() {
+        let stub = accepting_stub();
         let store = SqliteStore::in_memory().unwrap();
-        let off = push_now(&store, &with_token(), false, None).unwrap();
+        let off = push_now_with(&store, &with_token(), false, None, test_settings()).unwrap();
         assert_eq!(off.result, "disabled");
         assert_eq!(
             render_push(&off),
             "hub push: disabled\n  upserted 0, withdrawn 0, forgotten 0, unchanged 0, rejected 0, \
-             stale 0, unanswered 0, errors 0, deferred 0, remaining 0\n  hub sync is off; `rein hub enable --hub <url>` switches \
-             it on\n"
+             stale 0, unanswered 0, errors 0, deferred 0, remaining 0\n  hub sync is off; `rein \
+             hub enable --hub <url>` switches it on\n"
         );
 
         // A dry run sends nothing; the limit is passed on.
-        enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+        enable(&store, &with_token(), &opts(&stub.url)).unwrap();
         for n in 0..3 {
             ltm(&store, &format!("memory {n}"));
         }
-        let dry = push_now(&store, &with_token(), true, Some(2)).unwrap();
+        let dry = push_now_with(&store, &with_token(), true, Some(2), test_settings()).unwrap();
         assert_eq!((dry.result, dry.upserted, dry.remaining), ("dry_run", 2, 3));
         assert_eq!(
             render_push(&dry),
@@ -1183,11 +1506,17 @@ mod tests {
              outbox 3\n"
         );
         assert_eq!(outbox::pending_count(&store).unwrap(), 3);
+        assert!(stub.requests().is_empty());
 
-        // No token: ends before any request.
-        let refused = push_now(&store, &ReinConfig::default(), false, None).unwrap();
-        assert_eq!(refused.result, "unauthorized");
+        // The hint for a refused or missing token.
+        let refused = PushReport {
+            remaining: 3,
+            ..report_of("unauthorized")
+        };
         assert!(render_push(&refused).contains("rein keys set REIN_HUB_TOKEN"));
+        // A real run with the limit.
+        let sent = push_now_with(&store, &with_token(), false, Some(2), test_settings()).unwrap();
+        assert_eq!((sent.result, sent.upserted, sent.remaining), ("ok", 2, 1));
     }
 
     // ── after gc ────────────────────────────────────────────────────────
@@ -1229,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn a_push_after_gc_that_does_not_complete_is_one_warn_line_with_the_result_only() {
+    fn a_push_after_gc_that_does_not_complete_warns_with_the_result_word_and_nothing_else() {
         let stub = StubServer::start_with(|_| (401, "hub-supplied-text".to_string()));
         let captured = Captured::default();
         let capture = tracing::Dispatch::new(
@@ -1255,11 +1584,26 @@ mod tests {
         });
         assert_eq!(results, ["unauthorized", "error"]);
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        // A push the hub stopped is two WARN lines: the push's own, where
+        // it stopped, and the one after gc. A push that failed locally
+        // never got that far and is the one after gc alone.
+        let warns: Vec<&str> = log.lines().filter(|line| line.contains(" WARN ")).collect();
+        assert_eq!(warns.len(), 3, "captured: {log}");
         assert!(
-            log.contains("hub push after gc did not complete result=\"unauthorized\""),
-            "captured: {log}"
+            warns[0].ends_with("hub push stopped result=\"unauthorized\""),
+            "{}",
+            warns[0]
         );
-        assert!(log.contains("result=\"error\""), "captured: {log}");
+        assert!(
+            warns[1].ends_with("hub push after gc did not complete result=\"unauthorized\""),
+            "{}",
+            warns[1]
+        );
+        assert!(
+            warns[2].ends_with("hub push after gc did not complete result=\"error\""),
+            "{}",
+            warns[2]
+        );
         let dir_name = dir.path().file_name().unwrap().to_str().unwrap();
         for secret in [
             TOKEN,

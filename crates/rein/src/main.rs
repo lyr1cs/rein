@@ -320,6 +320,14 @@ enum HubAction {
         /// Do not push after `rein gc`; only `rein hub push` sends
         #[arg(long)]
         no_push_after_gc: bool,
+        /// The hub enabled before is now reachable at this URL: keep what
+        /// this device knows the hub holds and what is waiting to be sent
+        #[arg(long, conflicts_with = "reset")]
+        moved: bool,
+        /// This is a different hub (or its data is gone): forget what this
+        /// device believes the hub holds and upload everything again
+        #[arg(long)]
+        reset: bool,
     },
     /// Switch hub sync off; what the hub holds goes stale until the next enable
     Disable,
@@ -628,6 +636,8 @@ async fn main() -> anyhow::Result<()> {
                     hub,
                     allow_http,
                     no_push_after_gc,
+                    moved,
+                    reset,
                 } => commands::handle_hub_enable(
                     &store,
                     &config,
@@ -635,6 +645,8 @@ async fn main() -> anyhow::Result<()> {
                         hub_url: hub,
                         allow_http,
                         push_after_gc: !no_push_after_gc,
+                        moved,
+                        reset,
                     },
                 )?,
                 HubAction::Disable => commands::handle_hub_disable(&store)?,
@@ -718,9 +730,12 @@ mod tests {
                 hub,
                 allow_http,
                 no_push_after_gc,
+                moved,
+                reset,
             } => {
                 assert_eq!(hub, "https://hub.example");
                 assert!(!allow_http && !no_push_after_gc);
+                assert!(!moved && !reset);
             }
             _ => panic!("expected enable"),
         }
@@ -740,6 +755,29 @@ mod tests {
             } => assert!(allow_http && no_push_after_gc),
             _ => panic!("expected enable"),
         }
+        let enable_with = |flag: &str| match parse(&[
+            "rein",
+            "hub",
+            "enable",
+            "--hub",
+            "https://hub.example",
+            flag,
+        ]) {
+            HubAction::Enable { moved, reset, .. } => (moved, reset),
+            _ => panic!("expected enable"),
+        };
+        assert_eq!(enable_with("--moved"), (true, false));
+        assert_eq!(enable_with("--reset"), (false, true));
+        assert!(Cli::try_parse_from([
+            "rein",
+            "hub",
+            "enable",
+            "--hub",
+            "https://hub.example",
+            "--moved",
+            "--reset",
+        ])
+        .is_err());
         assert!(matches!(
             parse(&["rein", "hub", "disable"]),
             HubAction::Disable
