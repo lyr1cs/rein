@@ -1458,7 +1458,7 @@ impl MemoryStore for SqliteStore {
     }
 
     fn delete(&self, id: &str) -> ReinResult<()> {
-        self.delete_in_transaction(id, |_| {}, false)
+        self.delete_in_transaction(id, |_| Ok(()), false)
     }
 
     fn search_fts(
@@ -3114,10 +3114,16 @@ impl SqliteStore {
     /// When there is no such row the flag is still committed and `NotFound`
     /// is returned: the hub may hold an id whose row was pruned earlier,
     /// and it must be told to forget it.
+    ///
+    /// When the flag cannot be written the forget fails as a whole: the
+    /// transaction is rolled back, the memory stays and the error is
+    /// returned. Deleting it anyway would send the hub a plain `withdraw`.
+    /// On a database that never enabled the hub there is no flag to write
+    /// and nothing of this can fail the delete.
     pub fn delete_forgetting(&self, id: &str) -> ReinResult<()> {
         self.delete_in_transaction(
             id,
-            |conn| crate::hub::outbox::note_forgotten(conn, id),
+            |conn| Ok(crate::hub::outbox::note_forgotten(conn, id)?),
             true,
         )
     }
@@ -3127,17 +3133,18 @@ impl SqliteStore {
     /// partial failure cannot leave concept.source_memory_ids /
     /// memory.related_ids / episodes.memory_ids pointing at a non-existent
     /// memory, and whatever `before` wrote is rolled back with a delete that
-    /// fails. With `keep_before_when_missing`, a missing row commits what
+    /// fails. An error from `before` fails the delete: everything is rolled
+    /// back and the error is returned. With `keep_before_when_missing`, a missing row commits what
     /// `before` wrote and still returns `NotFound`.
     pub(crate) fn delete_in_transaction(
         &self,
         id: &str,
-        before: impl FnOnce(&Connection),
+        before: impl FnOnce(&Connection) -> ReinResult<()>,
         keep_before_when_missing: bool,
     ) -> ReinResult<()> {
         self.conn.execute("BEGIN IMMEDIATE", [])?;
         let result: ReinResult<bool> = (|| {
-            before(&self.conn);
+            before(&self.conn)?;
             if keep_before_when_missing {
                 let exists: bool = self.conn.query_row(
                     "SELECT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",

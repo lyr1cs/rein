@@ -56,10 +56,12 @@ pub struct Pending {
     pub seq: i64,
     pub forgotten: bool,
     pub supersedes: Vec<String>,
-    /// The stored `supersedes` is not a JSON array. `supersedes` is empty
-    /// then, and no upsert is built from the row ([`resolve_to_send`]): an
-    /// upsert that silently replaced nothing could leave ids at the hub.
-    /// An array is always readable: its string elements are the list.
+    /// The stored `supersedes` could not be read ([`read_supersedes`]).
+    /// `supersedes` is empty then and the entry is resolved with that: the
+    /// value lists nothing for the question which ids live rows list
+    /// either, so the ids it was meant to name resolve on their own. A
+    /// push writes `[]` over such a value when it resolves the entry
+    /// ([`repair_supersedes`]); a dry run leaves it.
     pub supersedes_unreadable: bool,
 }
 
@@ -181,15 +183,24 @@ thread_local! {
 }
 
 /// The ids a stored `supersedes` value lists: the string elements of a
-/// JSON array, in order. Elements that are not strings are ignored, as the
-/// SQL that works out which ids live rows list ignores them
-/// ([`listed_by_live_rows`]). `None` when the value is not a JSON array at
-/// all (not text, not JSON, or JSON of another type). The one place Rust
-/// reads the column.
-fn read_supersedes(stored: &rusqlite::types::Value) -> Option<Vec<String>> {
-    let rusqlite::types::Value::Text(json) = stored else {
+/// JSON array, in order. Elements that are not strings are ignored. `None`
+/// when the value cannot be read as such an array: it is not text (a BLOB,
+/// a number, NULL), the text is not UTF-8, it is not JSON, it is JSON of
+/// another type, or it is an array `serde_json` refuses as a whole (a lone
+/// surrogate escape in a string, nesting deeper than its limit, a number
+/// out of range); the string elements of such an array are not read
+/// either.
+///
+/// The one place the column is read. Every reader goes through it: a
+/// pending entry ([`read_pending`]), a note ([`listed_on`]) and the set of
+/// ids live rows list ([`listed_by_live_rows`]), so they cannot disagree
+/// about a value. It takes the value as SQLite hands it out
+/// (`Row::get_ref`), which no stored value can make fail.
+fn read_supersedes(stored: rusqlite::types::ValueRef<'_>) -> Option<Vec<String>> {
+    let rusqlite::types::ValueRef::Text(bytes) = stored else {
         return None;
     };
+    let json = std::str::from_utf8(bytes).ok()?;
     match serde_json::from_str::<serde_json::Value>(json).ok()? {
         serde_json::Value::Array(elements) => Some(
             elements
@@ -287,26 +298,25 @@ fn sent_state(conn: &Connection, memory_id: &str) -> rusqlite::Result<Sent> {
 
 /// The `supersedes` list on `memory_id`'s own outbox row; empty without one.
 /// Read like [`read_pending`] reads it ([`read_supersedes`]): the string
-/// elements of a JSON array, and an empty list for a value that is no JSON
-/// array, so that a note on such a row is still recorded
+/// elements of a JSON array, and an empty list for a value that cannot be
+/// read, so that a note on such a row is still recorded
 /// ([`append_supersedes`] then replaces the value with a valid array that
 /// keeps the ids that could be read).
 fn listed_on(conn: &Connection, memory_id: &str) -> rusqlite::Result<Vec<String>> {
-    let stored: Option<rusqlite::types::Value> = conn
+    let stored: Option<Option<Vec<String>>> = conn
         .query_row(
             "SELECT supersedes FROM hub_outbox WHERE memory_id = ?1",
             rusqlite::params![memory_id],
-            |row| row.get(0),
+            |row| Ok(read_supersedes(row.get_ref(0)?)),
         )
         .optional()?;
-    Ok(stored
-        .as_ref()
-        .and_then(read_supersedes)
-        .unwrap_or_default())
+    Ok(stored.flatten().unwrap_or_default())
 }
 
-/// Carries(id): the hub holds it, or its outbox row says it replaces
-/// something, or it is a long-term memory.
+/// Carries(id): the hub holds or may hold it, or its outbox row says it
+/// replaces something, or it is a long-term memory. Decides whether a note
+/// is recorded. Narrower than what makes a live memory eligible
+/// ([`resolve_listed`]): a tombstone does not count here.
 fn carries(conn: &Connection, memory_id: &str) -> rusqlite::Result<bool> {
     if sent_state(conn, memory_id)?.is_held() || !listed_on(conn, memory_id)?.is_empty() {
         return Ok(true);
@@ -349,7 +359,8 @@ fn hub_ever_enabled(conn: &Connection) -> bool {
     matches!(state::get(conn, state::KEY_EVER_ENABLED), Ok(Some(value)) if value == "1")
 }
 
-/// A note must never fail the write it rides on. The error names no memory.
+/// A note other than the forget note must never fail the write it rides on.
+/// The error names no memory.
 fn note_failed(what: &'static str, error: &rusqlite::Error) {
     tracing::debug!(note = what, error = %error, "hub outbox note skipped");
 }
@@ -432,6 +443,35 @@ pub fn note_resurrections(conn: &Connection, victim: &str) {
     }
 }
 
+/// [`hub_ever_enabled`] for the forget note, which must not be lost to an
+/// error: a database without the `hub_state` table was never enabled, and
+/// any other failure to read the row is returned. Two reads on a database
+/// that never enabled the hub (the schema, then the row).
+fn hub_ever_enabled_or_error(conn: &Connection) -> rusqlite::Result<bool> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                         WHERE type = 'table' AND name = 'hub_state')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    let enabled: Option<bool> = conn
+        .query_row(
+            "SELECT value FROM hub_state WHERE key = ?1",
+            rusqlite::params![state::KEY_EVER_ENABLED],
+            |row| {
+                Ok(matches!(
+                    row.get_ref(0)?,
+                    rusqlite::types::ValueRef::Text(b"1")
+                ))
+            },
+        )
+        .optional()?;
+    Ok(enabled.unwrap_or(false))
+}
+
 /// The user is forgetting `memory_id`. When the hub holds or may hold it,
 /// or held it before it was withdrawn, or the id merely has an outbox row,
 /// flag its outbox row so the push sends `forget` if the hub turns out to
@@ -439,38 +479,43 @@ pub fn note_resurrections(conn: &Connection, victim: &str) {
 /// `SqliteStore::delete_forgetting`, inside the transaction that deletes the
 /// row, so the flag and the delete are seen together or not at all. The
 /// write itself is one statement: the row never exists without its flag or
-/// with a placeholder `seq`. A flag on a memory that is live (set outside
-/// that transaction) is ignored when the row is resolved
-/// ([`resolve_listed`]) and goes when the row settles.
+/// with a placeholder `seq`. A flag on a memory whose row exists (set
+/// outside that transaction) is ignored while the memory is live and goes
+/// when the row settles; while the memory is not live it only keeps the
+/// id from waiting for a live row that lists it, and what is sent is a
+/// `withdraw` ([`resolve_listed`]).
 ///
-/// Same contract as [`note_superseded`].
-pub fn note_forgotten(conn: &Connection, memory_id: &str) {
-    if !hub_ever_enabled(conn) {
-        return;
+/// Unlike the other notes this one can fail, and its caller must fail with
+/// it: a forget whose flag is lost would reach the hub as a plain
+/// `withdraw`. It runs on the caller's connection inside the caller's
+/// transaction and opens none of its own, and it is gated like the others
+/// on the hub having ever been enabled, not on the switch. On a database
+/// that never enabled the hub, or that has no `hub_state` table, it writes
+/// nothing and returns `Ok` ([`hub_ever_enabled_or_error`]). Once the hub
+/// was enabled every error is returned, a missing `hub_sent` or
+/// `hub_outbox` table included.
+pub fn note_forgotten(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
+    if !hub_ever_enabled_or_error(conn)? {
+        return Ok(());
     }
-    let noted = (|| -> rusqlite::Result<()> {
-        if matches!(sent_state(conn, memory_id)?, Sent::Unknown) {
-            let queued: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = ?1)",
-                rusqlite::params![memory_id],
-                |row| row.get(0),
-            )?;
-            if !queued {
-                return Ok(());
-            }
-        }
-        conn.execute(
-            "INSERT INTO hub_outbox (memory_id, seq, forgotten, enqueued_at)
-             VALUES (?1, COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1, 1,
-                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-             ON CONFLICT(memory_id) DO UPDATE SET seq = excluded.seq, forgotten = 1",
+    if matches!(sent_state(conn, memory_id)?, Sent::Unknown) {
+        let queued: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = ?1)",
             rusqlite::params![memory_id],
+            |row| row.get(0),
         )?;
-        Ok(())
-    })();
-    if let Err(error) = noted {
-        note_failed("forgotten", &error);
+        if !queued {
+            return Ok(());
+        }
     }
+    conn.execute(
+        "INSERT INTO hub_outbox (memory_id, seq, forgotten, enqueued_at)
+         VALUES (?1, COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1, 1,
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT(memory_id) DO UPDATE SET seq = excluded.seq, forgotten = 1",
+        rusqlite::params![memory_id],
+    )?;
+    Ok(())
 }
 
 /// Rolls a transaction back when it is dropped while still armed, which is
@@ -631,7 +676,7 @@ pub fn pending(store: &SqliteStore, limit: usize) -> ReinResult<Vec<Pending>> {
 fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pending> {
     // Read as whatever is stored: one damaged value must not make the
     // whole page unreadable.
-    let listed = read_supersedes(&row.get::<_, rusqlite::types::Value>(3)?);
+    let listed = read_supersedes(row.get_ref(3)?);
     Ok(Pending {
         memory_id: row.get(0)?,
         seq: row.get(1)?,
@@ -733,7 +778,7 @@ thread_local! {
 
 /// The ids that outbox rows list in `supersedes`, counting only rows whose
 /// own memory is live (exists, not superseded, not deprecated) and never a
-/// row's own id. Exact ids, read from the JSON arrays.
+/// row's own id. Exact ids, as [`read_supersedes`] reads them.
 ///
 /// Only a live memory is ever upserted, and only an upsert removes the ids
 /// it names. A listing row whose memory is not live sends a withdraw or
@@ -751,7 +796,8 @@ thread_local! {
 ///   replacing it) can resolve to a `withdraw` from this value. The push's
 ///   last look catches that: for a request that carries a withdraw it
 ///   works the set out again ([`listed_by_live_rows`]) and drops a
-///   withdraw whose id a live row lists. A dry run has no last look and
+///   withdraw whose id a live row lists (unless the id's entry is flagged
+///   forgotten, as here). A dry run has no last look and
 ///   counts such an id as a withdrawal.
 /// - An id that stops being listed afterwards (its lister was settled,
 ///   deprecated, superseded or deleted) stays deferred, which is the safe
@@ -778,35 +824,45 @@ impl Listed {
     }
 }
 
-/// What [`Listed`] holds. `json_each` only ever sees a JSON array: any
-/// other value (not text, not JSON, not an array) is replaced by an empty
-/// array in a `CASE`, which, unlike the terms of an `AND`, is evaluated in
-/// the order written. Elements that are not strings are skipped.
+/// What [`Listed`] holds: the ids that the `supersedes` of outbox rows
+/// with a live memory list, without a row's own id. Each value is read by
+/// [`read_supersedes`], the reader a pending entry is read with, so a
+/// value lists here exactly what the entry's own resolution replaces; one
+/// that cannot be read lists nothing. No stored value can fail this: the
+/// column is taken as SQLite hands it out and never passed to a JSON
+/// function in SQL.
+///
+/// One statement over the outbox rows whose memory is live and whose value
+/// is not exactly `[]` (a comparison of bytes, which leaves out the rows
+/// that replace nothing), and one parse for each row it returns.
 ///
 /// Called by [`Listed`] once per walk, and by the push's last look once
-/// for each request that carries a withdraw.
+/// for each request that carries a withdraw it could hold back.
 pub(crate) fn listed_by_live_rows(
     conn: &Connection,
 ) -> rusqlite::Result<std::collections::HashSet<String>> {
     #[cfg(test)]
     LISTINGS.with(|count| count.set(count.get() + 1));
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT j.value
+        "SELECT o.memory_id, o.supersedes
            FROM hub_outbox o
            JOIN memories m
-             ON m.id = o.memory_id AND m.superseded_by IS NULL AND m.status != 'deprecated',
-                json_each(CASE WHEN typeof(o.supersedes) = 'text'
-                               THEN CASE WHEN json_valid(o.supersedes)
-                                         THEN CASE WHEN json_type(o.supersedes) = 'array'
-                                                   THEN o.supersedes
-                                                   ELSE '[]' END
-                                         ELSE '[]' END
-                               ELSE '[]' END) j
-          WHERE j.type = 'text' AND j.value != o.memory_id",
+             ON m.id = o.memory_id AND m.superseded_by IS NULL AND m.status != 'deprecated'
+          WHERE o.supersedes IS NOT '[]'",
     )?;
-    let ids = stmt
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    let mut ids = std::collections::HashSet::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(listed) = read_supersedes(row.get_ref(1)?) else {
+            continue;
+        };
+        let own = row.get_ref(0)?.as_str().ok();
+        for id in listed {
+            if own != Some(id.as_str()) {
+                ids.insert(id);
+            }
+        }
+    }
     Ok(ids)
 }
 
@@ -1071,6 +1127,12 @@ fn resolve_marking(
 ) -> ReinResult<Resolution> {
     let conn = store.conn();
     let id = p.memory_id.as_str();
+    // A list that could not be read was read as empty, here and by
+    // everything that asks which ids live rows list. A push says so in the
+    // column.
+    if p.supersedes_unreadable && draw_rev {
+        repair_supersedes(conn, p)?;
+    }
     let sent = sent_state(conn, id)?;
     let row = load_row(conn, id)?;
     let live = row.as_ref().is_some_and(Row::is_live);
@@ -1113,12 +1175,14 @@ fn resolve_marking(
     }
     // From here on the entry's list decides what is sent. (A removal,
     // above, does not read it.)
-    if p.supersedes_unreadable {
-        return Err(crate::types::error::ReinError::Config(
-            "a hub outbox entry has an unreadable supersedes list".into(),
-        ));
-    }
-    let eligible = row.layer == "LTM" || sent.is_held() || !p.supersedes.is_empty();
+    //
+    // Any `hub_sent` row makes a live memory eligible, a tombstone
+    // included: the hub held this id once and the device took it out
+    // because the memory was not live. It is live again (a successor was
+    // deleted and `clean_memory_refs` set `superseded_by` back to NULL, or
+    // its status left `deprecated`), so it goes back. A tombstone equals no
+    // hash, so it is sent whatever its text.
+    let eligible = row.layer == "LTM" || !matches!(sent, Sent::Unknown) || !p.supersedes.is_empty();
     if !eligible {
         return Ok(Resolution::Nothing);
     }
@@ -1185,6 +1249,40 @@ fn resolve_marking(
         replaced,
         unsettled,
     })
+}
+
+/// Writes `[]` over the `supersedes` of `p`'s outbox row when the value is
+/// still one that cannot be read and the row still has the `seq` that was
+/// read, in one transaction with the check; logs one WARN line when it
+/// did. A value that became readable since (a note replaces an unreadable
+/// value with a valid array and gives the row a new `seq`) is left alone.
+/// The `seq` is not changed: the item built from the entry must still pass
+/// the last look.
+fn repair_supersedes(conn: &Connection, p: &Pending) -> ReinResult<()> {
+    let repaired = in_transaction(conn, || {
+        let unreadable: Option<bool> = conn
+            .query_row(
+                "SELECT supersedes FROM hub_outbox WHERE memory_id = ?1 AND seq = ?2",
+                rusqlite::params![p.memory_id, p.seq],
+                |row| Ok(read_supersedes(row.get_ref(0)?).is_none()),
+            )
+            .optional()?;
+        if unreadable != Some(true) {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE hub_outbox SET supersedes = '[]' WHERE memory_id = ?1 AND seq = ?2",
+            rusqlite::params![p.memory_id, p.seq],
+        )?;
+        Ok(true)
+    })?;
+    if repaired {
+        // Neither the value nor the id: the value can be anything.
+        tracing::warn!(
+            "hub outbox entry held an unreadable supersedes list; read as empty and reset"
+        );
+    }
+    Ok(())
 }
 
 /// After the hub took an id out: keep a tombstone while a later forget may
@@ -1353,7 +1451,7 @@ pub fn settle_with(
 }
 
 /// Moves an entry that could not be settled (rejected, stale, unanswered,
-/// or not resolvable) to the tail: a fresh `seq`, if it still has the one
+/// or not resolvable because a read or a draw failed) to the tail: a fresh `seq`, if it still has the one
 /// that was read.
 pub fn reseq(store: &SqliteStore, p: &Pending) -> ReinResult<()> {
     store.conn().execute(
@@ -1535,26 +1633,32 @@ mod tests {
 
     #[test]
     fn supersedes_is_read_element_by_element() {
-        use rusqlite::types::Value as Stored;
-        let text = |json: &str| Stored::Text(json.to_string());
+        use rusqlite::types::ValueRef as Stored;
+        let text = |json: &'static str| Stored::Text(json.as_bytes());
         let ids = |list: &[&str]| Some(list.iter().map(|id| id.to_string()).collect::<Vec<_>>());
-        assert_eq!(read_supersedes(&text("[]")), ids(&[]));
-        assert_eq!(read_supersedes(&text("[\"a\", \"b\"]")), ids(&["a", "b"]));
-        assert_eq!(read_supersedes(&text("[\"a\", 7]")), ids(&["a"]));
+        assert_eq!(read_supersedes(text("[]")), ids(&[]));
+        assert_eq!(read_supersedes(text("[\"a\", \"b\"]")), ids(&["a", "b"]));
+        assert_eq!(read_supersedes(text("[\"a\", 7]")), ids(&["a"]));
         assert_eq!(
-            read_supersedes(&text(
+            read_supersedes(text(
                 "[null, \"a\", [\"n\"], {\"k\": \"v\"}, \"b\", 1.5, true]"
             )),
             ids(&["a", "b"])
         );
-        assert_eq!(read_supersedes(&text("[1, 2]")), ids(&[]));
+        assert_eq!(read_supersedes(text("[1, 2]")), ids(&[]));
         for no_array in ["\"x\"", "null", "7", "{\"a\": 1}", "not json", "", "[\"a\""] {
-            assert_eq!(read_supersedes(&text(no_array)), None, "{no_array:?}");
+            assert_eq!(read_supersedes(text(no_array)), None, "{no_array:?}");
         }
-        assert_eq!(read_supersedes(&Stored::Blob(b"[\"a\"]".to_vec())), None);
-        assert_eq!(read_supersedes(&Stored::Integer(7)), None);
-        assert_eq!(read_supersedes(&Stored::Real(1.5)), None);
-        assert_eq!(read_supersedes(&Stored::Null), None);
+        // An array the parser refuses as a whole lists nothing, not even
+        // the strings it holds.
+        for refused in ["[\"a\", \"\\ud800\"]", "[\"a\", 1e999]"] {
+            assert_eq!(read_supersedes(text(refused)), None, "{refused:?}");
+        }
+        assert_eq!(read_supersedes(Stored::Text(b"[\"\xff\"]")), None);
+        assert_eq!(read_supersedes(Stored::Blob(b"[\"a\"]")), None);
+        assert_eq!(read_supersedes(Stored::Integer(7)), None);
+        assert_eq!(read_supersedes(Stored::Real(1.5)), None);
+        assert_eq!(read_supersedes(Stored::Null), None);
     }
 
     // ── the repair sweep ────────────────────────────────────────────────
@@ -2212,19 +2316,403 @@ mod tests {
 
     #[test]
     fn row_live_but_not_eligible_sends_nothing() {
-        for held in [Some(""), None] {
-            let store = enabled_store();
-            let id = stm(&store, "text");
-            if let Some(hash) = held {
-                set_sent(&store, &id, hash);
-            }
-            let p = entry(&store, &id);
-            let r = resolve(&store, &p, true).unwrap();
-            assert_eq!(kind(&r), "nothing");
-            settle(&store, &p, &r, None).unwrap();
-            assert_eq!(sent(&store, &id).as_deref(), held);
-            assert_eq!(outbox_len(&store), 0);
+        // Short-term, no `hub_sent` row, an empty list. (With a tombstone
+        // it is eligible: see "live again" below.)
+        let store = enabled_store();
+        let id = stm(&store, "text");
+        let p = entry(&store, &id);
+        assert!(p.supersedes.is_empty());
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "nothing");
+        settle(&store, &p, &r, None).unwrap();
+        assert_eq!(sent(&store, &id), None);
+        assert_eq!(outbox_len(&store), 0);
+    }
+
+    // ── live again ──────────────────────────────────────────────────────
+
+    fn set_status(store: &SqliteStore, id: &str, status: MemoryStatus) {
+        let mut m = store.get(id).unwrap();
+        m.status = status;
+        store.update(&m).unwrap();
+    }
+
+    /// X (long-term), replaced by P (short-term), replaced by T
+    /// (short-term), each uploaded in turn; then T is deprecated and
+    /// withdrawn. All three end as tombstones and nothing is pending.
+    fn chain_with_a_withdrawn_tip(store: &SqliteStore) -> (String, String, String) {
+        let x = ltm(store, "x");
+        drain(store);
+        let p = stm(store, "p");
+        store.mark_superseded(&x, &p).unwrap();
+        drain(store);
+        let t = stm(store, "t");
+        store.mark_superseded(&p, &t).unwrap();
+        let items = drain(store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["origin_id"], t.as_str());
+        assert_eq!(ids(&items[0], "supersedes"), vec![p.clone()]);
+        set_status(store, &t, MemoryStatus::Deprecated);
+        let items = drain(store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            (op(&items[0]), items[0]["origin_id"].as_str()),
+            ("withdraw", Some(t.as_str()))
+        );
+        for id in [&x, &p, &t] {
+            assert_eq!(sent(store, id).as_deref(), Some(""), "a tombstone");
         }
+        assert_eq!(outbox_len(store), 0);
+        (x, p, t)
+    }
+
+    /// The upserts among `items`, by id.
+    fn upserted(items: &[Value]) -> Vec<String> {
+        items
+            .iter()
+            .filter(|item| op(item) == "upsert")
+            .map(|item| item["origin_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A memory the hub held once and that is live again goes back: the
+    /// withdrawn tip of a chain is deleted, pruned or forgotten, and its
+    /// predecessor, a short-term memory with a tombstone and an empty list,
+    /// is uploaded.
+    #[test]
+    fn a_tombstoned_predecessor_that_is_live_again_is_uploaded() {
+        type Remove = fn(&SqliteStore, &str);
+        let removals: [(&str, Remove); 3] = [
+            ("delete", |store, t| store.delete(t).unwrap()),
+            ("prune", |store, t| {
+                store
+                    .conn()
+                    .execute(
+                        "UPDATE memories SET strength = 0.01 WHERE id = ?1",
+                        rusqlite::params![t],
+                    )
+                    .unwrap();
+                assert_eq!(store.prune_memories_only(0.5, false).unwrap(), 1);
+            }),
+            ("forget", |store, t| store.delete_forgetting(t).unwrap()),
+        ];
+        for (how, remove) in removals {
+            let store = enabled_store();
+            let (x, p, t) = chain_with_a_withdrawn_tip(&store);
+            remove(&store, &t);
+            let now = store.get(&p).unwrap();
+            assert!(now.superseded_by.is_none(), "{how}: P is live again");
+            assert_eq!(now.layer, MemoryLayer::STM);
+            assert!(entry(&store, &p).supersedes.is_empty(), "{how}");
+
+            let items = drain(&store);
+            assert_eq!(upserted(&items), [p.clone()], "{how}: {items:?}");
+            assert!(sent(&store, &p).is_some_and(|hash| hash.len() == 64));
+            assert_eq!(sent(&store, &x).as_deref(), Some(""), "{how}");
+            let forgets = items.iter().filter(|item| op(item) == "forget").count();
+            assert_eq!(forgets, usize::from(how == "forget"), "{how}");
+        }
+    }
+
+    /// The same with the switch off while the tip is deleted: no trigger
+    /// marks the predecessor, and `rein hub enable` finds it because it
+    /// marks every id in `hub_sent`.
+    #[test]
+    fn a_tombstoned_predecessor_resurrected_while_disabled_is_found_on_enable() {
+        let store = enabled_store();
+        let (x, p, t) = chain_with_a_withdrawn_tip(&store);
+        // Without the long-term memory at the start of the chain, enable
+        // has no superseded long-term memory to find the predecessor by.
+        store.delete(&x).unwrap();
+        assert!(drain(&store).is_empty());
+        state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+        store.delete(&t).unwrap();
+        assert!(pending_entry(&store, &p).unwrap().is_none(), "not marked");
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        mark_for_reconciliation(&store).unwrap();
+        assert_eq!(upserted(&drain(&store)), [p]);
+    }
+
+    /// A short-term successor that was uploaded, deprecated (withdrawn) and
+    /// made active again is uploaded again.
+    #[test]
+    fn a_withdrawn_short_term_memory_made_active_again_is_uploaded() {
+        let store = enabled_store();
+        let old = ltm(&store, "old");
+        drain(&store);
+        let successor = stm(&store, "successor");
+        store.mark_superseded(&old, &successor).unwrap();
+        assert_eq!(upserted(&drain(&store)), [successor.clone()]);
+        set_status(&store, &successor, MemoryStatus::Deprecated);
+        let items = drain(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(op(&items[0]), "withdraw");
+        assert_eq!(sent(&store, &successor).as_deref(), Some(""));
+
+        set_status(&store, &successor, MemoryStatus::Active);
+        assert!(entry(&store, &successor).supersedes.is_empty());
+        assert_eq!(upserted(&drain(&store)), [successor.clone()]);
+        assert!(sent(&store, &successor).is_some_and(|hash| hash.len() == 64));
+    }
+
+    /// A tombstone never equals a hash: a live memory with one is sent
+    /// although its text is what the hub once held.
+    #[test]
+    fn a_live_memory_with_a_tombstone_is_sent_with_unchanged_text() {
+        for layer in [MemoryLayer::STM, MemoryLayer::LTM] {
+            let store = enabled_store();
+            let id = store.store(memory("t", "text", layer)).unwrap();
+            set_sent(&store, &id, "");
+            let p = entry(&store, &id);
+            assert!(p.supersedes.is_empty());
+            let r = resolve(&store, &p, true).unwrap();
+            assert_eq!(kind(&r), "upsert");
+            settle(&store, &p, &r, Some(PushStatus::Stored)).unwrap();
+            assert!(sent(&store, &id).is_some_and(|hash| hash.len() == 64));
+            // And now it is held with that text: nothing more to say.
+            let p = queue(&store, &id, false, &[]);
+            assert_eq!(kind(&resolve(&store, &p, true).unwrap()), "nothing");
+        }
+    }
+
+    // ── `supersedes` values that cannot be read ─────────────────────────
+
+    /// SQL expressions for stored `supersedes` values that list nothing:
+    /// not text, not valid text, not JSON, JSON of another type, or an
+    /// array the parser refuses as a whole.
+    fn unreadable_values() -> Vec<String> {
+        vec![
+            // A lone surrogate escape: SQLite's JSON functions unescape it
+            // to bytes that are not UTF-8.
+            "'[\"\\ud800\"]'".to_string(),
+            "'[\"a\",\"\\ud800\"]'".to_string(),
+            "CAST(x'ff' AS TEXT)".to_string(),
+            "CAST(x'5b22ff225d' AS TEXT)".to_string(),
+            "x'5b5d'".to_string(),
+            "x'5b2261225d'".to_string(),
+            "'{}'".to_string(),
+            "'\"x\"'".to_string(),
+            "'null'".to_string(),
+            "7".to_string(),
+            "'not json'".to_string(),
+            format!("'{}\"deep\"{}'", "[".repeat(300), "]".repeat(300)),
+        ]
+    }
+
+    fn set_supersedes_sql(store: &SqliteStore, id: &str, value: &str) {
+        let changed = store
+            .conn()
+            .execute(
+                &format!("UPDATE hub_outbox SET supersedes = {value} WHERE memory_id = ?1"),
+                rusqlite::params![id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// `typeof` and hex of a stored `supersedes`.
+    fn stored_supersedes(store: &SqliteStore, id: &str) -> (String, String) {
+        store
+            .conn()
+            .query_row(
+                "SELECT typeof(supersedes), hex(supersedes) FROM hub_outbox WHERE memory_id = ?1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// One row's value never fails the listing: the lists of the other
+    /// rows are honoured, and a withdraw for an unrelated id resolves.
+    #[test]
+    fn no_stored_supersedes_value_fails_the_listing() {
+        for value in unreadable_values() {
+            let store = enabled_store();
+            let conn = store.conn();
+            let old = ltm(&store, "old");
+            set_sent(&store, &old, "h");
+            let tip = stm(&store, "tip");
+            store.mark_superseded(&old, &tip).unwrap();
+            let waiting = entry(&store, &old);
+            set_sent(&store, "gone", "h");
+            let unrelated = queue(&store, "gone", false, &[]);
+            let odd = ltm(&store, "a live memory with an odd entry");
+            set_supersedes_sql(&store, &odd, &value);
+            let shown: String = value.chars().take(40).collect();
+
+            let listed = listed_by_live_rows(conn);
+            assert!(listed.is_ok(), "{shown}: {:?}", listed.err());
+            let listed = listed.unwrap();
+            assert_eq!(listed.len(), 1, "{shown}: {listed:?}");
+            assert!(listed.contains(&old), "{shown}");
+            let resolved = resolve(&store, &waiting, false);
+            assert!(resolved.is_ok(), "{shown}");
+            assert_eq!(kind(&resolved.unwrap()), "defer", "{shown}");
+            let resolved = resolve(&store, &unrelated, true);
+            assert!(resolved.is_ok(), "{shown}");
+            assert_eq!(kind(&resolved.unwrap()), "withdraw", "{shown}");
+        }
+    }
+
+    /// One row's value never fails the page it is on, nor the read of that
+    /// row itself: it comes back with an empty list, flagged unreadable.
+    #[test]
+    fn no_stored_supersedes_value_fails_the_page() {
+        for value in unreadable_values() {
+            let store = enabled_store();
+            let first = ltm(&store, "first");
+            let odd = ltm(&store, "odd");
+            let last = ltm(&store, "last");
+            set_supersedes_sql(&store, &odd, &value);
+            let shown: String = value.chars().take(40).collect();
+
+            let page = pending_after(&store, None, max_seq(&store).unwrap(), 10);
+            assert!(page.is_ok(), "{shown}: {:?}", page.err());
+            let page = page.unwrap();
+            let order: Vec<&str> = page.iter().map(|p| p.memory_id.as_str()).collect();
+            assert_eq!(order, [first.as_str(), odd.as_str(), last.as_str()]);
+            assert!(page[1].supersedes_unreadable, "{shown}");
+            assert!(page[1].supersedes.is_empty(), "{shown}");
+            assert!(!page[0].supersedes_unreadable && !page[2].supersedes_unreadable);
+            for p in [&page[0], &page[2]] {
+                assert_eq!(kind(&resolve(&store, p, false).unwrap()), "upsert");
+            }
+            let one = pending_entry(&store, &odd);
+            assert!(one.is_ok(), "{shown}");
+            assert!(one.unwrap().unwrap().supersedes_unreadable, "{shown}");
+        }
+    }
+
+    /// A note on a row whose value cannot be read is still recorded, also
+    /// when the value is text that is not UTF-8.
+    #[test]
+    fn a_note_on_a_row_whose_supersedes_is_not_valid_text_is_still_recorded() {
+        for value in unreadable_values() {
+            let store = enabled_store();
+            let old = ltm(&store, "old");
+            set_sent(&store, &old, "h");
+            let survivor = stm(&store, "new");
+            mark_dirty(store.conn(), &survivor).unwrap();
+            set_supersedes_sql(&store, &survivor, &value);
+            note_superseded(store.conn(), &old, &survivor);
+            let shown: String = value.chars().take(40).collect();
+            assert_eq!(entry(&store, &survivor).supersedes, [old], "{shown}");
+        }
+    }
+
+    /// An unreadable value does not strand its row: it is read as an empty
+    /// list, the memory is resolved like any other, and a push (not a dry
+    /// run) writes `[]` in its place.
+    #[test]
+    fn an_unreadable_supersedes_is_read_as_empty_and_repaired() {
+        for value in unreadable_values() {
+            let store = enabled_store();
+            let id = ltm(&store, "its entry is damaged");
+            set_supersedes_sql(&store, &id, &value);
+            let before = stored_supersedes(&store, &id);
+            let shown: String = value.chars().take(40).collect();
+            let p = pending_entry(&store, &id).unwrap().unwrap();
+
+            // A dry run reads it the same way and writes nothing.
+            let r = resolve(&store, &p, false);
+            assert!(r.is_ok(), "{shown}");
+            assert_eq!(kind(&r.unwrap()), "upsert", "{shown}");
+            assert_eq!(stored_supersedes(&store, &id), before, "{shown}");
+
+            let r = resolve(&store, &p, true);
+            assert!(r.is_ok(), "{shown}");
+            let r = r.unwrap();
+            assert_eq!(kind(&r), "upsert", "{shown}");
+            let item = item_json(&id, &r).unwrap();
+            assert!(ids(&item, "supersedes").is_empty(), "{shown}");
+            assert_eq!(
+                stored_supersedes(&store, &id),
+                ("text".to_string(), "5B5D".to_string()),
+                "{shown}"
+            );
+            assert_eq!(seq_of(&store, &id), Some(p.seq), "the row is not moved");
+        }
+    }
+
+    /// The repair writes only over a value that is still unreadable: a
+    /// list a note wrote after the row was read stays.
+    #[test]
+    fn the_repair_leaves_a_list_written_since_the_row_was_read() {
+        let store = enabled_store();
+        let id = ltm(&store, "its entry is damaged");
+        set_supersedes_sql(&store, &id, "'{}'");
+        let p = pending_entry(&store, &id).unwrap().unwrap();
+        let old = ltm(&store, "old");
+        set_sent(&store, &old, "h");
+        note_superseded(store.conn(), &old, &id);
+        assert_eq!(kind(&resolve(&store, &p, true).unwrap()), "upsert");
+        assert_eq!(entry(&store, &id).supersedes, [old]);
+
+        // A readable list is never touched, whatever the flag says.
+        let stale_flag = Pending {
+            supersedes_unreadable: true,
+            ..entry(&store, &id)
+        };
+        resolve(&store, &stale_flag, true).unwrap();
+        assert_eq!(entry(&store, &id).supersedes.len(), 1);
+    }
+
+    /// A forget whose note cannot be written fails as a whole: the memory
+    /// stays, so the hub is not sent a plain withdraw for it later.
+    #[test]
+    fn a_forget_whose_note_cannot_be_written_fails_and_deletes_nothing() {
+        let store = enabled_store();
+        let id = ltm(&store, "held");
+        drain(&store);
+        store
+            .conn()
+            .execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_away")
+            .unwrap();
+        let forgotten = store.delete_forgetting(&id);
+        assert!(forgotten.is_err(), "the forget is refused");
+        assert!(!matches!(forgotten, Err(ReinError::NotFound(_))));
+        assert!(store.conn().is_autocommit(), "rolled back");
+        assert!(store.get(&id).is_ok(), "the memory is still there");
+        // With the table back the same forget goes through, flagged.
+        store
+            .conn()
+            .execute_batch("ALTER TABLE hub_outbox_away RENAME TO hub_outbox")
+            .unwrap();
+        store.delete_forgetting(&id).unwrap();
+        assert!(entry(&store, &id).forgotten);
+    }
+
+    /// Without the hub ever enabled, or without its tables, the note is a
+    /// no-op and cannot fail the delete.
+    #[test]
+    fn a_forget_on_a_database_that_never_enabled_the_hub_needs_no_hub_tables() {
+        // Never enabled, tables there: nothing is read but the one row.
+        let store = SqliteStore::in_memory().unwrap();
+        let id = ltm(&store, "text");
+        store
+            .conn()
+            .execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_away")
+            .unwrap();
+        store.delete_forgetting(&id).unwrap();
+        assert!(store.get(&id).is_err());
+
+        // No hub tables at all.
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "DROP TRIGGER hub_outbox_memories_ai;
+                 DROP TRIGGER hub_outbox_memories_au;
+                 DROP TRIGGER hub_outbox_memories_ad;
+                 DROP TRIGGER hub_outbox_provenance_ai;
+                 DROP TABLE hub_outbox;
+                 DROP TABLE hub_sent;
+                 DROP TABLE hub_state;",
+            )
+            .unwrap();
+        let id = ltm(&store, "text");
+        store.delete_forgetting(&id).unwrap();
+        assert!(store.get(&id).is_err());
     }
 
     #[test]
@@ -2337,7 +2825,7 @@ mod tests {
         // The forget note sees it as held.
         store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
         set_sent(&store, &fresh, MAYBE_HASH);
-        note_forgotten(store.conn(), &fresh);
+        note_forgotten(store.conn(), &fresh).unwrap();
         assert!(entry(&store, &fresh).forgotten);
     }
 
@@ -2394,7 +2882,7 @@ mod tests {
         note_superseded(conn, &plain, &other);
         note_superseded(conn, &old, &old);
         note_resurrected(conn, &plain, &other);
-        note_forgotten(conn, &plain);
+        note_forgotten(conn, &plain).unwrap();
         assert_eq!(outbox(&store).len(), 1);
 
         // A list is carried along with its holder.
@@ -2410,11 +2898,11 @@ mod tests {
         // Forgetting flags a held or tombstoned id and moves its row.
         set_sent(&store, &old, "h");
         set_sent(&store, &other, "");
-        note_forgotten(conn, &old);
-        note_forgotten(conn, &other);
+        note_forgotten(conn, &old).unwrap();
+        note_forgotten(conn, &other).unwrap();
         assert!(entry(&store, &old).forgotten && entry(&store, &other).forgotten);
         let before = seq_of(&store, &old).unwrap();
-        note_forgotten(conn, &old);
+        note_forgotten(conn, &old).unwrap();
         assert!(seq_of(&store, &old).unwrap() > before);
         // The flag and the list survive later marks.
         note_superseded(conn, &plain, &old);
@@ -2609,7 +3097,7 @@ mod tests {
             .delete_in_transaction(
                 &id,
                 |conn| {
-                    note_forgotten(conn, &id);
+                    note_forgotten(conn, &id)?;
                     assert!(!conn.is_autocommit(), "inside the delete's transaction");
                     let flagged: bool = conn
                         .query_row(
@@ -2621,6 +3109,7 @@ mod tests {
                     assert!(flagged, "this connection sees its own write");
                     seen_inside =
                         Some((pending(&other, 10).unwrap().len(), other.get(&id).is_ok()));
+                    Ok(())
                 },
                 true,
             )
@@ -2655,12 +3144,12 @@ mod tests {
         // The note is one statement: flag and seq arrive together, on a
         // new row and on an existing one.
         set_sent(&store, "gone-1", "h");
-        note_forgotten(store.conn(), "gone-1");
+        note_forgotten(store.conn(), "gone-1").unwrap();
         let first = entry(&store, "gone-1");
         assert!(first.forgotten && first.seq > 0);
         mark_dirty(store.conn(), &refused).unwrap();
         let before = entry(&store, &refused);
-        note_forgotten(store.conn(), &refused);
+        note_forgotten(store.conn(), &refused).unwrap();
         let after = entry(&store, &refused);
         assert!(after.forgotten && after.seq > before.seq);
 
@@ -2800,7 +3289,7 @@ mod tests {
         // An id with neither a hub_sent row nor an outbox row is not flagged.
         let quiet = stm(&store, "quiet");
         drain(&store);
-        note_forgotten(store.conn(), &quiet);
+        note_forgotten(store.conn(), &quiet).unwrap();
         assert_eq!(outbox_len(&store), 0);
     }
 
@@ -2815,8 +3304,8 @@ mod tests {
         let r = resolve(&store, &p, true).unwrap();
         settle(&store, &p, &r, Some(PushStatus::Stored)).unwrap();
         // The deletes failed; the notes had already been written.
-        note_forgotten(store.conn(), &unsent);
-        note_forgotten(store.conn(), &held);
+        note_forgotten(store.conn(), &unsent).unwrap();
+        note_forgotten(store.conn(), &held).unwrap();
         assert!(entry(&store, &unsent).forgotten && entry(&store, &held).forgotten);
 
         let items = drain(&store);
@@ -3335,7 +3824,7 @@ mod tests {
         let c = ltm(&store, "c");
         note_superseded(conn, &a, &b);
         note_resurrected(conn, &a, &b);
-        note_forgotten(conn, &a);
+        note_forgotten(conn, &a).unwrap();
         // The real callers, inside their own savepoints and transactions.
         store.mark_superseded(&a, &b).unwrap();
         assert_eq!(store.get(&a).unwrap().superseded_by, Some(b.clone()));
@@ -3358,7 +3847,7 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'refused'); END;",
             )
             .unwrap();
-        note_forgotten(store.conn(), &id);
+        note_forgotten(store.conn(), &id).unwrap();
         assert!(store.delete(&id).is_err());
         assert!(store.get(&id).is_ok(), "the row is still there");
         assert!(entry(&store, &id).forgotten);

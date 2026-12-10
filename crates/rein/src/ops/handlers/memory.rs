@@ -1285,7 +1285,9 @@ impl OpsRuntime {
         self.with_store(|store| {
             // Hub outbox: the id is flagged as forgotten in the delete's own
             // transaction, so the push sends `forget` and not a plain
-            // withdraw, whatever another process does in between.
+            // withdraw, whatever another process does in between. When the
+            // flag cannot be written the forget fails and nothing is
+            // deleted.
             store.delete_forgetting(&id)?;
             Ok(ForgetOutput {
                 id: id.clone(),

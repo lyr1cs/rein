@@ -617,14 +617,12 @@ impl<'a> Pusher<'a> {
     /// the database is at fault and that error ends the push. The error is
     /// not logged: its text can quote what is stored.
     ///
-    /// What the entry's `supersedes` holds decides what happens to the ids
-    /// it replaced. A value that is no JSON array lists nothing for the
-    /// question which ids live rows list either
-    /// ([`outbox::listed_by_live_rows`]): those ids do not wait for this
-    /// entry and are withdrawn by items of their own. Only a value SQLite
-    /// reads as a JSON array and this code cannot parse (a number out of
-    /// range in it, for example) still lists its string elements there,
-    /// and those ids keep waiting for the entry.
+    /// What fails a resolution is a read of the memory row, of `hub_sent`
+    /// or of the provenance rows that fails (a column of the wrong type,
+    /// for example), or a write (the draw of a `rev`, the repair of a
+    /// list). An unreadable `supersedes` does not: it is read as empty.
+    /// The entry's list was read all the same, so the ids it names keep
+    /// waiting for the entry while its memory is live.
     fn skip(&mut self, pending: &Pending) -> ReinResult<()> {
         outbox::reseq(self.store, pending)?;
         self.report.errors += 1;
@@ -747,7 +745,11 @@ impl<'a> Pusher<'a> {
     /// (superseded by another connection, which after `rein hub disable`
     /// does not even move its `seq`) must wait for that row's upsert. Such
     /// a withdraw is dropped like any other item that may no longer be
-    /// sent. A `forget` is never held back by this.
+    /// sent. A `forget` is never held back by this, and neither is the
+    /// withdraw of an id whose own entry is flagged forgotten (its row
+    /// still exists, so it resolved to a withdraw and not a `forget`): the
+    /// walk did not defer it for the flag, and the request that carries
+    /// only such withdraws does not work the set out.
     ///
     /// With `sent_before` the items already went out once in this push (in
     /// a request the hub refused as a whole): one that is dropped now keeps
@@ -776,14 +778,17 @@ impl<'a> Pusher<'a> {
             // request carries a withdraw.
             let is_withdraw =
                 |queued: &Queued| matches!(queued.resolution, Resolution::Withdraw { .. });
+            // A withdraw whose entry is flagged forgotten was resolved
+            // without the deferral and is not held back here either.
+            let can_wait = |queued: &Queued| is_withdraw(queued) && !queued.pending.forgotten;
             if batch
                 .iter()
                 .zip(&current)
-                .any(|(queued, current)| *current && is_withdraw(queued))
+                .any(|(queued, current)| *current && can_wait(queued))
             {
                 let listed = outbox::listed_by_live_rows(conn)?;
                 for (queued, current) in batch.iter().zip(current.iter_mut()) {
-                    if is_withdraw(queued) && listed.contains(&queued.pending.memory_id) {
+                    if can_wait(queued) && listed.contains(&queued.pending.memory_id) {
                         *current = false;
                     }
                 }
@@ -2809,6 +2814,62 @@ mod tests {
         }
     }
 
+    /// A withdraw for an id whose entry is flagged forgotten is not held
+    /// back by a live row that lists the id: resolving it skipped the
+    /// deferral for the flag, and the last look must not undo that.
+    #[test]
+    fn the_last_look_does_not_drop_the_withdraw_of_a_flagged_id_a_live_row_lists() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (old, new, _extra) = superseded_setup(&store);
+        assert!(is_deferred(&store, &old), "listed by a live row");
+        // Flagged while its row exists and is not live.
+        outbox::note_forgotten(store.conn(), &old).unwrap();
+        let flagged = outbox::pending_entry(&store, &old).unwrap().unwrap();
+        assert!(flagged.forgotten);
+        assert!(store.get(&old).is_ok() && held(&store, &old));
+        assert!(outbox::listed_by_live_rows(store.conn())
+            .unwrap()
+            .contains(&old));
+
+        with_pusher(&store, |pusher| {
+            assert!(pusher.look(flagged).unwrap().is_none(), "not deferred");
+            assert_eq!(pusher.batch.len(), 1);
+            assert!(matches!(
+                pusher.batch[0].resolution,
+                Resolution::Withdraw { .. }
+            ));
+            assert_eq!(
+                pusher.last_look(&pusher.batch, false).unwrap(),
+                [true],
+                "the withdraw is sent"
+            );
+            pusher.flush().unwrap();
+            assert_eq!(pusher.report.withdrawn, 1);
+        });
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 1);
+        assert_eq!(sent_withdraws[0]["origin_id"], old.as_str());
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "taken out");
+        assert_eq!(outbox_ids(&store).first(), Some(&new), "its row is done");
+
+        // The same id without the flag is still held back.
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (old, _new, _extra) = superseded_setup(&store);
+        with_pusher(&store, |pusher| {
+            let entry = outbox::pending_entry(&store, &old).unwrap().unwrap();
+            assert!(!entry.forgotten);
+            let queued = Queued {
+                pending: entry,
+                resolution: Resolution::Withdraw { rev: 1 },
+                item: Vec::new(),
+                marks: Vec::new(),
+            };
+            assert_eq!(pusher.last_look(&[queued], false).unwrap(), [false]);
+        });
+    }
+
     /// The last look before a request leaves. The walk cannot be made to
     /// pause between resolving an item and sending it, so this drives the
     /// pusher directly: resolve, change the database, send.
@@ -3123,6 +3184,18 @@ mod tests {
         }
     }
 
+    /// Makes `id`'s entry one that cannot be resolved: a column of its
+    /// memory row that is read as text holds a BLOB.
+    fn damage_row(store: &SqliteStore, id: &str) {
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET created_at = x'00ff' WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+    }
+
     /// The other place a push gives up with items queued: the walk itself
     /// fails (here: an entry that cannot be resolved cannot be moved to the
     /// tail either). `run` takes the marks of what was queued back.
@@ -3131,14 +3204,8 @@ mod tests {
         let stub = accepting_stub();
         let store = hub_store(&stub.url);
         let before = queued_over_every_state(&store);
-        let broken = ltm(&store, "its entry is damaged");
-        store
-            .conn()
-            .execute(
-                "UPDATE hub_outbox SET supersedes = 'not json' WHERE memory_id = ?1",
-                rusqlite::params![broken],
-            )
-            .unwrap();
+        let broken = ltm(&store, "its row is damaged");
+        damage_row(&store, &broken);
         assert_eq!(outbox_ids(&store).last(), Some(&broken), "met last");
         store
             .conn()
@@ -3871,7 +3938,7 @@ mod tests {
                 rusqlite::params![forgotten],
             )
             .unwrap();
-        outbox::note_forgotten(store.conn(), forgotten);
+        outbox::note_forgotten(store.conn(), forgotten).unwrap();
         let later = ltm(&store, "queued behind them");
         let seqs = [
             seq_of(&store, &upserted).unwrap(),
@@ -4166,97 +4233,142 @@ mod tests {
 
     #[test]
     fn an_entry_that_cannot_be_resolved_is_skipped_and_the_push_is_partial() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let broken = ltm(&store, "its row is damaged");
+        let fine = ltm(&store, "fine");
+        damage_row(&store, &broken);
+        let seq_before = seq_of(&store, &broken).unwrap();
+
+        let report = dry(&store);
+        assert_eq!(
+            (report.result, report.upserted, report.errors),
+            ("dry_run", 1, 1)
+        );
+        assert_eq!(
+            seq_of(&store, &broken),
+            Some(seq_before),
+            "a dry run moves nothing"
+        );
+
+        let report = push(&store);
+        assert_eq!(report.result, "partial");
+        assert_eq!(
+            (report.upserted, report.errors, report.remaining),
+            (1, 1, 1)
+        );
+        assert!(held(&store, &fine), "the others went out");
+        assert_eq!(sent(&store, &broken), None);
+        assert!(
+            seq_of(&store, &broken).unwrap() > seq_before,
+            "moved to the tail"
+        );
+        assert_eq!(last_result(&store).as_deref(), Some("partial"));
+        assert!(!crate::hub::admin::push_succeeded(&report));
+
+        // A removal does not read the row: it is sent all the same.
+        store.delete(&broken).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES (?1, 'h', 't')",
+                rusqlite::params![broken],
+            )
+            .unwrap();
+        let report = push(&store);
+        assert_eq!(
+            (report.result, report.withdrawn, report.errors),
+            ("ok", 1, 0)
+        );
+    }
+
+    /// A `supersedes` value that cannot be read is no error: it is read
+    /// as an empty list, the memory goes out, and nothing is skipped.
+    #[test]
+    fn an_unreadable_supersedes_is_read_as_empty_and_the_memory_is_uploaded() {
         for unreadable in [
             "'not json'",
+            "'{}'",
             "'{\"a\":1}'",
             "'\"x\"'",
             "'null'",
             "7",
             "X'00FF'",
+            "CAST(x'ff' AS TEXT)",
+            "'[\"\\ud800\"]'",
+            "'[\"a\", 1e999]'",
         ] {
             let stub = accepting_stub();
             let store = hub_store(&stub.url);
             let broken = ltm(&store, "its entry is damaged");
             let fine = ltm(&store, "fine");
-            store
-                .conn()
-                .execute(
-                    &format!(
-                        "UPDATE hub_outbox SET supersedes = {unreadable} WHERE memory_id = ?1"
-                    ),
-                    rusqlite::params![broken],
-                )
-                .unwrap();
-            let seq_before = seq_of(&store, &broken).unwrap();
-
-            let dry = PushOptions {
-                dry_run: true,
-                max_items: None,
+            let damage = |id: &str| {
+                store
+                    .conn()
+                    .execute(
+                        &format!(
+                            "UPDATE hub_outbox SET supersedes = {unreadable} WHERE memory_id = ?1"
+                        ),
+                        rusqlite::params![id],
+                    )
+                    .unwrap();
             };
-            let report = run_push_with(&store, &config(), dry, settings()).unwrap();
+            damage(&broken);
+
+            let report = dry(&store);
             assert_eq!(
                 (report.result, report.upserted, report.errors),
-                ("dry_run", 1, 1),
+                ("dry_run", 2, 0),
                 "{unreadable}"
             );
-            assert_eq!(
-                seq_of(&store, &broken),
-                Some(seq_before),
-                "a dry run moves nothing"
-            );
-
             let report = push(&store);
-            assert_eq!(report.result, "partial", "{unreadable}");
+            assert_eq!(report.result, "ok", "{unreadable}");
             assert_eq!(
                 (report.upserted, report.errors, report.remaining),
-                (1, 1, 1),
+                (2, 0, 0),
                 "{unreadable}"
             );
-            assert!(held(&store, &fine), "{unreadable}: the others went out");
-            assert_eq!(sent(&store, &broken), None);
-            assert!(
-                seq_of(&store, &broken).unwrap() > seq_before,
-                "moved to the tail"
-            );
-            assert_eq!(last_result(&store).as_deref(), Some("partial"));
-            assert!(!crate::hub::admin::push_succeeded(&report));
+            assert!(held(&store, &broken) && held(&store, &fine), "{unreadable}");
+            let uploaded = all_items(&stub);
+            assert_eq!(uploaded.len(), 2);
+            for item in &uploaded {
+                assert_eq!(item["supersedes"], json!([]), "{unreadable}");
+            }
 
-            // A removal does not read the list: it is sent all the same.
-            store.delete(&broken).unwrap();
-            store
+            // An entry that stays (its upsert is not accepted) keeps the
+            // repaired list: `[]`.
+            set_content(&store, &broken, "edited");
+            damage(&broken);
+            let refusing = StubServer::start_with(|req| answer(req, |_| Some("rejected")));
+            state::set(store.conn(), state::KEY_HUB_URL, &refusing.url).unwrap();
+            let report = push(&store);
+            assert_eq!((report.rejected, report.errors), (1, 0), "{unreadable}");
+            let stored: (String, String) = store
                 .conn()
-                .execute(
-                    "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES (?1, 'h', 't')",
+                .query_row(
+                    "SELECT typeof(supersedes), CAST(supersedes AS TEXT) FROM hub_outbox
+                      WHERE memory_id = ?1",
                     rusqlite::params![broken],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
-            let report = push(&store);
-            assert_eq!(
-                (report.result, report.withdrawn, report.errors),
-                ("ok", 1, 0)
-            );
+            assert_eq!(stored, ("text".to_string(), "[]".to_string()));
         }
     }
 
     /// A survivor whose entry cannot be resolved still keeps the ids it
-    /// names waiting: the hub keeps the older text until the entry is
-    /// repaired or removed.
+    /// names waiting: the hub keeps the older text until the entry can be
+    /// resolved again or its memory stops being live.
     #[test]
     fn a_replaced_id_whose_successor_cannot_be_resolved_keeps_waiting_for_it() {
         let stub = accepting_stub();
         let store = hub_store(&stub.url);
         let (old, new, extra) = superseded_setup(&store);
         let old_hash = sent(&store, &old).unwrap();
-        store
-            .conn()
-            .execute(
-                "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
-                // An array for SQLite, which lists its first element, and
-                // no JSON for the push: the number is out of range there.
-                rusqlite::params![new, format!("[\"{old}\", 1e999]")],
-            )
-            .unwrap();
-        assert!(is_deferred(&store, &old), "the damaged list still names it");
+        // The entry's list is readable and names the old id; the
+        // successor's memory row is what cannot be read.
+        damage_row(&store, &new);
+        assert!(is_deferred(&store, &old), "the list still names it");
         let seq_before = seq_of(&store, &new).unwrap();
 
         let dry_run = dry(&store);
@@ -4277,38 +4389,47 @@ mod tests {
         assert_eq!(sent(&store, &new), None, "never sent");
     }
 
-    /// A value that is no JSON array lists nothing, for the push and for
-    /// the question which ids are listed alike: the successor's entry is
-    /// skipped, and the id it was meant to name does not wait for it.
+    /// A list that cannot be read lists nothing, for the entry's own
+    /// resolution and for the question which ids are listed alike, and it
+    /// is no error. The id it was meant to name does not wait and is
+    /// withdrawn by an item of its own. The successor is resolved with an
+    /// empty list: this one is short-term and the hub never held it, so
+    /// nothing makes it eligible and it is not uploaded (a long-term one
+    /// is: `an_unreadable_supersedes_is_read_as_empty_and_the_memory_is_uploaded`).
     #[test]
-    fn a_replaced_id_does_not_wait_for_a_successor_whose_list_is_no_array() {
-        let stub = accepting_stub();
-        let store = hub_store(&stub.url);
-        let (old, new, _extra) = superseded_setup(&store);
-        store
-            .conn()
-            .execute(
-                "UPDATE hub_outbox SET supersedes = 'not json' WHERE memory_id = ?1",
-                rusqlite::params![new],
-            )
-            .unwrap();
-        assert!(!is_deferred(&store, &old));
-        let report = push(&store);
-        assert_eq!(report.result, "partial");
-        assert_eq!(
-            (
-                report.upserted,
-                report.withdrawn,
-                report.errors,
-                report.deferred
-            ),
-            (1, 1, 1, 0)
-        );
-        let sent_withdraws = withdrawals(&stub);
-        assert_eq!(sent_withdraws.len(), 1);
-        assert_eq!(sent_withdraws[0]["origin_id"], old.as_str());
-        assert_eq!(sent(&store, &new), None, "the successor was not sent");
-        assert_eq!(outbox_ids(&store), [new]);
+    fn a_replaced_id_does_not_wait_for_a_successor_whose_list_cannot_be_read() {
+        for unreadable in ["'not json'", "'{}'", "'[\"\\ud800\"]'", "x'5b5d'"] {
+            let stub = accepting_stub();
+            let store = hub_store(&stub.url);
+            let (old, new, _extra) = superseded_setup(&store);
+            store
+                .conn()
+                .execute(
+                    &format!(
+                        "UPDATE hub_outbox SET supersedes = {unreadable} WHERE memory_id = ?1"
+                    ),
+                    rusqlite::params![new],
+                )
+                .unwrap();
+            assert!(!is_deferred(&store, &old), "{unreadable}");
+            let report = push(&store);
+            assert_eq!(report.result, "ok", "{unreadable}");
+            assert_eq!(
+                (
+                    report.upserted,
+                    report.withdrawn,
+                    report.errors,
+                    report.deferred
+                ),
+                (1, 1, 0, 0),
+                "{unreadable}"
+            );
+            let sent_withdraws = withdrawals(&stub);
+            assert_eq!(sent_withdraws.len(), 1);
+            assert_eq!(sent_withdraws[0]["origin_id"], old.as_str());
+            assert_eq!(sent(&store, &new), None, "the successor was not sent");
+            assert!(outbox_ids(&store).is_empty(), "nothing is left pending");
+        }
     }
 
     // ── a replaced id the hub did not remove ────────────────────────────
@@ -5161,6 +5282,52 @@ mod tests {
             ids[0].as_str(),
             ids[1].as_str(),
         ] {
+            assert!(!log.contains(secret), "{secret:?} in a log line: {log}");
+        }
+    }
+
+    /// The repair of an unreadable `supersedes` is logged once, when the
+    /// value is replaced, and the line carries neither the value nor the
+    /// id. Nothing is logged as skipped.
+    #[test]
+    fn the_repair_of_an_unreadable_supersedes_logs_one_warning_without_value_or_id() {
+        let stub = StubServer::start_with(|req| answer(req, |_| Some("rejected")));
+        let captured = Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // See `info_and_warn_lines_carry_no_url_token_or_memory_text`.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let id = tracing::dispatcher::with_default(&capture, || {
+            let store = hub_store(&stub.url);
+            let id = ltm(&store, "its entry is damaged");
+            store
+                .conn()
+                .execute(
+                    "UPDATE hub_outbox SET supersedes = 'secret-list-value' WHERE memory_id = ?1",
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            // A dry run repairs nothing and logs nothing about it.
+            assert_eq!(dry(&store).errors, 0);
+            // Rejected twice: the entry stays, and is resolved twice.
+            for _ in 0..2 {
+                let report = push(&store);
+                assert_eq!((report.rejected, report.errors), (1, 0));
+            }
+            id
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let repairs = log
+            .matches("hub outbox entry held an unreadable supersedes list")
+            .count();
+        assert_eq!(repairs, 1, "captured: {log}");
+        assert!(!log.contains("skipped an entry"), "captured: {log}");
+        for secret in ["secret-list-value", id.as_str()] {
             assert!(!log.contains(secret), "{secret:?} in a log line: {log}");
         }
     }
