@@ -899,7 +899,13 @@ anyone who guesses the URL is authenticated to rein.
 
 ```caddy
 rein.<your-domain>.com {
-    reverse_proxy 127.0.0.1:8680
+    reverse_proxy 127.0.0.1:8680 {
+        # Below the 100 seconds after which rein closes an idle
+        # connection; Caddy's default is 2m.
+        transport http {
+            keepalive 90s
+        }
+    }
 }
 ```
 
@@ -927,6 +933,11 @@ rein.<your-domain>.com {
     # expects so rein-side auth is also satisfied.
     reverse_proxy 127.0.0.1:8680 {
         header_up Authorization "Bearer {$REIN_HTTP_TOKEN}"
+        # Below the 100 seconds after which rein closes an idle
+        # connection; Caddy's default is 2m.
+        transport http {
+            keepalive 90s
+        }
     }
 }
 ```
@@ -1379,6 +1390,55 @@ by all clients", not "multiple rein instances syncing".
 all health metrics. Logs go to stderr (captured by launchd /
 systemd / `cloudflared` parent process). Set `REIN_LOG=info` or
 `REIN_LOG=debug` for more verbosity.
+
+### HTTP timeouts and the connection limit
+
+These hold for every HTTP server rein runs (`rein serve --sse`, with or without
+the GUI): the MCP endpoint, the REST API, the GUI and a hub's push route
+are one listener.
+
+| What | Limit | What happens |
+|---|---|---|
+| First request head after the connect | 30 seconds | The connection is closed. This also covers a client that connects and sends nothing. |
+| Next request head on an HTTP/1 connection that is kept alive | 100 seconds | The connection is closed. An idle HTTP/1 connection therefore lives 100 seconds at most. |
+| HTTP/2 connection from which nothing was received | a ping after 100 seconds, 30 seconds for its answer | Without the answer the connection is closed. A client that is still there answers pings by itself, so an idle HTTP/2 connection stays open for as long as the client keeps it. |
+| Request body (`/api/*` and `/mcp`) | 60 seconds, and 1 MiB unless `REIN_REST_MAX_BODY_BYTES` says otherwise | 408, or 413. `DELETE /api/session` reads no body. |
+| Connections open at a time | from the open-file limit, see below | Further clients wait in the listener's queue until a connection ends. |
+
+A request whose head has arrived is not timed: a response may stream for as
+long as it takes, which the MCP event stream and `/api/recall_stream` rely on.
+
+**The connection limit.** The server takes the number of file descriptors the
+process may have open (the soft limit, `ulimit -n`; 256 by default for a
+process started by launchd on macOS, usually 1024 on Linux) and subtracts
+what the rest of the process needs: what is open when it starts to accept,
+three per pooled database connection (at most 12 connections), the 74 files
+of the full-text index that can be open at once while it is rebuilt, and two
+for the vector index. What is left is the number of connections it serves at
+a time: about 100 at a limit of 256. It logs the number at start
+(`connections served at a time`). When the limit leaves nothing, it serves
+one connection at a time and logs a warning with the numbers. Each open MCP event stream, each idle
+keep-alive connection and each idle HTTP/2 connection counts for as long as it
+is open. Raise the open-file limit of the service (`ulimit -n` in its start
+script, `LimitNOFILE=` in a systemd unit, `SoftResourceLimits` /
+`NumberOfFiles` in a launchd plist) to raise it.
+
+When a connection cannot be accepted all the same (the process or the system
+is out of descriptors), the server waits before it asks again, 50
+milliseconds at first and twice as long after each further failure up to one
+second, and logs one warning per ten minutes with the number of failures.
+
+**Behind a reverse proxy.** The proxy must drop an idle connection to rein
+before rein does, that is, in under 100 seconds: a proxy that reuses a
+connection rein is just closing gets a reset, and answers its client 502 for
+a request it cannot repeat. Caddy keeps idle upstream connections for two
+minutes by default, so set `transport http { keepalive 90s }` in its
+`reverse_proxy` block (Recipe C shows it). nginx only keeps upstream
+connections when the `upstream` block has a `keepalive` directive, and then
+for 60 seconds by default (`keepalive_timeout` there), which is fine. The
+proxy holds one connection to rein per request in flight plus its idle pool,
+so the connection limit above bounds the proxy's pool, not the number of
+clients behind it.
 
 ## Limitations
 

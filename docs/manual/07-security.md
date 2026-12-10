@@ -209,23 +209,56 @@ at `POST /api/sync/push`. See "Running A Hub" in
   a row that is not revoked. A revoke therefore counts from the next item of a
   request that is already being applied, and a purge after it is not undone by
   that request.
-- There is no token rotation and no expiry: to replace a token, revoke the
-  device and add a new one (a new name and a new device id). Revocation counts
-  from the next request; nothing is cached.
+- There is no token rotation and no expiry. To replace a token: revoke the
+  device on the hub, add a new one (a new name and a new device id), set the
+  new token on the device, run `rein hub enable --hub <url> --reset` there
+  and push, then `rein hub device purge <old name>` on the hub. Until the
+  purge the old device id's uploads stay behind their memories and no forget
+  or edit from the device reaches them (the ordered steps are under "Network
+  and tokens" in the manual section above). Revocation counts from the next
+  request; nothing is cached.
 - Failed pushes are not locked out or rate limited; the 256-bit token is the
   defence. They are logged as one warning per peer and ten minutes, with a
   count and no token; refusals from more peers than are counted one by one
   (4096) are counted together and reported once per ten minutes.
-- What an anonymous caller can make the hub do is bounded: a push without
-  something of a token's form is refused without the database being opened; a
-  token is looked up through a read-only connection off the serving threads,
-  at most eight at once, and further pushes are answered 503 meanwhile; a
-  connection that sends no complete request head within 30 seconds is closed,
-  and a body that does not arrive within 60 seconds is answered 408.
+- What an anonymous caller can make the hub do is bounded:
+  - a push without something of a token's form is refused without the
+    database being opened; a token is looked up through a read-only
+    connection off the serving threads, at most eight at once, and further
+    pushes are answered 503 meanwhile;
+  - the server has a bounded number of connections open at a time, taken from
+    the process's open-file limit, and further clients wait; a connection
+    that sends no complete request head within 30 seconds is closed, an idle
+    HTTP/1 connection after 100 seconds, an HTTP/2 connection whose peer does
+    not answer a ping within 30 seconds, and a body that does not arrive
+    within 60 seconds is answered 408 (`DELETE /api/session`, the one `/api`
+    route every policy lets anyone reach, reads no body);
+  - an HTTP/2 client that keeps answering pings keeps its connection, and an
+    open connection is a slot of that bound: a caller who can reach the port
+    can hold slots for as long as it stays connected. The bound keeps the
+    process from running out of descriptors; it does not keep such a caller
+    from crowding others out. Put the hub behind a proxy that limits
+    connections per client if that matters. The table of all limits is under
+    [HTTP timeouts and the connection limit](02b-remote-mcp-deployment.md#http-timeouts-and-the-connection-limit).
+- What an enrolled device can make the hub do: one push per device is applied
+  at a time, and at most one fewer than the machine has cores over all
+  devices; a request holds at most 16384 items and 1 MiB. Within that a
+  device can write any number of upload records and removal records: every
+  id an upload names in `supersedes`, and every id it withdraws or forgets,
+  leaves a record even when the hub never held that id, and only the size of
+  the body bounds how many one request names. The hub does not limit them.
+  The remedy for a device that does this is `rein hub device revoke` and
+  `rein hub device purge`, which removes its records of both kinds.
 - The hub's vector backfill sends the text of its memories to the embedding
   provider its configuration names (Gemini by default once a key is set), at
-  server start and at `rein gc`. Set `[embedding] provider = "none"` to keep
-  the text on the hub machine.
+  server start and at `rein gc`. `[embedding] provider = "none"` stops that
+  and nothing else: a recall on the hub still sends the text of the query to
+  the query-expansion provider (Gemini by default once a key is set; `[query_expansion]
+  provider = "none"` stops it) and, when `SUPERMEMORY_CC_API_KEY` is set, to
+  Supermemory (`[sync] supermemory_enabled = false` stops it). Memory text
+  goes to a model only through what is off by default (the LLM reranker,
+  recall synthesis, concept summaries, the judge) and through the operator
+  command `rein intelligent-merge-try`.
 - The memory of a group of uploads takes topic, summary, source and creation
   time from the upload with the earliest creation time, which the device
   states and the hub cannot check. Any enrolled device that holds a text can
@@ -236,7 +269,14 @@ at `POST /api/sync/push`. See "Running A Hub" in
   way back.
 - The text output of `rein hub origin` and `rein hub device list` escapes
   control characters and characters that hide or reorder text in what a
-  device supplied.
+  device supplied. The general commands do not: `rein recall`, `rein recent`,
+  `rein topics`, `rein timeline`, `rein concept-history`, `rein canonicals`,
+  `rein evidence`, `rein intelligent-merge-try` and `rein export` to the
+  terminal print a memory's topic, summary, content, keywords and agent
+  labels as they are stored, and on a hub those came from a device. Text
+  with terminal control sequences in it acts on the terminal that shows it.
+  Use `--json` where a command has it, or the GUI, to look at a hub's
+  memories from a device you do not trust.
 - Run the hub behind TLS and list its public host name in
   `[server].allowed_hosts`. Without TLS the token and all memory text are
   readable on the path.
@@ -245,8 +285,8 @@ at `POST /api/sync/push`. See "Running A Hub" in
 - What a forget removes from a hub and what it cannot remove (the vector's
   bytes in the HNSW file until a rebuild, a cached vector keyed by a text
   hash, identical text from another device, backups and file system remnants,
-  and the text in the Tantivy files while that index waits for a rebuild) is
-  listed in the manual section above. Forget is per device. An operator's
+  and the text in the write-ahead log and the Tantivy files while the scrub
+  is still recorded as to do) is listed in the manual section above. Forget is per device. An operator's
   `rein hub upload forget` does not tell the device: the upload comes back
   with the device's next change to the memory, including a new contributor.
 

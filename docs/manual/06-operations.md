@@ -628,7 +628,9 @@ Invariants").
   A push checks the switch once, when it starts: one that is already running
   is not stopped and finishes.
 - `rein hub status [--json]` shows the switch, the hub's host name, whether the
-  token is set, how many items are pending, how many memories the hub holds or
+  token is set, how many items are pending (and, after a request got no
+  answer in time, a `requests:` and a `slow item:` line, `request_limit` and
+  `slow_item_at` in the JSON; see "Push results"), how many memories the hub holds or
   may hold (`held`), `tombstones`, the time and result of the last push, and
   the time of the last reconciliation (`reconciled` in the text,
   `last_reconcile_at` in the JSON; `never` or `null` when no time is recorded:
@@ -777,8 +779,11 @@ memory the hub reported as not removed in this push, see the end of the next
 paragraph). For each entry it either settles it
 without sending anything (nothing to say), leaves it waiting (`deferred`), or
 builds an item: an upload (`upsert`), a `withdraw` or a `forget`. Items are
-collected into requests of at most 512 KiB and at most 500 items; a larger
-item is sent alone.
+collected into requests; a request ends at 512 KiB and at 500 items, and an
+item that is larger than that by itself is sent alone, in a request of its
+own that is as large as the item. After a request got no answer in time, a
+push holds its requests to less (see "When a request gets no answer in time"
+under "Push results").
 `--limit` bounds the number of items handed to requests; entries that need no
 item do not count.
 
@@ -1205,8 +1210,9 @@ since, and short-term successors).
 | `ok` | The push ran to its end, and either the hub accepted at least one item or there was nothing to send. Items may still be pending: see the counts. |
 | `not_accepted` | The push ran to its end and sent at least one item, and the hub accepted none of them: it answered with an empty result list, or every item was `stale`, `rejected` or unanswered. Everything stays pending. A push that sent nothing (nothing pending, or every item taken out by the check before sending) is never `not_accepted`. |
 | `partial` | It ran to its end, but some entries could not be read, resolved or settled locally and were skipped (`errors`; an entry without a usable memory id is deleted). What happens to the memories such an entry replaces is described under "A replaced memory and its successor". (If nothing that was sent was accepted either, the result is `not_accepted`; what stopped a push outranks both.) |
-| `unauthorized` | The token is missing, cannot be sent as a header, or the hub answered 401 / 403. The push stopped. |
-| `unreachable` | No connection, a timeout, or the hub answered 408, 429 or 5xx. The push stopped. |
+| `unauthorized` | The token is missing, cannot be sent as a header, or the hub answered 401. The push stopped. |
+| `forbidden` | The request was refused with 403. This is not about the token: a hub answers a token it does not know with 401. Either the host name in the hub URL is not one the hub accepts (on the hub, list it in `[server].allowed_hosts`; `rein doctor` there notes an empty list), or a proxy in front of the hub refused the request. The push stopped. |
+| `unreachable` | No connection, a request that got no answer in time, or the hub answered 408, 429 or 5xx. The push stopped. |
 | `protocol` | The URL does not behave like a hub's push endpoint: a redirect, 404 or 405; a success answer that is not a push answer; or a request and its first item alone refused with the same status. The push stopped. |
 | `config` | The recorded hub URL is missing or not usable. |
 | `wrong_database` | This is not the database file hub sync was enabled for. |
@@ -1239,12 +1245,36 @@ taken out of its request by the check before sending is in none of the
 counts; it is still pending. `remaining` is the number of queue entries left.
 In a dry run the first three count what would be sent.
 
+**When a request gets no answer in time.** A device gives one request 30
+seconds, from its start to the end of the answer; sending the body is part of
+that. (Making the connection has 5 seconds of its own; a connection that
+cannot be made is `unreachable` and changes nothing of what follows.) When a
+request with several items runs out of that time, the push stops, and the
+next push holds its requests to half the items and half the bytes of the one
+that got no answer. That is repeated down to one item per request. The limit
+is kept in the database (`hub_state`, `request_limit`), so it holds across
+pushes and processes, and it doubles again after every push that ran to its
+end, until it is the full size. A 503, a 429, a refusal or a refused
+connection does not change it.
+
+When a request that holds a single item gets no answer in time, that item
+cannot be sent in a smaller request. It moves to the tail of the queue
+(counted as `unanswered`), so everything else is sent before it is tried
+again, and `rein hub status` shows a `slow item:` line with the time, and
+`rein doctor` a warning, until a push has gone through the whole queue
+without a timeout. While the line is there, every push sends that item again
+and waits 30 seconds for it. The cause is either a connection too slow for an
+item of its size (an item with 256 KiB of content needs about 70 kbit/s of
+uplink to arrive in 30 seconds) or a hub that takes too long to answer; rein
+does not delete or skip the item. `rein hub status` also shows a `requests:`
+line while requests are held to less than the full size.
+
 **How each item's answer is handled.**
 
 | Answer for an item | What the device does |
 |---|---|
 | `stored` or `unchanged` (upload), `removed` (withdrawal, forget), echoing the `rev` that was sent or none | The item is settled: the record of the hub is updated and the queue entry removed if it is unchanged. |
-| `rejected` | The entry moves to the tail and is counted. Its "may hold" mark stays. |
+| `rejected` | The entry moves to the tail and is counted. Its "may hold" mark stays. It is sent again with every later push, and rejected again, until the memory changes or is forgotten: nothing marks an item as refused for good. |
 | `stale` | Not success. The counter is raised to the hub's `rev` (within the bound under "Revisions"), the entry moves to the tail and is sent again with a higher `rev`. |
 | Left out of the results, a status the item's kind cannot have, contradicting statuses for one id, or an answer for another `rev` | Unanswered: the entry moves to the tail, is counted, and the record of the hub keeps what it said. Results for ids that were not in the request are ignored. |
 
@@ -1254,8 +1284,10 @@ In a dry run the first three count what would be sent.
 |---|---|
 | 2xx with an answer of this protocol | Each item as in the table above. |
 | 2xx that is not an answer of this protocol | The push stops as `protocol`. |
-| 401, 403 | The push stops as `unauthorized`. |
-| A transport failure, a timeout, 408, 429, 5xx | The push stops as `unreachable`. |
+| 401 | The push stops as `unauthorized`. |
+| 403 | The push stops as `forbidden`. |
+| A transport failure, 408, 429, 5xx | The push stops as `unreachable`. Nothing is tried again by itself: what is pending goes with the next push, which is the next `rein hub push` or the push after the next `rein gc` on the command line. |
+| No answer within 30 seconds of the start of the request | The push stops as `unreachable`, and the next push sends smaller requests; see below. |
 | 3xx (never followed), 404, 405 | The URL is no push endpoint: the push stops as `protocol`. Nothing is resent or counted as rejected. |
 | Any other status, request with several items | Its items are resent one per request. If the first of those gets the same status, the push stops as `protocol` and that one item moves to the tail (counted as unanswered); otherwise each item is handled by its own answer. |
 | Any other status, request with one item | That item is counted as `rejected` and moves to the tail. |
@@ -1743,8 +1775,9 @@ failure.
 
 - `rein hub server enable` makes the database a hub. Running it again is safe
   and restores a lost role setting.
-- `rein hub server status [--json]` shows whether the database is a hub and
-  the counts of devices, uploads and groups.
+- `rein hub server status [--json]` shows whether the database is a hub, the
+  counts of devices, uploads and groups, and what index or scrub work is
+  still recorded (`Still to do:`, `pending` in the JSON).
 - `rein hub server verify [--json]` derives every group of uploads again and
   compares the result with the stored memory (topic, summary, content,
   keywords, importance, source, layer, creation time and contributors). It
@@ -1772,7 +1805,8 @@ failure.
   the next request on, and from the next item of a request that is being
   applied: each item is applied only while its device has a row that is not
   revoked, asked inside the item's transaction. What the device uploaded
-  stays.
+  stays, and from then on no forget or edit reaches it; the command names
+  `rein hub device purge` as the next step.
 - `rein hub device purge <name>` deletes every upload record of a revoked
   device, with and without text, and derives the affected memories again: a
   memory another device also uploaded stays, attributed to the remaining
@@ -1829,7 +1863,13 @@ prints are the two arguments of `rein hub upload forget`.
   server every caller behind it connects from loopback, so under either
   policy every remote caller would have had the rights of a local one, and
   read every memory of the hub. The check runs when the server
-  starts. If you make a database a hub while a server under one of the two
+  starts, through a read-only connection that waits five seconds for a
+  database another process holds. When the database cannot be read in that
+  time, or cannot be opened, the server does not start under either of the
+  two policies, whether the database is a hub or not: it cannot tell, and
+  says so. Wait for the other process (a `rein gc`, a migration after an
+  upgrade) and start it again; `rein doctor` says whether the database
+  opens. Under `"bearer_required"` and `"oauth"` nothing is asked. If you make a database a hub while a server under one of the two
   policies is running on it, that server keeps running until you restart it;
   set the policy first.
 - Put TLS in front of the hub (a reverse proxy or a tunnel; see
@@ -1842,36 +1882,77 @@ prints are the two arguments of `rein hub upload forget`.
   lookup is cached.
 - A token is looked up through a read-only connection, off the threads that
   serve requests, at most eight at a time. A push that arrives while all eight
-  are busy is answered 503 and the device tries again; a push without
-  something of a token's form is refused without the database being opened.
-- A device puts at most 512 KiB and at most 500 items into one request. So do
-  not set `REIN_REST_MAX_BODY_BYTES` below 524288 on a hub: every full request
-  of a device would be answered 413, and the device would fall back to
-  sending its items one by one.
-- The server closes a connection on which no complete request head arrived
-  within 30 seconds of the connect, an HTTP/1 connection that is idle for 100
-  seconds, and answers 408 for a request whose body has not arrived within 60
-  seconds.
+  are busy is answered 503; a push without something of a token's form is
+  refused without the database being opened.
+- One push per device is applied at a time, and over all devices at most one
+  fewer than the machine has cores (at least one). A push beyond either is
+  answered 503 and applies nothing. A device sends one request at a time, so
+  its own pushes never meet the first bound.
+- A device that is answered 503 stops that push. Nothing retries on a timer:
+  what is pending goes with the device's next push, which is its next `rein
+  hub push` or the push after its next `rein gc` on the command line.
+- A device ends a request at 512 KiB and at 500 items, and sends an item that
+  is larger than that by itself alone, in a request as large as the item. So
+  do not set `REIN_REST_MAX_BODY_BYTES` below 524288 on a hub: every full
+  request of a device would be answered 413, and the device would fall back
+  to sending its items one by one.
+- An item can be valid and still not fit into the body limit (1 MiB unless
+  `REIN_REST_MAX_BODY_BYTES` says otherwise). The hub's limits count the
+  bytes of the text; in the request a control character takes six bytes and a
+  quote or a backslash two, and an item may carry any number of keywords,
+  contributors and replaced ids. A request with such an item is answered 413.
+  The device counts the item as `rejected`, moves it to the tail and sends it
+  again with every push. You see it on the device: `rejected` in the report
+  of every push, a `pending` count in `rein hub status` that does not reach
+  zero, and `not_accepted` as the result of a push that had nothing else to
+  send. The hub logs nothing for a 413. The remedy is a higher
+  `REIN_REST_MAX_BODY_BYTES` on the hub, or a change to that memory on the
+  device.
+- The timeouts of the HTTP server and the number of connections it serves at
+  a time are those of every rein HTTP server: see
+  [HTTP timeouts and the connection limit](02b-remote-mcp-deployment.md#http-timeouts-and-the-connection-limit).
 - There is no lockout. A token is 256 random bits; refused pushes are counted
   and logged as one warning per peer and ten minutes, without the token.
 - A revoked device's name is not free again. A device that was revoked and is
   added again gets a new name, a new device id and a new token, and is a new
-  device to the hub. On that device, run `rein hub enable --hub <url> --reset`
-  with the new token: a plain `rein hub enable` uploads only what was pending,
-  because the device still believes the hub holds the rest. The uploads of the
-  old device id stay at the hub, and stay behind their memories, until `rein
-  hub device purge <old name>`.
+  device to the hub. This is also how a token is replaced; there is no
+  rotation. In this order:
+  1. On the hub: `rein hub device revoke <old name>`.
+  2. On the hub: `rein hub device add <new name>`; note the token.
+  3. On the device: `rein keys set REIN_HUB_TOKEN` with the new token.
+  4. On the device: `rein hub enable --hub <url> --reset`. A plain `rein hub
+     enable` uploads only what was pending, because the device still believes
+     the hub holds the rest.
+  5. On the device: `rein hub push`, and check that it ends `ok`.
+  6. On the hub: `rein hub device purge <old name>`.
+
+  Until step 6 the uploads of the old device id stay at the hub and stay
+  behind their memories, and **a forget or an edit on the device does not
+  remove the old copy**: forget and withdraw are per device, and the device
+  now speaks as the new one. A memory you forget on the device in that time
+  is still found on the hub, with its old text, as the old device's upload.
+  `rein doctor` on the hub warns in `hub_server` while a revoked device still
+  has upload records, and `rein hub device revoke` names the purge as the
+  next step. Leave the purge out only when the hub is to keep what a device
+  that is gone had uploaded.
 
 A push is answered with 200 and one result per item. Other answers: 401 for a
 missing, malformed, unknown or revoked token, with one fixed JSON body under
 every policy and from any peer, and also for a request whose device was
 revoked or removed while it was applied (the items before that stay applied);
-403 without `x-rein-action: 1`; 413 for a body over the REST body limit (1 MiB
+403 without `x-rein-action: 1`, and from the server's host guard when the
+request is addressed to a host name that is not in `[server].allowed_hosts`
+(a device reports that as `forbidden`, and its hint names the list); 413 for a body over the REST body limit (1 MiB
 unless `REIN_REST_MAX_BODY_BYTES` says otherwise); 408 for a body that did not
 arrive within 60 seconds; 400 for a body that is not a push request, names
 another protocol version, or holds more than 16384 items (a device sends at
-most 500); 503 when the database is not a hub, lacks a hub table, the token
-could not be looked up, or eight lookups were already running.
+most 500); 503 when the token could not be looked up, eight lookups were
+already running, the device has a push in flight or the hub is applying as
+many pushes as it takes at a time, or a hub table is missing. (A database
+that is not a hub has no device, so every token gets 401 there. The 503 for
+"not a hub" is only met when the role goes between the token lookup and the
+handler. A database without the `hub_devices` table answers 503 to every
+token of the right form, since the lookup cannot run.)
 
 A 200 does not always answer every item. An item that failed inside the hub
 has no result. And when an item finds the database held by another connection
@@ -1881,9 +1962,10 @@ to that item, and the device keeps the rest pending and sends it with its next
 push. How many keywords, contributors or replaced ids one item carries is not
 limited, only the size of the body is: a device's memory can have any number
 of them. An item the hub
-rejects (`invalid` or `too_large`) changes nothing: the limits are 256 KiB of
-content, 64 KiB each of topic and summary, 256 bytes per keyword and per
-contributor field, and 128 bytes for the upload id.
+rejects (`invalid` or `too_large`) changes nothing on the hub, and the device
+sends it again with every push until the memory changes: the limits are 256
+KiB of content, 64 KiB each of topic and summary, 256 bytes per keyword and
+per contributor field, and 128 bytes for the upload id.
 
 ### Forgetting on a hub
 
@@ -1931,7 +2013,7 @@ forget`, `rein hub device purge`, or `rein hub server disable --purge`):
   This is what a forget costs; it grows with the index.
 
 The first four are done when the push is answered. The last two (the scrub)
-run right after the answer on the server, on a thread of their own, because
+run after the answer on the server, on a thread of their own, because
 rewriting index segments can take seconds; `rein hub upload forget`, `device
 purge` and `disable --purge` run them before they return. The scrub runs for
 a forget that was applied to an upload that held text or had been withdrawn,
@@ -1942,12 +2024,42 @@ upload that was forgotten already.
 changes a memory also records that its entries in Tantivy and HNSW are still
 to be brought up to date, and the transaction of a removal on request records
 that the scrub is still to run (rows in `hub_state`, `reindex:<memory id>` and
-`scrub_pending`; they hold no text). A record goes when its work is done. If
-the server is killed between a commit and the index work, or the scrub could
-not finish, the record stays, and the next push of any device, the next
-operator command that removes something, and the next server start do the
-work. Until then a removed memory can still be found by a search of the side
-indexes, and its text is still in their files.
+`scrub_pending`; they hold no text). A record goes when its work is done, and
+only then:
+
+- The index work is done at the end of the request, before the answer, for
+  everything that is recorded, however much that is. Tantivy and HNSW are
+  recorded as done separately, so a failure of one does not repeat the other.
+  If another request's scrub is at work on the indexes at that moment, the
+  answer does not wait for it: the records stay and the thread below does the
+  work.
+- The scrub runs only once the Tantivy index holds no live document of a
+  removed memory any more, that is, after the index work for every record
+  succeeded. A scrub that ran before that would rewrite the segments while
+  the document is still in them.
+- After the answer, whenever anything is left recorded, the server has one
+  thread per database do the work. While work is left (a reader kept the
+  write-ahead log, another process held the index writer, the index is being
+  rebuilt) it tries again by itself, after a quarter of a second at first and
+  then twice as long each time, up to once a minute, until nothing is
+  recorded or the server stops. This also holds for a request that was
+  answered 401 or stopped at a busy database.
+- If the server is killed in between, the records stay, and the next push of
+  any device, the next `rein hub upload forget` or `rein hub device purge`,
+  and the next server start do the work. A start that cannot finish it hands
+  it to the same thread.
+- After `rein hub server disable --purge` the database is no hub: no device
+  pushes to it and no upload is left to remove. What that command left
+  recorded is finished by the next server start on the database, or by
+  running the command again.
+
+Until a record is gone a removed memory can still be found by a search of the
+side indexes, and its text is still in their files. `rein hub server status`
+shows what is recorded (`pending` in its JSON), `rein doctor` warns about it
+in `hub_server`, and a removal command that returns with something left
+prints a `Still to do:` line. A removal command run from the command line
+while a server is running does not wake that server's thread: what it left is
+done by the next push, removal command or server start.
 
 **What it does not remove.**
 
@@ -1962,13 +2074,13 @@ indexes, and its text is still in their files.
   overwritten or truncated blocks are outside rein's reach.
 - If another connection is reading the database when the scrub runs, the
   write-ahead log cannot be truncated then (the scrub waits a quarter of a
-  second for it). The scrub stays recorded and is tried again at the end of
-  every later push and removal command until the log was emptied.
+  second for it). The scrub stays recorded and is tried again as described
+  above until the log was emptied.
 - If the Tantivy index is being rebuilt, or its writer stays locked by another
   process for ten seconds, the document is not taken out and the segments are
-  not rewritten: the index is marked for a rebuild, and the text stays in its
-  files until that rebuild (at the next server start at the latest) or until
-  a later push finishes the recorded work, whichever comes first.
+  not rewritten. The records stay (the index is not marked for a rebuild for
+  a locked writer), and the text stays in the index's files until a later
+  try finishes the recorded work.
 
 ### Vectors on a hub
 
@@ -1980,11 +2092,31 @@ a hub (the `Hub vectors:` line of its output, `hub_vectors` in JSON).
 provider the hub's configuration names**: topic, summary and content, at
 server start and at `rein gc`. The default is `[embedding] provider =
 "google"`, which is used as soon as a Gemini key is configured; any other
-vendor named there gets the text instead. To keep the text on the hub
-machine, set `[embedding] provider = "none"` (or point it at a local
-OpenAI-compatible endpoint): the hub then has no vectors and its memories are
-found by full-text search only. Until
-then a new memory is found by full-text search only. The backfill writes
+vendor named there gets the text instead. To keep the memory text from
+going to an embedding provider, set `[embedding] provider = "none"` (or point
+it at a local OpenAI-compatible endpoint): the hub then has no vectors and
+its memories are found by full-text search only. Until a backfill ran, a new
+memory is found by full-text search only.
+
+`[embedding] provider = "none"` switches off the embedder and nothing else.
+With the default configuration a hub still sends, when someone recalls from
+it (`rein recall`, the `rein_recall` tool, the REST and GUI searches):
+
+- the text of the **query**, to the query-expansion provider (`[query_expansion]
+  provider = "google"` by default, used when a Gemini key is configured;
+  skipped for an exact-keyword query and when full-text search already gave a
+  strong result). Set `[query_expansion] provider = "none"`.
+- the text of the **query**, to Supermemory, when `SUPERMEMORY_CC_API_KEY` is
+  set (`[sync] supermemory_enabled = true` by default). Set it to `false`.
+
+No memory text goes out with either. Memory text is sent only by what is off
+by default (`[search] llm_reranker`, `[ars] recall_synthesis_enabled`, `[ars]
+concept_summary_enabled`, `[ars.llm_judge] enabled`) and by one operator
+command, `rein intelligent-merge-try`, which sends the text of the two
+memories it is given to the provider `[intelligent_merge]` or, by default,
+`[query_expansion]` names. The stages that rewrite memories with a model
+(consolidation, resummerize, the adaptive pipeline, the hook workers) do not
+run on a hub. The backfill writes
 vector rows and changes no memory. When an upload changes a memory's topic,
 summary or content, the old vector is dropped and the next backfill writes a
 new one.
@@ -1998,8 +2130,11 @@ an empty table would say the devices uploaded nothing; a push is answered 503
 until the database is restored; ordinary memory writes do not depend on
 these tables); a lost role setting; the marker of
 a hub table that was recreated empty; memories that no group of uploads
-stands behind; groups without their memory or without uploads; and upload
-records of a device that has no row. It fails, rather than warns, when the
+stands behind; groups without their memory or without uploads; upload
+records of a device that has no row; a revoked device that still has upload
+records (see the re-add procedure under "Network and tokens"); and index or
+scrub work that is still recorded (also on a database that was a hub until
+`rein hub server disable --purge`). It fails, rather than warns, when the
 configuration resolves to `[server].auth = "loopback_only"` or `"public"` on a
 hub (see "Network and tokens"). It adds a note when
 `[server].allowed_hosts` names no host. The check counts; `rein hub server

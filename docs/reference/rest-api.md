@@ -171,18 +171,24 @@ result and stay pending on the device.
 | Status | When |
 |---|---|
 | `401` | No token, or a malformed, unknown or revoked one: `{"error":"unauthorized"}`, the same under every auth policy and from any peer, answered before the policy's own decision. Also when the device was revoked or removed while its request was being applied; the items applied before that stay applied. |
-| `403` | The mutation marker is missing. |
+| `403` | The mutation marker is missing, or (from the server, before the route) the request's `Host` is not one the server accepts (`[server].allowed_hosts`). A rein device always sends the marker and reports a 403 as `forbidden`, not as a refused token. |
 | `413` | The body is over the REST body limit. |
 | `408` | The body did not arrive within 60 seconds. |
 | `400` | The body is not a push request, `protocol` is not 1, or `items` holds more than 16384 items. |
-| `503` | The database is not a hub, lacks a hub table, the token could not be looked up, or as many token lookups as run at once (eight) were already running. |
+| `503` | The token could not be looked up; as many token lookups as run at once (eight) were already running; the device has a push in flight, or the hub is applying as many pushes as it takes at a time (one fewer than the machine has cores, at least one); a hub table is missing. Nothing was applied. (A database that is not a hub knows no token and answers `401`; its `503` needs the role to go between the lookup and the handler.) |
 | `500` | A failure inside the server; fixed text. |
 
 Request limits: the body is capped by the REST body limit (1 MiB unless
 `REIN_REST_MAX_BODY_BYTES` says otherwise) and `items` at 16384. A rein device
-puts at most 512 KiB and at most 500 items into one request, so it meets
-neither; a body limit set below 524288 bytes would refuse a device's full
-requests.
+ends a request at 512 KiB and at 500 items, so it does not meet the second,
+and a body limit set below 524288 bytes would refuse a device's full
+requests. It sends an item that is larger than 512 KiB by itself alone, in a
+request as large as the item, and such an item can be valid and over the body
+limit: the item limits below count the bytes of the text, a control character
+takes six bytes in JSON and a quote or backslash two, and the number of
+keywords, contributors and `supersedes` is not limited. That request is
+answered `413`; the device counts the item as rejected and sends it again
+with every push.
 
 Item limits: content 256 KiB, topic and summary 64 KiB each, a keyword 256
 bytes, a contributor field 256 bytes, `origin_id` 128 bytes; `importance` and

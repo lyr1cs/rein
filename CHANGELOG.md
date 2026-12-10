@@ -9,6 +9,65 @@ The full release notes (with audit-round breakdowns and operator-visible
 schema changes) live on the [GitHub Releases page](https://github.com/lyr1cs/rein/releases).
 This file is a condensed index intended for quick scanning.
 
+## [1.6.0] — unreleased
+
+Hub sync: a device uploads its long-term memories to a hub you run yourself,
+and a rein database can be that hub. **Database schema 8, one-way**: a
+database opened by 1.6.0 is migrated on first open and can then no longer be
+opened by 1.5.x. Keep a copy from before, and **restart every rein process
+that has the database open** (the HTTP server, the GUI, every stdio `rein
+serve` an agent host started, the proxy) after installing: an older process
+left running cannot open the upgraded database.
+Config schema unchanged.
+
+### Added
+
+- **Hub sync, device side** (off until `rein hub enable --hub <url>`):
+  `rein hub enable | disable | status | push`, the token in `REIN_HUB_TOKEN`
+  (`rein keys set`), a push after `rein gc` on the command line. Long-term
+  memories are uploaded with their contributors; an edit, a replacement, a
+  deletion and a forget follow. The device keeps a queue and a record of
+  what the hub holds, sends requests of at most 512 KiB and 500 items (a
+  larger item alone), and after a request that got no answer in time sends
+  smaller ones. `rein doctor` has a `hub_sync` check.
+- **Running a hub**: `rein hub server enable | disable [--purge] | status |
+  verify`, `rein hub device add | list | revoke | purge`, `rein hub upload
+  forget`, `rein hub origin`. A hub database is dedicated to the role: its
+  memories are derived from what devices upload (one memory per text, with
+  every uploader as an origin), and ordinary writes are refused on it.
+  Devices push to `POST /api/sync/push` with a per-device token. A forget
+  removes the text from the database file, the full-text index, the
+  write-ahead log and the Tantivy segments; what it cannot remove is listed
+  in the manual. `rein doctor` has a `hub_server` check.
+- Manual: "Hub Sync" and "Running A Hub" in `docs/manual/06-operations.md`,
+  "Hub Device Tokens" in `docs/manual/07-security.md`, the route in
+  `docs/reference/rest-api.md`.
+
+### Changed
+
+- **Schema 5 to 8** (`memory_provenance`, the hub outbox tables, the hub
+  server tables, new full-text triggers). One-way, see above.
+- **A hub is not served under `[server].auth = "loopback_only"` or
+  `"public"`**: the HTTP server refuses to start on a hub database under
+  either, and `rein doctor` fails `hub_server`. Under those two policies it
+  also does not start when the database cannot be read within five seconds
+  to see whether it is a hub; start it again once no other process holds
+  the database. Databases that are no hub start as before.
+- **HTTP server timeouts**, for every rein HTTP server (MCP, REST, GUI,
+  hub): a connection without a complete request head 30 seconds after the
+  connect is closed, an idle HTTP/1 connection after 100 seconds, an HTTP/2
+  connection whose peer does not answer a ping within 30 seconds, and a
+  request body that has not arrived after 60 seconds is answered 408. A
+  reverse proxy in front needs an upstream idle timeout below 100 seconds.
+- **The HTTP server has a connection limit**, taken from the process's
+  open-file limit (`ulimit -n`) less what the process itself needs; further
+  clients wait in the listener's queue. The number is logged at start. A
+  server with many long-lived MCP streams on a low limit (256 by default
+  under launchd) may need the limit raised.
+- A connection that ends with an error is logged at DEBUG, not WARN, and
+  REST failures inside the server log their error text at DEBUG with a fixed
+  WARN line.
+
 ## [1.5.6] — 2026-12-06
 
 `rein init` asks before it writes. No schema or config change.
