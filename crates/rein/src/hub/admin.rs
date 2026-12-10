@@ -410,16 +410,10 @@ pub(crate) fn push_now_with(
 }
 
 /// Whether `rein hub push` exits with 0 for this report: the result is
-/// `busy` or `dry_run`, or it is `ok` and the push was not refused
-/// wholesale (nothing accepted while at least one item was rejected).
-/// `partial` and every result that stopped the push exit with 1.
+/// `ok`, `busy` or `dry_run`. `not_accepted`, `partial` and every result
+/// that stopped the push exit with 1.
 pub fn push_succeeded(report: &PushReport) -> bool {
-    let accepted = report.upserted + report.withdrawn + report.forgotten + report.unchanged;
-    match report.result {
-        "ok" => accepted > 0 || report.rejected == 0,
-        "busy" | "dry_run" => true,
-        _ => false,
-    }
+    matches!(report.result, "ok" | "busy" | "dry_run")
 }
 
 /// What `rein hub push` prints.
@@ -463,6 +457,10 @@ pub fn render_push(report: &PushReport) -> String {
             "the URL did not answer like a rein hub's push endpoint of this version; check the \
              hub URL"
         }
+        "not_accepted" => {
+            "the hub answered and accepted none of the items it was sent (see `rejected`, \
+             `stale` and `unanswered`); they stay pending"
+        }
         "partial" => {
             "some entries could not be read locally and were skipped (see `errors`); the rest \
              was sent"
@@ -491,7 +489,7 @@ pub fn wants_push_after_gc(store: &SqliteStore, cli_surface: bool, dry_run: bool
 
 /// The push that follows a gc run: at most [`GC_PUSH_MAX_ITEMS`] items.
 /// Returns the result word; `error` stands for a local failure. Never
-/// fails: a push that did not end `ok` is logged here as one WARN line
+/// fails: a push that did not end `ok` (`not_accepted` included) is logged here as one WARN line
 /// carrying only that word (next to whatever WARN the push itself wrote
 /// when it stopped) and left for the next one.
 pub fn push_after_gc(store: &SqliteStore, config: &ReinConfig) -> &'static str {
@@ -1437,37 +1435,17 @@ mod tests {
             "disabled",
             "wrong_database",
             "partial",
+            "not_accepted",
             "error",
         ] {
             assert!(!push_succeeded(&report_of(result)), "{result}");
         }
-        // Nothing accepted and something rejected is a failure; one
-        // accepted item of any kind makes the same report a success.
-        let all_rejected = PushReport {
+        let text = render_push(&PushReport {
             rejected: 3,
-            ..report_of("ok")
-        };
-        assert!(!push_succeeded(&all_rejected));
-        for accepted in [
-            PushReport {
-                upserted: 1,
-                ..all_rejected.clone()
-            },
-            PushReport {
-                withdrawn: 1,
-                ..all_rejected.clone()
-            },
-            PushReport {
-                forgotten: 1,
-                ..all_rejected.clone()
-            },
-            PushReport {
-                unchanged: 1,
-                ..all_rejected.clone()
-            },
-        ] {
-            assert!(push_succeeded(&accepted));
-        }
+            ..report_of("not_accepted")
+        });
+        assert!(text.starts_with("hub push: not_accepted\n"), "{text}");
+        assert!(text.contains("accepted none"), "a hint: {text}");
         let text = render_push(&PushReport {
             unanswered: 2,
             errors: 1,
@@ -1577,9 +1555,19 @@ mod tests {
             enable(&store, &with_token(), &opts(&stub.url)).unwrap();
             ltm(&store, "secret-memory-text");
             let refused = push_after_gc_with(&store, &with_token(), test_settings());
+            // A hub that answers and accepts nothing.
+            let deaf = StubServer::start_with(|_| (200, r#"{"protocol":1,"results":[]}"#.into()));
+            state::set(store.conn(), state::KEY_HUB_URL, &deaf.url).unwrap();
+            let not_accepted = push_after_gc_with(&store, &with_token(), test_settings());
+            let diagnosis = diagnose(&store, &with_token()).unwrap();
+            assert_eq!(
+                diagnosis.warnings,
+                ["the last push ended with `not_accepted`"]
+            );
             // A local failure: the outbox table is gone.
             store.conn().execute_batch("DROP TABLE hub_outbox").unwrap();
             let failed = push_after_gc_with(&store, &with_token(), test_settings());
+            assert_eq!(not_accepted, "not_accepted");
             [refused, failed]
         });
         assert_eq!(results, ["unauthorized", "error"]);
@@ -1588,7 +1576,7 @@ mod tests {
         // it stopped, and the one after gc. A push that failed locally
         // never got that far and is the one after gc alone.
         let warns: Vec<&str> = log.lines().filter(|line| line.contains(" WARN ")).collect();
-        assert_eq!(warns.len(), 3, "captured: {log}");
+        assert_eq!(warns.len(), 4, "captured: {log}");
         assert!(
             warns[0].ends_with("hub push stopped result=\"unauthorized\""),
             "{}",
@@ -1600,9 +1588,14 @@ mod tests {
             warns[1]
         );
         assert!(
-            warns[2].ends_with("hub push after gc did not complete result=\"error\""),
+            warns[2].ends_with("hub push after gc did not complete result=\"not_accepted\""),
             "{}",
             warns[2]
+        );
+        assert!(
+            warns[3].ends_with("hub push after gc did not complete result=\"error\""),
+            "{}",
+            warns[3]
         );
         let dir_name = dir.path().file_name().unwrap().to_str().unwrap();
         for secret in [

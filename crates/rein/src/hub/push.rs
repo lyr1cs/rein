@@ -70,8 +70,9 @@ pub struct PushReport {
     pub errors: usize,
     pub deferred: usize,
     pub remaining: usize,
-    /// `ok`, `partial` (ran to its end, but `errors` entries were skipped),
-    /// `unauthorized`, `unreachable`, `protocol`, `config`, `busy`,
+    /// `ok`, `not_accepted` (ran to its end and sent at least one item, and
+    /// the hub accepted none), `partial` (ran to its end, but `errors`
+    /// entries were skipped), `unauthorized`, `unreachable`, `protocol`, `config`, `busy`,
     /// `lock_error`, `disabled`, `wrong_database` or `dry_run`. A push that
     /// fails with a local error returns no report; `hub_state` then records
     /// `error`.
@@ -232,9 +233,7 @@ fn push_checked(
     let mut pusher = Pusher::new(store, &client, &bridge, max_items);
     pusher.run(page_size)?;
     let mut report = pusher.report;
-    report.result = pusher
-        .stopped
-        .unwrap_or(if report.errors > 0 { "partial" } else { "ok" });
+    report.result = outcome(pusher.stopped, pusher.sent_any, &report);
     report.remaining = outbox::pending_count(store)?;
     record(store, report.result)?;
     tracing::info!(
@@ -252,6 +251,22 @@ fn push_checked(
         "hub push finished"
     );
     Ok(report)
+}
+
+/// The result word of a push that got as far as walking the outbox: what
+/// stopped it, if anything did; otherwise `not_accepted` when it sent at
+/// least one item and the hub accepted none (no `stored`, `unchanged` or
+/// `removed` was settled); otherwise `partial` when entries were skipped
+/// locally; otherwise `ok`. A push that sent nothing is never
+/// `not_accepted`.
+fn outcome(stopped: Option<&'static str>, sent_any: bool, report: &PushReport) -> &'static str {
+    let accepted = report.upserted + report.withdrawn + report.forgotten + report.unchanged;
+    match stopped {
+        Some(result) => result,
+        None if sent_any && accepted == 0 => "not_accepted",
+        None if report.errors > 0 => "partial",
+        None => "ok",
+    }
 }
 
 fn result_of(error: PushError) -> &'static str {
@@ -426,6 +441,8 @@ struct Pusher<'a> {
     queued: usize,
     /// Whether any entry was settled, sent or not.
     settled_any: bool,
+    /// Whether any request left for the hub.
+    sent_any: bool,
     /// Set when the push must stop: the result to report.
     stopped: Option<&'static str>,
     batch: Vec<Queued>,
@@ -448,6 +465,7 @@ impl<'a> Pusher<'a> {
             max_items,
             queued: 0,
             settled_any: false,
+            sent_any: false,
             stopped: None,
             batch: Vec::new(),
             batch_bytes: 0,
@@ -601,7 +619,8 @@ impl<'a> Pusher<'a> {
         }
     }
 
-    fn send(&self, items: &[&Queued]) -> Result<PushResponse, PushError> {
+    fn send(&mut self, items: &[&Queued]) -> Result<PushResponse, PushError> {
+        self.sent_any = true;
         self.bridge
             .block_on(self.client.push_body(request_body(items)))
     }
@@ -1298,13 +1317,13 @@ mod tests {
             let id = ltm(&store, "only one");
             let seq_before = seq_of(&store, &id).unwrap();
             let report = push(&store);
-            assert_eq!(report.result, "ok", "HTTP {status}");
+            // The push ran to its end, and nothing it sent was accepted.
+            assert_eq!(report.result, "not_accepted", "HTTP {status}");
+            assert_eq!(last_result(&store).as_deref(), Some("not_accepted"));
             assert_eq!((report.rejected, report.remaining), (1, 1));
             assert_eq!(stub.requests().len(), 1);
             assert!(seq_of(&store, &id).unwrap() > seq_before);
             assert!(maybe(&store, &id));
-            // Nothing accepted and something rejected: not a success for
-            // the command line, although the push ran to its end.
             assert!(!crate::hub::admin::push_succeeded(&report), "HTTP {status}");
         }
     }
@@ -1401,7 +1420,7 @@ mod tests {
         let id = ltm(&store, "answered twice");
         let seq_before = seq_of(&store, &id).unwrap();
         let report = push(&store);
-        assert_eq!(report.result, "ok");
+        assert_eq!(report.result, "not_accepted");
         assert_eq!(
             (report.upserted, report.rejected, report.remaining),
             (0, 0, 1)
@@ -1434,7 +1453,7 @@ mod tests {
     /// Not settled, not rejected: counted as unanswered and moved to the
     /// tail.
     fn assert_left_unanswered(store: &SqliteStore, id: &str, seq_before: i64, report: &PushReport) {
-        assert_eq!(report.result, "ok");
+        assert_eq!(report.result, "not_accepted");
         assert_eq!(
             (
                 report.upserted,
@@ -1778,7 +1797,7 @@ mod tests {
         let (old, new, extra) = superseded_setup(&store);
         *fail.lock().unwrap() = true;
         let report = push(&store);
-        assert_eq!(report.result, "ok");
+        assert_eq!(report.result, "not_accepted");
         assert_eq!(
             (report.upserted, report.deferred, report.remaining),
             (0, 1, 3)
@@ -2822,11 +2841,11 @@ mod tests {
         let top = seq_of(&store, &later).unwrap();
 
         let report = push(&store);
-        assert_eq!(report.result, "ok");
+        assert_eq!(report.result, "not_accepted", "stale is not success");
+        assert_eq!(last_result(&store).as_deref(), Some("not_accepted"));
         assert_eq!(
             (report.upserted, report.forgotten, report.rejected),
-            (0, 0, 0),
-            "stale is not success"
+            (0, 0, 0)
         );
         assert_eq!((report.stale, report.remaining), (3, 3));
         let first = all_items(&stub);
@@ -2852,6 +2871,118 @@ mod tests {
         assert!(held(&store, &upserted) && held(&store, &later));
         assert_eq!(sent(&store, forgotten), None);
         assert!(outbox_ids(&store).is_empty());
+    }
+
+    // ── a push that achieved nothing ────────────────────────────────────
+
+    #[test]
+    fn a_push_in_which_nothing_was_accepted_is_not_accepted() {
+        type Handler = fn(&StubRequest) -> (u16, String);
+        let hubs: [(&str, Handler); 4] = [
+            ("an empty result list", |_| {
+                (200, r#"{"protocol":1,"results":[]}"#.to_string())
+            }),
+            ("every item rejected", |req| {
+                answer(req, |_| Some("rejected"))
+            }),
+            ("every item stale", |req| answer(req, |_| Some("stale"))),
+            ("answers for other ids only", |_| {
+                let body = json!({"protocol": 1, "results": [
+                    {"origin_id": "never-sent", "status": "stored"}]});
+                (200, body.to_string())
+            }),
+        ];
+        for (what, handler) in hubs {
+            let stub = StubServer::start_with(handler);
+            let store = hub_store(&stub.url);
+            ltm(&store, "one");
+            ltm(&store, "two");
+            let report = push(&store);
+            assert_eq!(report.result, "not_accepted", "{what}");
+            assert_eq!(report.remaining, 2, "{what}");
+            assert_eq!(
+                last_result(&store).as_deref(),
+                Some("not_accepted"),
+                "{what}"
+            );
+            assert!(!crate::hub::admin::push_succeeded(&report), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_push_with_one_accepted_item_or_with_nothing_to_send_is_ok() {
+        // One of two accepted.
+        let stub = StubServer::start_with(|req| {
+            let first = items(req)[0]["origin_id"].clone();
+            answer(req, |item| {
+                Some(if item["origin_id"] == first {
+                    "unchanged"
+                } else {
+                    "rejected"
+                })
+            })
+        });
+        let store = hub_store(&stub.url);
+        ltm(&store, "one");
+        ltm(&store, "two");
+        let report = push(&store);
+        assert_eq!((report.result, report.unchanged), ("ok", 1));
+
+        // Nothing pending, and entries that need no send: no request.
+        let stub = StubServer::start_with(|_| (200, r#"{"protocol":1,"results":[]}"#.into()));
+        let store = hub_store(&stub.url);
+        assert_eq!(push(&store).result, "ok");
+        stm(&store, "short term, never sent");
+        assert_eq!(push(&store).result, "ok");
+        assert!(stub.requests().is_empty());
+        assert_eq!(last_result(&store).as_deref(), Some("ok"));
+    }
+
+    /// Every queued item is dropped by the last look: nothing was sent, so
+    /// there is nothing the hub did not accept.
+    #[test]
+    fn a_push_whose_items_were_all_dropped_before_sending_is_ok() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "deleted before it left");
+        let sent_any = with_pusher(&store, |pusher| {
+            queue_everything(pusher);
+            store.delete(&id).unwrap();
+            pusher.flush().unwrap();
+            pusher.sent_any
+        });
+        assert!(!sent_any);
+        assert!(stub.requests().is_empty());
+        assert_eq!(outcome(None, false, &PushReport::new("ok")), "ok");
+    }
+
+    #[test]
+    fn the_result_word_follows_what_stopped_the_push_then_what_was_accepted() {
+        let nothing = PushReport::new("ok");
+        let accepted = PushReport {
+            withdrawn: 1,
+            ..PushReport::new("ok")
+        };
+        let skipped = PushReport {
+            errors: 1,
+            ..PushReport::new("ok")
+        };
+        assert_eq!(outcome(None, false, &nothing), "ok");
+        assert_eq!(outcome(None, true, &nothing), "not_accepted");
+        assert_eq!(outcome(None, true, &accepted), "ok");
+        // What stopped the push says more than that nothing was accepted.
+        assert_eq!(
+            outcome(Some("unauthorized"), true, &nothing),
+            "unauthorized"
+        );
+        // Nothing accepted outweighs entries skipped locally.
+        assert_eq!(outcome(None, true, &skipped), "not_accepted");
+        assert_eq!(outcome(None, false, &skipped), "partial");
+        let both = PushReport {
+            errors: 1,
+            ..accepted.clone()
+        };
+        assert_eq!(outcome(None, true, &both), "partial");
     }
 
     // ── a wrong endpoint, unanswered rows, local errors ─────────────────
@@ -2943,7 +3074,7 @@ mod tests {
         let first = push_limited(&store, 1);
         assert_eq!(
             (first.result, first.upserted, first.unanswered),
-            ("ok", 0, 1)
+            ("not_accepted", 0, 1)
         );
         assert_eq!(
             outbox_ids(&store),

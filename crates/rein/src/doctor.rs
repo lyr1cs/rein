@@ -4309,6 +4309,19 @@ mod tests {
         assert!(failed
             .message
             .contains("the last push ended with `unreachable`"));
+
+        let not_accepted = hub_check(
+            |store| {
+                hub_enable(store, "https://hub.example", false);
+                hub_set(store, "last_push_at", &chrono::Utc::now().to_rfc3339());
+                hub_set(store, "last_push_result", "not_accepted");
+            },
+            true,
+        );
+        assert_eq!(not_accepted.status, CheckStatus::Warn);
+        assert!(not_accepted
+            .message
+            .contains("the last push ended with `not_accepted`"));
     }
 
     fn temp_config(tempdir: &tempfile::TempDir) -> ReinConfig {

@@ -527,8 +527,7 @@ pub fn handle_hub_status(
 
 /// Prints the report. A push that did not succeed
 /// (`rein::hub::admin::push_succeeded`: any result but `ok`, `busy` or
-/// `dry_run`, and an `ok` in which nothing was accepted while something was
-/// rejected) is returned as an error, which makes the process exit with 1.
+/// `dry_run`) is returned as an error, which makes the process exit with 1.
 pub fn handle_hub_push(
     store: &store::SqliteStore,
     config: &ReinConfig,
@@ -538,8 +537,8 @@ pub fn handle_hub_push(
     let report = rein::hub::admin::push_now(store, config, dry_run, limit)?;
     print!("{}", rein::hub::admin::render_push(&report));
     if !rein::hub::admin::push_succeeded(&report) {
-        if report.result == "ok" {
-            anyhow::bail!("hub push: the hub accepted nothing and rejected what it was sent");
+        if report.result == "not_accepted" {
+            anyhow::bail!("hub push: the hub accepted none of the items it was sent");
         }
         anyhow::bail!("hub push did not complete: {}", report.result);
     }
