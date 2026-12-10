@@ -3051,3 +3051,58 @@ fn a_removal_recorded_while_the_background_settle_runs_is_not_stranded() {
     assert_eq!(settle_threads(&store), 1);
     assert_eq!(tantivy_term_frequency(&dir, "quagga"), 0);
 }
+
+/// An operator's removal that could not finish its index work says so
+/// after its report, with a count and no id; one that finished says
+/// nothing more.
+#[test]
+fn an_operator_removal_says_what_it_left_recorded() {
+    use crate::hub::server::operate;
+    use crate::store::sqlite::FAIL_TANTIVY_BATCH;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(
+        &store,
+        A,
+        vec![
+            upsert("a1", 1, "the okapi fact"),
+            upsert("a2", 2, "the quagga fact"),
+        ],
+    );
+    let id = rows(
+        &store,
+        "SELECT g.memory_id FROM hub_groups g JOIN hub_uploads u USING (group_key)
+          WHERE u.origin_id = 'a1'",
+    )
+    .remove(0);
+    FAIL_TANTIVY_BATCH.with(|fail| fail.set(true));
+    operate::forget_upload(&store, &config(), "name-0", "a1").unwrap();
+    FAIL_TANTIVY_BATCH.with(|fail| fail.set(false));
+    let said = operate::render_left_after(&store);
+    assert!(said.starts_with("Still to do:"), "{said}");
+    assert!(said.contains("1 memory"), "{said}");
+    assert!(said.contains("scrub"), "{said}");
+    assert!(said.contains("rein hub server status"), "{said}");
+    assert!(!said.contains(&id), "{said}");
+
+    operate::forget_upload(&store, &config(), "name-0", "a2").unwrap();
+    assert_eq!(operate::render_left_after(&store), "");
+}
+
+#[test]
+fn what_is_left_is_rendered_by_what_it_is() {
+    assert_eq!(render_left(&Settled::default()), "");
+    let unread = render_left(&Settled {
+        unread: true,
+        ..Settled::default()
+    });
+    assert!(unread.contains("could not be read"), "{unread}");
+    let scrub = render_left(&Settled {
+        scrub_pending: true,
+        ..Settled::default()
+    });
+    assert!(
+        scrub.contains("scrub") && !scrub.contains("memor"),
+        "{scrub}"
+    );
+}

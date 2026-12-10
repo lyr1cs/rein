@@ -405,6 +405,13 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
     Ok(purged)
 }
 
+/// What a removal command prints after its report when index or scrub
+/// work is still recorded once it has returned ([`ingest::render_left`]);
+/// nothing when all of it was done.
+pub fn render_left_after(store: &SqliteStore) -> String {
+    ingest::render_left(&ingest::pending(store.conn()))
+}
+
 /// What `rein hub upload forget` prints.
 pub fn render_forgotten(outcome: ForgetOutcome) -> String {
     if outcome.already {

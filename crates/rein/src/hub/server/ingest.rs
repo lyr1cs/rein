@@ -220,7 +220,7 @@ fn with_a_short_wait<T>(conn: &Connection, body: impl FnOnce() -> T) -> T {
 
 /// What is recorded as still to do for the side indexes and the scrub:
 /// what [`settle`] left undone, and what [`pending`] reads.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Settled {
     /// Memories whose side indexes are still to be brought up to date.
     pub reindex_pending: usize,
@@ -348,6 +348,44 @@ pub fn pending(conn: &Connection) -> Settled {
             unread: true,
         }
     })
+}
+
+/// What an operator command and `rein hub server status` print about work
+/// that is recorded as still to do; nothing when there is none.
+pub fn render_left(left: &Settled) -> String {
+    match left_in_words(left) {
+        Some(what) => format!(
+            "Still to do: {what}. It stays recorded in the database and is finished by the \
+             next push of a device, the next `rein hub upload forget` or `rein hub device \
+             purge`, or the next start of the server, whichever comes first. `rein hub server \
+             status` shows it.\n"
+        ),
+        None => String::new(),
+    }
+}
+
+/// What `left` holds, as a clause; `None` when it holds nothing. Counts
+/// only.
+pub(super) fn left_in_words(left: &Settled) -> Option<String> {
+    let mut what = Vec::new();
+    match left.reindex_pending {
+        0 => {}
+        1 => what.push("the search indexes are not up to date for 1 memory".to_string()),
+        n => what.push(format!(
+            "the search indexes are not up to date for {n} memories"
+        )),
+    }
+    if left.scrub_pending {
+        what.push(
+            "the scrub after a removal has not finished (the write-ahead log or the files of \
+             the full-text index may still hold removed text)"
+                .to_string(),
+        );
+    }
+    if left.unread {
+        what.push("the records of pending index and scrub work could not be read".to_string());
+    }
+    (!what.is_empty()).then(|| what.join("; "))
 }
 
 /// Removes a record [`settle`] acted on, unless it was written again.

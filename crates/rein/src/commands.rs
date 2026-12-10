@@ -558,6 +558,9 @@ pub fn handle_hub_server_disable(store: &store::SqliteStore, purge: bool) -> any
         Err(error) => anyhow::bail!(rein::hub::server::render_failure("server disable", &error)),
     };
     print!("{}", outcome.render());
+    if purge {
+        print!("{}", rein::hub::server::operate::render_left_after(store));
+    }
     Ok(())
 }
 
@@ -663,6 +666,7 @@ pub fn handle_hub_device_purge(
         Err(error) => anyhow::bail!(operate::render_failure("device purge", &error)),
     };
     print!("{}", operate::render_purged(outcome));
+    print!("{}", operate::render_left_after(store));
     Ok(())
 }
 
@@ -678,6 +682,7 @@ pub fn handle_hub_upload_forget(
         Err(error) => anyhow::bail!(operate::render_failure("upload forget", &error)),
     };
     print!("{}", operate::render_forgotten(outcome));
+    print!("{}", operate::render_left_after(store));
     Ok(())
 }
 

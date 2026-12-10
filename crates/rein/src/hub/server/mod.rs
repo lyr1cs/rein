@@ -428,6 +428,9 @@ pub struct ServerStatus {
     pub groups: usize,
     /// Hub server tables this database does not have.
     pub missing_tables: Vec<&'static str>,
+    /// Index and scrub work that is recorded as still to do
+    /// ([`ingest::pending`]).
+    pub pending: ingest::Settled,
 }
 
 /// What `rein hub server status` reports. Reads only; a missing hub server
@@ -463,6 +466,7 @@ pub fn status(store: &SqliteStore) -> ReinResult<ServerStatus> {
         )?,
         groups: count("hub_groups", "SELECT COUNT(*) FROM hub_groups")?,
         missing_tables,
+        pending: ingest::pending(conn),
     })
 }
 
@@ -493,12 +497,14 @@ impl ServerStatus {
             out.push_str(&format!("Derived groups: {}.\n", self.groups));
         }
         if !self.missing_tables.is_empty() {
+            out.push_str(&ingest::render_left(&self.pending));
             out.push_str(&format!(
                 "Missing hub server tables: {}. rein does not recreate them; restore the \
                  database from a backup.\n",
                 self.missing_tables.join(", ")
             ));
         }
+        out.push_str(&ingest::render_left(&self.pending));
         out
     }
 }
@@ -618,8 +624,10 @@ pub struct ServerDiagnosis {
 /// it); on a hub, a lost role ([`ROLE_LOST`]), the marker of a recreated
 /// hub table ([`TABLES_RECREATED_ON_HUB`]), memories no group stands
 /// behind, groups whose memory row is gone or that no held upload belongs
-/// to, held uploads without a group row, and upload records of a device
-/// that has no row. Hint: [`ALLOWED_HOSTS_EMPTY`].
+/// to, held uploads without a group row, upload records of a device that
+/// has no row, and revoked devices that still have upload records; on any
+/// database, index or scrub work that is still recorded
+/// ([`ingest::pending`]). Hint: [`ALLOWED_HOSTS_EMPTY`].
 pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDiagnosis> {
     let status = status(store)?;
     let conn = store.conn();
@@ -647,6 +655,14 @@ pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDi
              table would say the devices uploaded nothing); {on_a_hub}ordinary memory writes do \
              not depend on it",
             named.join(", ")
+        ));
+    }
+    // Also on a database that is no hub any more: `disable --purge` can
+    // leave it.
+    if let Some(what) = ingest::left_in_words(&status.pending) {
+        warnings.push(format!(
+            "{what}: the next push, `rein hub upload forget`, `rein hub device purge` or \
+             server start finishes it"
         ));
     }
     if !status.is_hub {
@@ -702,6 +718,24 @@ pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDi
             warnings.push(format!(
                 "{groups} groups of uploads without the memory they derive to, or without \
                  uploads (`rein hub server verify`)"
+            ));
+        }
+        let revoked_with_uploads = count(
+            "SELECT COUNT(*) FROM hub_devices d
+              WHERE d.revoked_at IS NOT NULL
+                AND EXISTS (SELECT 1 FROM hub_uploads u WHERE u.device_id = d.device_id)",
+        )?;
+        if revoked_with_uploads > 0 {
+            let devices = if revoked_with_uploads == 1 {
+                "1 revoked device still has".to_string()
+            } else {
+                format!("{revoked_with_uploads} revoked devices still have")
+            };
+            warnings.push(format!(
+                "{devices} upload records: they stay behind their memories, and no forget or \
+                 edit reaches them, also not from the same machine added again under a new \
+                 name, until `rein hub device purge <name>` (`rein hub device list` shows the \
+                 revoked ones)"
             ));
         }
         let orphans = count(
@@ -1156,6 +1190,7 @@ mod tests {
                 uploads_removed: 2,
                 groups: 1,
                 missing_tables: vec![],
+                pending: ingest::Settled::default(),
             }
         );
         let text = got.render();
@@ -1314,6 +1349,68 @@ mod tests {
         );
         config.server.allowed_hosts = Some(vec!["hub.example".to_string()]);
         assert!(diagnose(&hub.store, &config).unwrap().hints.is_empty());
+    }
+
+    /// Index and scrub work that is still recorded shows in the status,
+    /// in its text and JSON, and as a warning of the diagnosis; also on a
+    /// database that is no hub any more.
+    #[test]
+    fn recorded_index_and_scrub_work_shows_in_status_and_diagnosis() {
+        let hub = with_uploads();
+        let conn = hub.store.conn();
+        assert!(status(&hub.store).unwrap().pending.is_done());
+        assert!(!status(&hub.store).unwrap().render().contains("Still to do"));
+        state::set(conn, "reindex:m1", "t:0").unwrap();
+        state::set(conn, "reindex:m2", "t:1").unwrap();
+        state::set(conn, ingest::KEY_SCRUB_PENDING, "t").unwrap();
+        let got = status(&hub.store).unwrap();
+        assert_eq!(
+            got.pending,
+            ingest::Settled {
+                reindex_pending: 2,
+                scrub_pending: true,
+                unread: false,
+            }
+        );
+        let text = got.render();
+        assert!(text.contains("Still to do"), "{text}");
+        assert!(text.contains("2 memories"), "{text}");
+        assert!(text.contains("scrub"), "{text}");
+        let json = serde_json::to_value(&got).unwrap();
+        assert_eq!(json["pending"]["reindex_pending"], 2);
+        assert_eq!(json["pending"]["scrub_pending"], true);
+        let warnings = diagnose(&hub.store, &hub.config).unwrap().warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("2 memories"), "{warnings:?}");
+        assert!(warnings[0].contains("scrub"), "{warnings:?}");
+
+        let ordinary = store();
+        state::set(ordinary.conn(), ingest::KEY_SCRUB_PENDING, "t").unwrap();
+        let got = diagnose(&ordinary, &ReinConfig::default()).unwrap();
+        assert!(!got.status.is_hub);
+        assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
+        assert!(got.status.render().contains("Still to do"));
+    }
+
+    /// A revoked device whose uploads are still there is a warning until
+    /// it is purged: a count, no name.
+    #[test]
+    fn diagnose_warns_about_a_revoked_device_that_still_has_uploads() {
+        let hub = with_uploads();
+        let warnings = || diagnose(&hub.store, &hub.config).unwrap().warnings;
+        assert!(warnings().is_empty());
+        devices::revoke(&hub.store, "laptop").unwrap();
+        let found = warnings();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("1 revoked device"), "{found:?}");
+        assert!(found[0].contains("rein hub device purge"), "{found:?}");
+        assert!(!found[0].contains("laptop"), "{found:?}");
+        operate::purge_device(&hub.store, &hub.config, "laptop").unwrap();
+        assert!(warnings().is_empty(), "{:?}", warnings());
+        // A revoked device that never uploaded is none.
+        devices::revoke(&hub.store, "desk").unwrap();
+        operate::purge_device(&hub.store, &hub.config, "desk").unwrap();
+        assert!(warnings().is_empty(), "{:?}", warnings());
     }
 
     #[test]

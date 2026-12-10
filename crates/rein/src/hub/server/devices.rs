@@ -325,8 +325,12 @@ pub fn render_revoked(outcome: RevokeOutcome) -> String {
     if outcome.already {
         "The device was already revoked. Nothing was changed.\n".to_string()
     } else {
-        "The device is revoked: its token is refused from the next request on. What it \
-         uploaded stays until `rein hub device purge` removes it.\n"
+        "The device is revoked: its token is refused from the next request on.\n\
+         What it uploaded stays, and stays behind its memories: no forget or edit reaches \
+         those uploads any more, also not from the same machine once it is added again under \
+         a new name.\n\
+         Next: `rein hub device purge <name>` removes them. Leave it out only if the hub is \
+         to keep what this device uploaded.\n"
             .to_string()
     }
 }
@@ -911,6 +915,12 @@ mod tests {
         assert!(json[0].get("token_hash").is_none());
 
         assert!(render_revoked(RevokeOutcome { already: false }).contains("revoked"));
+        let revoked = render_revoked(RevokeOutcome { already: false });
+        assert!(
+            revoked.contains("Next: `rein hub device purge"),
+            "the purge is named as the next step: {revoked}"
+        );
+        assert!(revoked.contains("forget"), "{revoked}");
         assert!(render_revoked(RevokeOutcome { already: true }).contains("already"));
     }
 
