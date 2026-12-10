@@ -350,6 +350,27 @@ enum HubAction {
         #[command(subcommand)]
         action: HubServerAction,
     },
+    /// On a hub: the devices that may push to it, and their tokens
+    Device {
+        #[command(subcommand)]
+        action: HubDeviceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubDeviceAction {
+    /// Add a device and print its token, once
+    Add {
+        /// 1 to 32 characters out of a-z, 0-9 and `-`; never used twice
+        name: String,
+    },
+    /// List the devices, revoked ones included
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refuse a device's token from the next request on; what it uploaded stays
+    Revoke { name: String },
 }
 
 #[derive(Subcommand)]
@@ -685,6 +706,17 @@ async fn main() -> anyhow::Result<()> {
                         commands::handle_hub_server_status(&store, json)?
                     }
                 },
+                HubAction::Device { action } => match action {
+                    HubDeviceAction::Add { name } => {
+                        commands::handle_hub_device_add(&store, &name)?
+                    }
+                    HubDeviceAction::List { json } => {
+                        commands::handle_hub_device_list(&store, json)?
+                    }
+                    HubDeviceAction::Revoke { name } => {
+                        commands::handle_hub_device_revoke(&store, &name)?
+                    }
+                },
             }
         }
         Some(Commands::Gui { action }) => match action {
@@ -860,6 +892,30 @@ mod tests {
             HubServerAction::Status { json: true }
         ));
         assert!(Cli::try_parse_from(["rein", "hub", "server"]).is_err());
+        let device = |args: &[&str]| match parse(args) {
+            HubAction::Device { action } => action,
+            _ => panic!("{args:?} did not parse as a hub device command"),
+        };
+        assert!(matches!(
+            device(&["rein", "hub", "device", "add", "laptop"]),
+            HubDeviceAction::Add { name } if name == "laptop"
+        ));
+        assert!(matches!(
+            device(&["rein", "hub", "device", "list"]),
+            HubDeviceAction::List { json: false }
+        ));
+        assert!(matches!(
+            device(&["rein", "hub", "device", "list", "--json"]),
+            HubDeviceAction::List { json: true }
+        ));
+        assert!(matches!(
+            device(&["rein", "hub", "device", "revoke", "laptop"]),
+            HubDeviceAction::Revoke { name } if name == "laptop"
+        ));
+        assert!(Cli::try_parse_from(["rein", "hub", "device"]).is_err());
+        assert!(Cli::try_parse_from(["rein", "hub", "device", "add"]).is_err());
+        assert!(Cli::try_parse_from(["rein", "hub", "device", "revoke"]).is_err());
+        assert!(Cli::try_parse_from(["rein", "hub", "device", "add", "a", "b"]).is_err());
         assert!(Cli::try_parse_from(["rein", "hub", "server", "enable", "--purge"]).is_err());
         // The hub URL is required, and `rein sync` stays what it was.
         assert!(Cli::try_parse_from(["rein", "hub", "enable"]).is_err());

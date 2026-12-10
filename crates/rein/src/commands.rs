@@ -573,6 +573,44 @@ pub fn handle_hub_server_status(store: &store::SqliteStore, json: bool) -> anyho
     Ok(())
 }
 
+// The `rein hub device` handlers: what they do and every line of text is
+// in `rein::hub::server::devices`. `add` is the one place a device token is
+// printed; it is not stored and cannot be printed again.
+
+pub fn handle_hub_device_add(store: &store::SqliteStore, name: &str) -> anyhow::Result<()> {
+    use rein::hub::server::devices;
+    let added = match devices::add(store, name) {
+        Ok(added) => added,
+        Err(error) => anyhow::bail!(devices::render_failure("device add", &error)),
+    };
+    print!("{}", devices::render_added(&added));
+    Ok(())
+}
+
+pub fn handle_hub_device_list(store: &store::SqliteStore, json: bool) -> anyhow::Result<()> {
+    use rein::hub::server::devices;
+    let listed = match devices::list(store) {
+        Ok(listed) => listed,
+        Err(error) => anyhow::bail!(devices::render_failure("device list", &error)),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&listed)?);
+    } else {
+        print!("{}", devices::render_list(&listed));
+    }
+    Ok(())
+}
+
+pub fn handle_hub_device_revoke(store: &store::SqliteStore, name: &str) -> anyhow::Result<()> {
+    use rein::hub::server::devices;
+    let outcome = match devices::revoke(store, name) {
+        Ok(outcome) => outcome,
+        Err(error) => anyhow::bail!(devices::render_failure("device revoke", &error)),
+    };
+    print!("{}", devices::render_revoked(outcome));
+    Ok(())
+}
+
 /// Prints the report. A push that did not succeed
 /// (`rein::hub::admin::push_succeeded`: any result but `ok`, `busy` or
 /// `dry_run`) is returned as an error, which makes the process exit with 1.

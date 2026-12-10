@@ -22,6 +22,7 @@
 //! writes them.
 
 pub mod derive;
+pub mod devices;
 #[cfg(test)]
 mod guard_tests;
 pub mod ingest;
