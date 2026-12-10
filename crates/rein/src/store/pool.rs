@@ -498,6 +498,9 @@ fn return_conn(pool: &Arc<PoolInner>, conn: Connection) {
 /// - `foreign_keys = ON` — enforce FK constraints (off by default in
 ///   SQLite for backwards compat).
 ///
+/// On a hub database a fifth is set, `secure_delete = ON`
+/// ([`overwrite_deleted_text_on_a_hub`]).
+///
 /// Idempotent: safe to call on a conn that already has these set.
 /// In-memory DBs (`:memory:`) accept all four pragmas; WAL is a no-op
 /// for them but won't error.
@@ -514,7 +517,38 @@ pub(crate) fn apply_rein_pragmas(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
          PRAGMA foreign_keys=ON;",
-    )
+    )?;
+    overwrite_deleted_text_on_a_hub(conn);
+    Ok(())
+}
+
+/// On a hub database (`hub::server::is_hub`), and on no other:
+/// `PRAGMA secure_delete = ON`, so that this connection overwrites with
+/// zeros what it frees.
+///
+/// Every connection needs it, not only the one that applies a forget. A
+/// forget can only overwrite the copy of the text that is current when it
+/// runs. `rein gc`, a recall that counts an access and the vector backfill
+/// rewrite rows of `memories` too, and a row that changes size is written
+/// anew: its old cell and overflow pages are freed by that connection, text
+/// included, long before anything is forgotten.
+///
+/// The setting is per connection and is not stored in the file. A database
+/// that is asked before it has its tables, or cannot be read, is taken for
+/// no hub; the hub's ingest sets the pragma again for its own connection
+/// (`hub::server::ingest`).
+fn overwrite_deleted_text_on_a_hub(conn: &Connection) {
+    if !crate::hub::server::ingest::scrub_is_on() {
+        return;
+    }
+    if !crate::hub::server::is_hub(conn).unwrap_or(false) {
+        return;
+    }
+    // The pragma answers with the value it now has.
+    if let Err(error) = conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(())) {
+        tracing::debug!(error = %error, "secure delete could not be switched on");
+        tracing::warn!("a hub connection could not be set to overwrite deleted text");
+    }
 }
 
 /// Open a single connection with rein's standard pragmas. Exposed for

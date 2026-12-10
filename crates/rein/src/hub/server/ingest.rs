@@ -127,12 +127,12 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn scrub_is_on() -> bool {
+pub(crate) fn scrub_is_on() -> bool {
     !SCRUB_OFF.with(|off| off.get())
 }
 
 #[cfg(not(test))]
-fn scrub_is_on() -> bool {
+pub(crate) fn scrub_is_on() -> bool {
     true
 }
 
@@ -143,7 +143,10 @@ fn scrub_is_on() -> bool {
 ///
 /// - `PRAGMA secure_delete = ON` (per connection): SQLite overwrites with
 ///   zeros what a delete or an update frees, in table pages, overflow
-///   pages and pages that go to the freelist.
+///   pages and pages that go to the freelist. Every connection opened on
+///   a hub has it already (`store::pool::apply_rein_pragmas`); it is set
+///   here again for the one that was opened before the database became a
+///   hub or while it could not be read.
 /// - FTS5 `secure-delete` (stored in the database, set once): a delete
 ///   takes the row's entries out of the full-text index instead of adding
 ///   a marker next to them, where they would stay until segments merge.

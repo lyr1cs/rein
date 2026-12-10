@@ -15,6 +15,7 @@ use crate::hub::protocol::{
     PushItem, PushRequest, PushResult, PushStatus, WireContributor, HUB_PROTOCOL_VERSION,
 };
 use crate::store::SqliteStore;
+use crate::types::traits::MemoryStore;
 use rusqlite::types::ValueRef;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -423,6 +424,10 @@ enum History {
     EditThenForget,
     /// Upload, withdraw, then forget.
     WithdrawThenForget,
+    /// Upload; another connection, one that receives nothing, rewrites the
+    /// memory's row (what `rein gc`, a recall's access count and the vector
+    /// backfill do on a hub); then forget.
+    TouchedThenForget,
 }
 
 /// Plays `history` for device A's one upload and returns where the markers
@@ -479,8 +484,19 @@ fn run(history: History, with_vectors: bool, measures: bool) -> Found {
         .filter(|id| !kept.contains(id))
         .collect();
     assert_eq!(memory_ids.len(), 1);
+    let vector_rows = |hub: &Hub| -> i64 {
+        hub.store()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM vec_memories WHERE id = ?1",
+                rusqlite::params![memory_ids[0]],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
     if with_vectors {
         hub.give_vector(&memory_ids[0], &VECTOR);
+        assert_eq!(vector_rows(&hub), 1);
     }
     // The markers are there to be found: the sweeps are not blind.
     {
@@ -521,6 +537,22 @@ fn run(history: History, with_vectors: bool, measures: bool) -> Found {
                 .collect();
             all_memory_ids.extend(memory_ids.clone());
         }
+        History::TouchedThenForget => {
+            // A row that grows is written anew, and its old cell and
+            // overflow pages are freed by this connection.
+            let store = hub.store();
+            let touched = store
+                .conn()
+                .execute(
+                    "UPDATE memories SET access_count = 70000, strength = 0.25,
+                            last_accessed = '2020-01-01T00:00:00+00:00'",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(touched, BYSTANDERS + 1);
+            let (decayed, pruned, _) = crate::ops::run_gc(&store, 0.0, false).unwrap();
+            assert_eq!((decayed as usize, pruned), (BYSTANDERS + 1, 0));
+        }
         History::WithdrawThenForget => {
             rev += 1;
             let withdraw = PushItem::Withdraw {
@@ -545,6 +577,7 @@ fn run(history: History, with_vectors: bool, measures: bool) -> Found {
 
     let mut found = Found::new();
     sweep_files(hub.dir.path(), "file", &needles, &mut found);
+    assert_eq!(vector_rows(&hub), 0, "the vector row is gone");
     let store = hub.store();
     let conn = store.conn();
     assert_eq!(hub.memory_ids(), kept, "the other uploads' memories stay");
@@ -608,11 +641,12 @@ fn render(found: &Found) -> String {
     out
 }
 
-const HISTORIES: [(History, bool); 4] = [
+const HISTORIES: [(History, bool); 5] = [
     (History::Forget, false),
     (History::Forget, true),
     (History::EditThenForget, true),
     (History::WithdrawThenForget, true),
+    (History::TouchedThenForget, true),
 ];
 
 fn places(found: &Found) -> Vec<(&str, Vec<&'static str>)> {
@@ -710,6 +744,74 @@ fn without_the_measures_a_forget_leaves_the_text_in_the_files() {
             assert!(!found.contains_key(place), "{history:?} {place}");
         }
     }
+}
+
+/// The two settings that make deletes overwrite are on for a hub and for
+/// nothing else: `secure_delete` on every connection opened on a hub
+/// database, whoever opens it, and FTS5 `secure-delete` from the hub's
+/// first request on.
+#[test]
+fn every_connection_on_a_hub_overwrites_what_it_deletes_and_no_other_database_does() {
+    let secure = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .unwrap()
+    };
+    let fts_secure = |conn: &rusqlite::Connection| -> Option<i64> {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT v FROM memories_fts_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+    };
+    let hub = hub();
+    let path = hub.dir.path().join("hub.db");
+    assert_eq!(secure(hub.store().conn()), 1, "a store");
+    let pooled = crate::store::pool::open_conn(&path).unwrap();
+    assert_eq!(secure(&pooled), 1, "a pool connection");
+    assert_eq!(fts_secure(&pooled), None, "nothing was received yet");
+    hub.receive(&hub.a, vec![upsert("a-1", 1, "a fact".into(), false)]);
+    assert_eq!(fts_secure(&pooled), Some(1));
+
+    // A database that is no hub: a device's, or any other.
+    let dir = tempfile::TempDir::new().unwrap();
+    let plain_path = dir.path().join("memories.db");
+    let plain = SqliteStore::new(&plain_path, "test-model", DIMS).unwrap();
+    plain
+        .store(crate::hub::tests::memory(
+            "notes",
+            "a fact",
+            crate::types::MemoryLayer::LTM,
+        ))
+        .unwrap();
+    assert_eq!(secure(plain.conn()), 0);
+    assert_eq!(
+        secure(&crate::store::pool::open_conn(&plain_path).unwrap()),
+        0
+    );
+    assert_eq!(fts_secure(plain.conn()), None);
+    // It becomes a hub: connections opened from then on have it.
+    drop(plain);
+    let dir = tempfile::TempDir::new().unwrap();
+    let becoming = dir.path().join("hub.db");
+    let store = SqliteStore::new(&becoming, "test-model", DIMS).unwrap();
+    assert_eq!(secure(store.conn()), 0);
+    crate::hub::state::set(
+        store.conn(),
+        crate::hub::state::KEY_ROLE,
+        super::ROLE_SERVER,
+    )
+    .unwrap();
+    assert_eq!(
+        secure(
+            SqliteStore::new(&becoming, "test-model", DIMS)
+                .unwrap()
+                .conn()
+        ),
+        1
+    );
 }
 
 fn same_text_from_b(origin_id: &str, rev: u64) -> PushItem {
@@ -885,9 +987,13 @@ fn the_embed_cache_keeps_a_vector_under_a_text_hash_and_holds_no_text() {
 /// Measured on 2026-12-10, unoptimized build: a forget without the
 /// measures 30-40 ms, with them 3.1 s, of which the checkpoint is 2-6 ms
 /// and the rest the rewrite of one Tantivy segment of about 3 500
-/// documents. FTS5 `optimize` 88 ms (not used: `secure-delete` costs
-/// nothing that shows, an edit of 500 uploads takes 7.6 s with it and
-/// without it).
+/// documents. FTS5 `optimize` after each forget would be 88 ms here and
+/// grows with the index; it is not used. What is used instead costs on
+/// every write, not on a forget: `secure_delete` and FTS5 `secure-delete`
+/// together add nothing that shows to a first upload of 500 items (1.53 s
+/// either way) and about 12 % to an edit of all 500 (1.75 s without,
+/// 1.95 s with; `a_request_of_500_items…` run alone, the measures forced
+/// off and on).
 ///
 /// Ignored in the ordinary run: it keeps the disk and every core busy for
 /// most of a minute, which the timing tests that run next to it feel. Run
