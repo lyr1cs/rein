@@ -3147,6 +3147,28 @@ impl SqliteStore {
         });
     }
 
+    /// Takes what deleted documents left behind out of the Tantivy index
+    /// (`TantivyFts::purge_deleted`), after a forget. Never fails the
+    /// caller: while a rebuild runs, or when the purge fails, the index is
+    /// marked dirty and the rebuild writes a new one from the database,
+    /// which no longer holds the text.
+    pub(crate) fn purge_tantivy_deletes(&self) {
+        if matches!(
+            crate::search::warmup::tantivy_rebuild_state(&self.db_path),
+            crate::search::warmup::TantivyRebuildState::Running
+        ) {
+            self.mark_tantivy_dirty();
+            return;
+        }
+        self.with_tantivy(|t| {
+            if let Err(error) = t.purge_deleted() {
+                tracing::debug!(error = %error, "tantivy purge of deleted documents failed");
+                tracing::warn!("tantivy purge of deleted documents failed; index marked dirty");
+                self.mark_tantivy_dirty();
+            }
+        });
+    }
+
     /// [`Self::remove_from_hnsw`] for several ids under one lock: the index
     /// is opened and saved once. Does nothing for an empty list.
     pub(super) fn remove_many_from_hnsw(&self, ids: &[&str]) {

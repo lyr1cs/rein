@@ -26,6 +26,8 @@ pub mod devices;
 #[cfg(test)]
 mod guard_tests;
 pub mod ingest;
+#[cfg(test)]
+mod scrub_tests;
 
 use crate::config::ReinConfig;
 use crate::hub::{outbox, state};

@@ -1430,8 +1430,10 @@ fn a_request_of_500_items_is_answered_well_inside_the_device_timeout() {
             .results
             .iter()
             .all(|result| result.status == PushStatus::Stored));
+        // About 2 s alone; 9 s when the whole suite runs next to it, and
+        // more with the scrub tests' index merges among them.
         assert!(
-            took < std::time::Duration::from_secs(10),
+            took < std::time::Duration::from_secs(20),
             "{tail}: {took:?}"
         );
     }

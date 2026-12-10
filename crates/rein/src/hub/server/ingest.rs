@@ -109,7 +109,115 @@ pub fn receive(
 ) -> ReinResult<PushResponse> {
     let outcome = apply_request(store, config, device_id, request)?;
     refresh_indexes(store, &outcome.changed);
+    if request
+        .items
+        .iter()
+        .any(|item| matches!(item, PushItem::Forget { .. }))
+    {
+        scrub_after_forget(store);
+    }
     Ok(outcome.response)
+}
+
+#[cfg(test)]
+thread_local! {
+    // Switches the scrub measures off, for the test that shows what a
+    // forget leaves behind without them.
+    pub(crate) static SCRUB_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn scrub_is_on() -> bool {
+    !SCRUB_OFF.with(|off| off.get())
+}
+
+#[cfg(not(test))]
+fn scrub_is_on() -> bool {
+    true
+}
+
+/// Makes this connection leave no deleted text in the database file.
+/// Called for every request, before anything is written: what is freed
+/// later can only be overwritten if the connection that frees it has this
+/// on, and an edit frees the old text long before a forget asks for it.
+///
+/// - `PRAGMA secure_delete = ON` (per connection): SQLite overwrites with
+///   zeros what a delete or an update frees, in table pages, overflow
+///   pages and pages that go to the freelist.
+/// - FTS5 `secure-delete` (stored in the database, set once): a delete
+///   takes the row's entries out of the full-text index instead of adding
+///   a marker next to them, where they would stay until segments merge.
+///
+/// Best effort: a failure is logged and the request goes on.
+fn keep_no_deleted_text(conn: &Connection) {
+    if !scrub_is_on() {
+        return;
+    }
+    let done = (|| -> rusqlite::Result<()> {
+        // The pragma answers with the value it now has.
+        conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
+        let set: Option<i64> = conn
+            .query_row(
+                "SELECT v FROM memories_fts_config WHERE k = 'secure-delete'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if set != Some(1) {
+            conn.execute(
+                "INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1)",
+                [],
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = done {
+        tracing::debug!(error = %error, "secure delete could not be switched on");
+        tracing::warn!("a hub connection could not be set to overwrite deleted text");
+    }
+}
+
+/// After a request that held a forget, and after its side indexes were
+/// refreshed: empties the write-ahead log, which still holds every page
+/// the request and those before it wrote, into the database file
+/// (`wal_checkpoint(TRUNCATE)`), and rewrites the Tantivy segments that
+/// hold deleted documents (`SqliteStore::purge_tantivy_deletes`).
+///
+/// The checkpoint takes milliseconds. The rewrite is what a forget costs:
+/// it copies every document of the segments it touches, so it grows with
+/// the index (about three seconds for a segment of 3 500 documents in an
+/// unoptimized build; `scrub_tests` measures it). It runs once per request,
+/// however many forgets the request holds.
+///
+/// Never fails the answer: the forget is applied and committed. A
+/// checkpoint another connection keeps from finishing is done by the next
+/// one that can; SQLite checkpoints on its own as the log grows.
+///
+/// Not removed by this, and not by a forget at all: the vector's bytes in
+/// the HNSW file (the entry is gone; the file keeps the bytes until the
+/// index is rebuilt), `embed_cache` rows keyed by a hash of the text, what
+/// another device uploaded with the same text, and whatever the file
+/// system or a backup keeps of blocks that were overwritten or truncated.
+pub fn scrub_after_forget(store: &SqliteStore) {
+    if !scrub_is_on() {
+        return;
+    }
+    let checkpoint: rusqlite::Result<i64> =
+        store
+            .conn()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+    match checkpoint {
+        Ok(0) => {}
+        Ok(_) => tracing::warn!(
+            "the write-ahead log could not be emptied after a forget: another connection is \
+             using it; a later checkpoint does it"
+        ),
+        Err(error) => {
+            tracing::debug!(error = %error, "checkpoint after a forget failed");
+            tracing::warn!("the write-ahead log could not be emptied after a forget");
+        }
+    }
+    store.purge_tantivy_deletes();
 }
 
 /// Applies every item of `request` for `device_id`, in order, each in its
@@ -136,6 +244,7 @@ pub fn apply_request(
     if !super::is_hub_for_write(store.conn())? {
         return Err(not_a_hub());
     }
+    keep_no_deleted_text(store.conn());
     let mut outcome = RequestOutcome {
         response: PushResponse {
             protocol: HUB_PROTOCOL_VERSION,

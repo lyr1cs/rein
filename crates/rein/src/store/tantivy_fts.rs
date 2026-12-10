@@ -472,8 +472,103 @@ impl TantivyFts {
         writer.wait_merging_threads()
     }
 
+    /// Rewrites every segment that holds deleted documents without them
+    /// and removes the files no segment uses any more.
+    ///
+    /// Deleting a document only marks it: its terms and stored fields stay
+    /// in the segment's files until the segment is merged, which the merge
+    /// policy does when it sees fit. This does it now, for the segments
+    /// that have deletes and no others, as one merge. Returns how many
+    /// segments were rewritten.
+    ///
+    /// As for [`Self::insert`], a writer locked by another process marks
+    /// the index dirty and is not an error: the rebuild that follows writes
+    /// a new index from the database.
+    pub fn purge_deleted(&self) -> Result<usize, tantivy::TantivyError> {
+        let with_deletes: Vec<tantivy::SegmentId> = self
+            .index
+            .searchable_segment_metas()?
+            .into_iter()
+            .filter(|segment| segment.num_deleted_docs() > 0)
+            .map(|segment| segment.id())
+            .collect();
+        if with_deletes.is_empty() {
+            return Ok(0);
+        }
+        let mut writer: IndexWriter = match self.index.writer(SINGLE_WRITER_HEAP_BYTES) {
+            Ok(w) => w,
+            Err(tantivy::TantivyError::LockFailure(..)) => {
+                self.mark_dirty();
+                tracing::debug!("tantivy writer locked by another process, marking index dirty");
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
+        // The one merge in flight is this one (see `batch_with_threads`).
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        writer.merge(&with_deletes).wait()?;
+        // A searcher of this handle that still reads the old segments would
+        // keep their files from being collected.
+        self.reader.reload()?;
+        writer.garbage_collect_files().wait()?;
+        writer.wait_merging_threads()?;
+        Ok(with_deletes.len())
+    }
+
     fn mark_dirty(&self) {
         let _ = std::fs::write(&self.dirty_marker_path, b"dirty");
+    }
+
+    /// What the index holds on disk for one token, deleted documents
+    /// included: the sum over all segments and tokenized fields of the
+    /// token's document frequency. A deleted document's terms stay in its
+    /// segment until the segment is merged.
+    #[cfg(test)]
+    pub(crate) fn term_doc_freq(&self, token: &str) -> Result<u64, tantivy::TantivyError> {
+        self.reader.reload()?;
+        let searcher = self.reader.searcher();
+        let mut total = 0u64;
+        for segment in searcher.segment_readers() {
+            for field in [
+                self.topic_field,
+                self.topic_exact_field,
+                self.summary_field,
+                self.content_field,
+                self.keywords_field,
+            ] {
+                let term = tantivy::Term::from_field_text(field, token);
+                total += u64::from(segment.inverted_index(field)?.doc_freq(&term)?);
+            }
+        }
+        Ok(total)
+    }
+
+    /// `(segments, documents, deleted documents)` of the committed index.
+    #[cfg(test)]
+    pub(crate) fn segment_stats(&self) -> Result<(usize, u64, u64), tantivy::TantivyError> {
+        self.reader.reload()?;
+        let searcher = self.reader.searcher();
+        let readers = searcher.segment_readers();
+        Ok((
+            readers.len(),
+            readers.iter().map(|r| u64::from(r.max_doc())).sum(),
+            readers
+                .iter()
+                .map(|r| u64::from(r.num_deleted_docs()))
+                .sum(),
+        ))
+    }
+
+    /// Whether a document that is not deleted has this id.
+    #[cfg(test)]
+    pub(crate) fn has_live_doc(&self, id: &str) -> Result<bool, tantivy::TantivyError> {
+        self.reader.reload()?;
+        let searcher = self.reader.searcher();
+        let query = TermQuery::new(
+            tantivy::Term::from_field_text(self.id_field, id),
+            IndexRecordOption::Basic,
+        );
+        Ok(searcher.search(&query, &tantivy::collector::Count)? > 0)
     }
 
     /// Build the schema using the jieba tokenizer for all TEXT fields.
