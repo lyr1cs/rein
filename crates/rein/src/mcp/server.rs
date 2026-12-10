@@ -1612,16 +1612,117 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
         tracing::debug!("connection from {addr}");
         let svc = make_service(addr);
         tokio::spawn(async move {
-            if let Err(e) =
-                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                    .await
-            {
+            if let Err(e) = serve_http_connection(stream, svc, HTTP_TIMEOUTS).await {
                 tracing::warn!("connection error: {e}");
             }
         });
     }
     Ok(())
+}
+
+/// How long the HTTP server waits for a client that has connected.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HttpTimeouts {
+    /// From the accept to the first complete request head.
+    pub first_request: std::time::Duration,
+    /// For a request head on an HTTP/1 connection, from when the server
+    /// starts to wait for it.
+    pub header_read: std::time::Duration,
+}
+
+/// The timeouts `run_http` serves with.
+///
+/// `header_read` also ends an HTTP/1 connection that is kept alive and
+/// idle: hyper starts the timer whenever it begins to wait for a request
+/// head, the next one included. It is above the 90 seconds after which the
+/// common HTTP clients (reqwest among them, which the device's push uses)
+/// drop an idle connection themselves, so that a client does not send a
+/// request on a connection the server is just closing.
+pub(crate) const HTTP_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    first_request: std::time::Duration::from_secs(30),
+    header_read: std::time::Duration::from_secs(100),
+};
+
+/// Passes requests on to `inner` and notes that one has arrived.
+struct NotingFirstRequest<S> {
+    inner: S,
+    arrived: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<S, R> hyper::service::Service<R> for NotingFirstRequest<S>
+where
+    S: hyper::service::Service<R>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn call(&self, req: R) -> Self::Future {
+        self.arrived
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.inner.call(req)
+    }
+}
+
+/// Serves one accepted connection, HTTP/1 or HTTP/2, and does not wait
+/// for ever for a client that connects and does not send:
+///
+/// - The connection is closed when no complete request head has arrived
+///   `timeouts.first_request` after it was accepted. This also covers the
+///   bytes hyper-util reads to tell HTTP/1 from HTTP/2 before either
+///   protocol's own handling starts, which have no timeout of their own.
+/// - On HTTP/1, hyper's `header_read_timeout` closes it when a request
+///   head, the first or a later one, does not arrive within
+///   `timeouts.header_read` of the server starting to wait for it. hyper
+///   applies that timeout only when the builder has a timer, which is set
+///   here (`hyper_util::rt::TokioTimer`); without one the timeout is
+///   ignored.
+///
+/// A request whose head has arrived is not timed here: a response may
+/// stream for as long as it likes. The body of a request has its own limit
+/// (`rest::BODY_READ_TIMEOUT`). An HTTP/2 connection that is open and
+/// idle after its first request is not closed by either rule.
+pub(crate) async fn serve_http_connection<I, S, B>(
+    stream: I,
+    service: S,
+    timeouts: HttpTimeouts,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: hyper::service::Service<
+            hyper::Request<hyper::body::Incoming>,
+            Response = hyper::Response<B>,
+        > + Send
+        + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let arrived = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let service = NotingFirstRequest {
+        inner: service,
+        arrived: arrived.clone(),
+    };
+    let mut builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(timeouts.header_read);
+    let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        served = &mut connection => return served,
+        _ = tokio::time::sleep(timeouts.first_request) => {
+            if !arrived.load(std::sync::atomic::Ordering::Relaxed) {
+                // Dropping the connection closes it.
+                return Ok(());
+            }
+        }
+    }
+    connection.await
 }
 
 /// v0.26.2 default-deny auth gate. Any HTTP request requires bearer-token
@@ -2867,5 +2968,117 @@ rein_update: props[content,id,importance] req[content,id]";
                     .expect_err("a hub is not served under this policy");
             assert_eq!(refused.to_string(), crate::hub::server::HUB_NEEDS_AUTH);
         }
+    }
+
+    // ── M7: a client that connects and does not send ─────────────────────
+
+    /// A server on a loopback port that answers every request with `ok`,
+    /// served through [`serve_http_connection`] with short timeouts.
+    async fn slow_client_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        |_req: hyper::Request<hyper::body::Incoming>| async {
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                http_body_util::Full::new(bytes::Bytes::from_static(b"ok")),
+                            ))
+                        },
+                    );
+                    let _ = serve_http_connection(
+                        stream,
+                        service,
+                        HttpTimeouts {
+                            first_request: std::time::Duration::from_millis(300),
+                            header_read: std::time::Duration::from_millis(300),
+                        },
+                    )
+                    .await;
+                });
+            }
+        });
+        address
+    }
+
+    /// Sends `first`, then reads until the server closes the connection or
+    /// five seconds pass. Returns what was read and whether it was closed.
+    async fn send_and_wait(address: std::net::SocketAddr, first: &[u8]) -> (String, bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(first).await.unwrap();
+        let mut read = Vec::new();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut read),
+        )
+        .await
+        .is_ok();
+        (String::from_utf8_lossy(&read).into_owned(), closed)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_does_not_finish_its_request_head_is_dropped() {
+        let address = slow_client_server().await;
+        for (what, first) in [
+            ("nothing", &b""[..]),
+            ("half a request line", &b"GET / HT"[..]),
+            (
+                "headers without their end",
+                &b"GET / HTTP/1.1\r\nHost: x\r\n"[..],
+            ),
+            ("half an HTTP/2 preface", &b"PRI * HTTP/2.0\r\n"[..]),
+        ] {
+            let (read, closed) = send_and_wait(address, first).await;
+            assert!(closed, "{what}: the connection stayed open");
+            assert!(!read.contains("200 OK"), "{what}: {read}");
+        }
+        // A request that does arrive is answered, and the connection it
+        // came on is closed once no further request follows in time.
+        let (read, closed) = send_and_wait(address, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(read.starts_with("HTTP/1.1 200 OK"), "{read}");
+        assert!(read.ends_with("ok"), "{read}");
+        assert!(
+            closed,
+            "an idle connection is closed after the header timeout"
+        );
+    }
+
+    /// A request that takes longer than the first-request deadline to
+    /// answer is not cut off: the deadline is for the head to arrive.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_that_arrived_is_not_cut_off_by_the_first_request_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service =
+                hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::Full::new(bytes::Bytes::from_static(b"late")),
+                    ))
+                });
+            let _ = serve_http_connection(
+                stream,
+                service,
+                HttpTimeouts {
+                    first_request: std::time::Duration::from_millis(300),
+                    header_read: std::time::Duration::from_millis(300),
+                },
+            )
+            .await;
+        });
+        let (read, _) = send_and_wait(
+            address,
+            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(read.starts_with("HTTP/1.1 200 OK"), "{read}");
+        assert!(read.ends_with("late"), "{read}");
     }
 }

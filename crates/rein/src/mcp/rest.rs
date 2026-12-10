@@ -25,12 +25,48 @@ const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// The `size_hint().upper()` pre-check still runs for well-behaved bodies
 /// so we short-circuit before reading anything when possible.
 ///
-/// Returns `Err(413-response)` when the cap is exceeded and
-/// `Err(400-response)` on transport errors reading the body.
+/// Returns `Err(413-response)` when the cap is exceeded,
+/// `Err(400-response)` on transport errors reading the body, and
+/// `Err(408-response)` when the body has not arrived as a whole within
+/// [`BODY_READ_TIMEOUT`].
 // clippy 1.98 (`result_large_err`): the Err side is a hyper::Response used
 // directly as the HTTP reply; boxing it buys nothing on this cold path.
 #[allow(clippy::result_large_err)]
 pub async fn collect_body_capped<B>(body: B) -> Result<Bytes, BoxedResponse>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    collect_body_capped_within(body, BODY_READ_TIMEOUT).await
+}
+
+/// How long a request's body may take to arrive, as a whole.
+pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`collect_body_capped`] with the time the body may take: a body that
+/// has not arrived as a whole `within` that time is answered 408, so a
+/// client that sends its headers and then trickles or stalls the body does
+/// not hold the request open.
+#[allow(clippy::result_large_err)]
+pub async fn collect_body_capped_within<B>(
+    body: B,
+    within: std::time::Duration,
+) -> Result<Bytes, BoxedResponse>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    match tokio::time::timeout(within, collect_body_capped_unhurried(body)).await {
+        Ok(collected) => collected,
+        Err(_) => Err(error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "the request body did not arrive in time",
+        )),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn collect_body_capped_unhurried<B>(body: B) -> Result<Bytes, BoxedResponse>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: std::fmt::Display,
@@ -3760,6 +3796,36 @@ mod tests {
         let result = collect_body_capped(body).await;
         let resp = result.expect_err("streaming body past cap must 413");
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_does_not_arrive_in_time_is_answered_408() {
+        /// One chunk, then nothing, and never an end.
+        struct Stalled(bool);
+        impl hyper::body::Body for Stalled {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>>
+            {
+                if std::mem::replace(&mut self.0, true) {
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(
+                    b"{\"half\":",
+                )))))
+            }
+        }
+        let answered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_body_capped_within(Stalled(false), std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("the read gives up on its own");
+        let response = answered.expect_err("a body that never ends is no body");
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     }
 
     #[tokio::test]
