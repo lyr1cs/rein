@@ -805,20 +805,16 @@ fn two_devices_with_the_same_text_share_one_memory_until_both_withdraw() {
     assert_eq!(rows(&store, "SELECT content FROM memory_evidence").len(), 1);
     clean(&store);
 
-    // Another row refers to the shared memory.
+    // (No other row can refer to the shared memory through
+    // `related_ids` or `superseded_by`: every writer of the two refuses on
+    // a hub. `a_removed_derived_memory_leaves_no_reference_behind` covers
+    // the references the concept graph and the episodes can hold.)
     expect(
         &store,
         A,
         &upsert("a2", 2, "An unrelated fact."),
         PushStatus::Stored,
     );
-    store
-        .conn()
-        .execute(
-            "UPDATE memories SET related_ids = json_array(?1) WHERE id != ?1",
-            [&id],
-        )
-        .unwrap();
 
     // One device withdraws: the memory stays, attributed to the other.
     expect(&store, A, &withdraw("a1", 3), PushStatus::Removed);
@@ -829,25 +825,12 @@ fn two_devices_with_the_same_text_share_one_memory_until_both_withdraw() {
         provenance(&store, &id),
         [("claude-code".to_string(), "site".to_string())]
     );
-    assert_eq!(
-        rows(
-            &store,
-            "SELECT related_ids FROM memories WHERE related_ids != '[]'"
-        )
-        .len(),
-        1,
-        "a replacement keeps the references to the id"
-    );
     clean(&store);
 
-    // Both withdrew: memory and group are gone, the reference is cleaned.
+    // Both withdrew: memory and group are gone.
     expect(&store, B, &forget("b1", 2), PushStatus::Removed);
     assert!(store.get(&id).is_err());
     assert_eq!(rows(&store, "SELECT group_key FROM hub_groups").len(), 1);
-    assert_eq!(
-        rows(&store, "SELECT related_ids FROM memories"),
-        ["[]".to_string()]
-    );
     assert!(rows(
         &store,
         &format!("SELECT memory_id FROM memory_provenance WHERE memory_id = '{id}'")
@@ -2362,4 +2345,72 @@ fn too_many_pending_index_refreshes_are_left_to_a_rebuild() {
         dirty_markers(&dir),
         ["hub.tantivy.dirty", "hub.usearch.dirty"]
     );
+}
+
+/// I5: a derived memory that goes takes with it what the concept graph
+/// and the episodes say about it and its canonical-state row, also on a
+/// connection without foreign keys; and no row of `memories` can name a
+/// derived memory, which is why its removal does not look through them.
+#[test]
+fn a_removed_derived_memory_leaves_no_reference_behind() {
+    for foreign_keys in ["ON", "OFF"] {
+        let store = hub();
+        store
+            .conn()
+            .execute_batch(&format!("PRAGMA foreign_keys = {foreign_keys}"))
+            .unwrap();
+        push(
+            &store,
+            A,
+            vec![upsert("a1", 1, "one fact"), upsert("a2", 2, "another fact")],
+        );
+        let ids = memory_ids(&store);
+        let gone = rows(
+            &store,
+            "SELECT g.memory_id FROM hub_groups g JOIN hub_uploads u USING (group_key)
+              WHERE u.origin_id = 'a1'",
+        )
+        .remove(0);
+        let both = serde_json::to_string(&ids).unwrap();
+        store
+            .conn()
+            .execute_batch(&format!(
+                "INSERT INTO memoirs (id, name, created_at, updated_at) VALUES ('m', 'm', 't', 't');
+                 INSERT INTO concepts (id, memoir_id, name, definition, source_memory_ids,
+                                       created_at, updated_at)
+                 VALUES ('c', 'm', 'c', 'd', '{both}', 't', 't');
+                 INSERT INTO episodes (id, title, memory_ids, created_at)
+                 VALUES ('e', 'e', '{both}', 't');"
+            ))
+            .unwrap();
+        assert_eq!(
+            rows(
+                &store,
+                "SELECT id FROM memories WHERE related_ids != '[]' OR superseded_by IS NOT NULL"
+            ),
+            Vec::<String>::new(),
+            "a derived row names no other row"
+        );
+
+        push(&store, A, vec![withdraw("a1", 3)]);
+        let kept: Vec<String> = ids.into_iter().filter(|id| *id != gone).collect();
+        let kept = serde_json::to_string(&kept).unwrap();
+        assert_eq!(
+            rows(&store, "SELECT source_memory_ids FROM concepts"),
+            [kept.clone()],
+            "foreign_keys {foreign_keys}"
+        );
+        assert_eq!(rows(&store, "SELECT memory_ids FROM episodes"), [kept]);
+        assert_eq!(
+            rows(
+                &store,
+                "SELECT memory_id FROM memory_canonical_state
+                  WHERE memory_id NOT IN (SELECT id FROM memories)
+                     OR canonical_id NOT IN (SELECT id FROM memories)"
+            ),
+            Vec::<String>::new(),
+            "foreign_keys {foreign_keys}"
+        );
+        clean(&store);
+    }
 }

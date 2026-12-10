@@ -12,7 +12,7 @@
 //! them.
 
 use super::provenance::ProvenanceRow;
-use super::sqlite::clean_memory_refs;
+use super::sqlite::clean_derived_memory_refs;
 use super::{vec, SqliteStore};
 use crate::hub::server::derive::{DerivedMemory, DerivedProvenance};
 use crate::types::{ReinError, ReinResult};
@@ -264,12 +264,19 @@ impl SqliteStore {
     }
 
     /// Removes the derived memory `id`, in the caller's transaction: the
-    /// references other rows hold to it are cleaned first
-    /// (`clean_memory_refs`), then the row goes with its evidence,
-    /// provenance and vector. Returns whether there was a row.
+    /// references concepts and episodes hold to it are cleaned first
+    /// (`clean_derived_memory_refs`, which says why no row of `memories`
+    /// can refer to it), then the row goes with its evidence, provenance,
+    /// canonical state and vector. Returns whether there was a row.
     pub(crate) fn remove_derived_memory(&self, id: &str) -> ReinResult<bool> {
         self.require_transaction()?;
-        clean_memory_refs(&self.conn, id)?;
+        clean_derived_memory_refs(&self.conn, id)?;
+        // Explicit, not left to the foreign key, which a connection may
+        // have switched off.
+        self.conn.execute(
+            "DELETE FROM memory_canonical_state WHERE memory_id = ?1",
+            rusqlite::params![id],
+        )?;
         self.conn.execute(
             "DELETE FROM memory_evidence WHERE canonical_id = ?1 OR memory_id = ?1",
             rusqlite::params![id],

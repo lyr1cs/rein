@@ -3491,6 +3491,45 @@ fn memory_content_snapshot(store: &SqliteStore, id: &str) -> Option<String> {
     store.get(id).ok().map(|m| m.content)
 }
 
+/// [`clean_memory_refs`] for a derived memory of a hub database, which
+/// `store/derived.rs` removes: the references the concept graph and the
+/// episodes hold to `memory_id`, and nothing else.
+///
+/// What it leaves out are the two passes over `memories` (other rows'
+/// `related_ids`, and `superseded_by` with its `memory_canonical_state`
+/// repair and outbox note), each a scan of the whole table for every
+/// removed row. No derived row can be named in either column: a derived
+/// row is written with `related_ids = '[]'` and `superseded_by = NULL`
+/// (`replace_derived_memory`), and every writer of the two columns
+/// (`update_related_ids`, `mark_superseded`, the merge and consolidation
+/// writers) refuses on a hub (`SqliteStore::guard_memory_write`).
+/// `concepts` and `episodes` can be written on a hub (the memoir ops), and
+/// are small there.
+pub(super) fn clean_derived_memory_refs(conn: &Connection, memory_id: &str) -> ReinResult<()> {
+    let like = format!("%\"{memory_id}\"%");
+    conn.execute(
+        "UPDATE concepts
+         SET source_memory_ids = COALESCE(
+            (SELECT json_group_array(value)
+             FROM json_each(source_memory_ids)
+             WHERE value != ?1),
+            '[]')
+         WHERE source_memory_ids LIKE ?2",
+        rusqlite::params![memory_id, like],
+    )?;
+    conn.execute(
+        "UPDATE episodes
+         SET memory_ids = COALESCE(
+            (SELECT json_group_array(value)
+             FROM json_each(memory_ids)
+             WHERE value != ?1),
+            '[]')
+         WHERE memory_ids LIKE ?2",
+        rusqlite::params![memory_id, like],
+    )?;
+    Ok(())
+}
+
 /// Remove a memory ID from every JSON array across the schema that might reference it.
 ///
 /// Must be called inside an open transaction. Targets:
