@@ -8,10 +8,11 @@
 //! memory ([`note_forgotten`]). These notes are not gated on the switch: a
 //! later `rein hub enable` could not recover them.
 //!
-//! Everything else is decided when a push runs: [`resolve`] compares a
-//! pending entry with the memory's current state and with `hub_sent` (what
-//! the hub holds from this device), and [`settle`] records the outcome once
-//! the hub has answered.
+//! Everything else is decided when a push runs: [`resolve_to_send`] (for a
+//! dry run [`resolve_listed`]) compares a pending entry with the memory's
+//! current state and with `hub_sent` (what the hub holds from this
+//! device), and [`settle_with`] records the outcome once the hub has
+//! answered.
 
 use crate::hub::protocol::{PushItem, PushStatus, WireContributor};
 use crate::hub::state;
@@ -38,13 +39,18 @@ use rusqlite::{Connection, OptionalExtension};
 ///   `not_removed` ([`settle_with`]): the id sends its own `withdraw` once
 ///   no live row lists it;
 /// - the `rev` counter was repaired ([`mark_held_as_maybe`]): the id is
-///   sent again, as an upsert when it is live and a `withdraw` otherwise.
+///   marked dirty and examined again like any pending entry. It sends an
+///   upsert when its memory is live, a `forget` when its memory is gone
+///   and its entry is flagged forgotten, and a `withdraw` when it is not
+///   live and no live row lists it; while a live row lists it, it sends
+///   nothing and waits for that row's upsert (deferred).
 ///
 /// A draw's mark is taken back when its item is never sent
-/// ([`restore_marks`]).
+/// ([`restore_marks`]), except that a real hash is not put back once the
+/// counter was repaired during that push: the id then keeps this value.
 pub const MAYBE_HASH: &str = "?";
 
-/// One `hub_outbox` row as read by [`pending`].
+/// One `hub_outbox` row as read by [`pending_after`] and [`pending_entry`].
 pub struct Pending {
     pub memory_id: String,
     pub seq: i64,
@@ -85,7 +91,8 @@ pub enum Resolution {
 /// What `hub_sent` said about one id before a draw changed it to
 /// [`MAYBE_HASH`]: its hash (empty for a tombstone), or `None` for no row.
 /// Kept with the item the draw was for, so the change can be taken back if
-/// the item is never sent ([`restore_marks`]).
+/// the item is never sent ([`restore_marks`], which also says when a hash
+/// is not put back).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
     pub memory_id: String,
@@ -97,7 +104,7 @@ pub struct Mark {
 pub struct Drawn {
     pub resolution: Resolution,
     pub marks: Vec<Mark>,
-    /// The draw had to repair the `rev` counter ([`state::next_rev_at`]).
+    /// The draw had to repair the `rev` counter ([`state::next_rev_noting_repair`]).
     pub repaired: bool,
 }
 
@@ -221,9 +228,12 @@ fn mark_dirty(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
 /// ([`MAYBE_HASH`] in place of the hash of an acknowledged upsert) and
 /// marks each of those ids dirty; returns how many. Ids that are already
 /// maybe held, and tombstones, are left as they are. What a repaired `rev`
-/// counter calls for ([`state::next_rev_at`]): each id is sent again, and
-/// the hub's `stale` answers show where it is ahead. Runs on the caller's
-/// connection; the caller wraps it in a transaction.
+/// counter calls for ([`state::next_rev_noting_repair`]): each id is examined again
+/// by a later push (an upsert when live, a `forget` when gone and flagged
+/// forgotten, a `withdraw` when not live and listed by no live row,
+/// nothing while a live row lists it), and the hub's `stale` answers to
+/// what is sent show where it is ahead. Runs on the caller's connection;
+/// the caller wraps it in a transaction.
 ///
 /// Four statements, however many ids there are. The outbox comes first:
 /// once `hub_sent` is changed, the ids of this sweep can no longer be told
@@ -430,7 +440,8 @@ pub fn note_resurrections(conn: &Connection, victim: &str) {
 /// row, so the flag and the delete are seen together or not at all. The
 /// write itself is one statement: the row never exists without its flag or
 /// with a placeholder `seq`. A flag on a memory that is live (set outside
-/// that transaction) is ignored by [`resolve`] and goes when the row settles.
+/// that transaction) is ignored when the row is resolved
+/// ([`resolve_listed`]) and goes when the row settles.
 ///
 /// Same contract as [`note_superseded`].
 pub fn note_forgotten(conn: &Connection, memory_id: &str) {
@@ -602,7 +613,9 @@ fn live_tip(conn: &Connection, memory_id: &str) -> rusqlite::Result<Option<Strin
     }
 }
 
-/// Up to `limit` outbox rows in `seq, memory_id` order.
+/// Up to `limit` outbox rows in `seq, memory_id` order. Only tests read
+/// the outbox this way; a push pages through it ([`pending_after`]).
+#[cfg(test)]
 pub fn pending(store: &SqliteStore, limit: usize) -> ReinResult<Vec<Pending>> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut stmt = store.conn().prepare(
@@ -729,12 +742,22 @@ thread_local! {
 ///
 /// Worked out once, when it is first asked, and kept: reading every row's
 /// list for every row examined is quadratic right after `rein hub enable`.
-/// One value serves one walk over the outbox, so what it says is the state
-/// when that walk first needed it. A row that changes afterwards (settled
-/// by this push, or deprecated, deleted or noted by another connection) is
-/// read by the next value: the second look of the same push, or the next
-/// push. Until then an id it listed stays deferred, which is the safe
-/// side.
+/// One value serves one walk over the outbox (a push's walk, its second
+/// look, a dry run), so what it says is the state when that walk first
+/// needed it. What changes afterwards, by this push settling a row or by
+/// another connection, is not in it:
+///
+/// - An id that comes to be listed afterwards (a live row was noted as
+///   replacing it) can resolve to a `withdraw` from this value. The push's
+///   last look catches that: for a request that carries a withdraw it
+///   works the set out again ([`listed_by_live_rows`]) and drops a
+///   withdraw whose id a live row lists. A dry run has no last look and
+///   counts such an id as a withdrawal.
+/// - An id that stops being listed afterwards (its lister was settled,
+///   deprecated, superseded or deleted) stays deferred, which is the safe
+///   side, until the next value is worked out: the second look of the
+///   same push, which a push takes only when it settled a row, or the
+///   next push.
 #[derive(Default)]
 pub struct Listed {
     ids: std::cell::OnceCell<std::collections::HashSet<String>>,
@@ -759,6 +782,9 @@ impl Listed {
 /// other value (not text, not JSON, not an array) is replaced by an empty
 /// array in a `CASE`, which, unlike the terms of an `AND`, is evaluated in
 /// the order written. Elements that are not strings are skipped.
+///
+/// Called by [`Listed`] once per walk, and by the push's last look once
+/// for each request that carries a withdraw.
 pub(crate) fn listed_by_live_rows(
     conn: &Connection,
 ) -> rusqlite::Result<std::collections::HashSet<String>> {
@@ -925,7 +951,7 @@ fn draw_for_withdraw_of_row(
 /// `rev` is not given back: the counter only goes up.
 ///
 /// With `repaired` the `rev` counter was repaired since the push began
-/// ([`state::next_rev_at`]): a real hash is then not put back. The repair
+/// ([`state::next_rev_noting_repair`]): a real hash is then not put back. The repair
 /// set every id recorded with a real hash to [`MAYBE_HASH`] and could not
 /// see that this one had had one; putting it back would exempt the id from
 /// the repair. It keeps [`MAYBE_HASH`] (saying too much is the safe side)
@@ -993,21 +1019,26 @@ pub fn still_current(conn: &Connection, p: &Pending, needs_live: bool) -> ReinRe
     )?)
 }
 
-/// The decision table for one pending entry. Reads only, except that with
-/// `draw_rev` an item to be sent takes the next value of the `rev` counter,
-/// and an upsert, or a withdraw of a row that still exists, also records in
-/// the same short transaction what the request may change at the hub
-/// ([`draw_for_upsert`], [`draw_for_withdraw_of_row`]). Do not call with `draw_rev` inside
-/// a transaction that may roll back. Without `draw_rev` nothing is written
-/// and `rev` is 0, for a dry run.
+/// [`resolve_listed`] for one entry on its own: which ids live rows list is
+/// worked out for this entry alone. Only tests resolve an entry this way;
+/// a push and a dry run resolve the entries of a walk
+/// ([`resolve_to_send`], [`resolve_listed`]).
+#[cfg(test)]
 pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<Resolution> {
     resolve_listed(store, p, draw_rev, &Listed::new())
 }
 
-/// [`resolve`] for one entry of a walk over the outbox: `listed` is the
-/// walk's record of which ids live rows list ([`Listed`]), worked out at
-/// most once for all its entries. [`resolve`] works it out for its one
-/// entry.
+/// The decision table for one pending entry of a walk over the outbox:
+/// `listed` is the walk's record of which ids live rows list ([`Listed`]),
+/// worked out at most once for all its entries.
+///
+/// Reads only, except that with `draw_rev` an item to be sent takes the
+/// next value of the `rev` counter, and an upsert, or a withdraw of a row
+/// that still exists, also records in the same short transaction what the
+/// request may change at the hub ([`draw_for_upsert`],
+/// [`draw_for_withdraw_of_row`]). Do not call with `draw_rev` inside a
+/// transaction that may roll back. Without `draw_rev` nothing is written
+/// and `rev` is 0, for a dry run.
 pub fn resolve_listed(
     store: &SqliteStore,
     p: &Pending,
@@ -1020,7 +1051,7 @@ pub fn resolve_listed(
 /// [`resolve_listed`] for an item that is to be sent: draws its `rev`, and
 /// returns with the resolution what the draw changed in `hub_sent`, so that
 /// it can be taken back if the item is not sent after all
-/// ([`restore_marks`]).
+/// ([`restore_marks`]), and whether the draw repaired the `rev` counter.
 pub fn resolve_to_send(store: &SqliteStore, p: &Pending, listed: &Listed) -> ReinResult<Drawn> {
     let mut draws = Draws::default();
     let resolution = resolve_marking(store, p, true, listed, &mut draws)?;

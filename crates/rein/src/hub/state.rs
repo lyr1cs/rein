@@ -6,10 +6,19 @@
 //!
 //! Every function that reads or writes the table takes the caller's
 //! connection and joins whatever transaction or savepoint the caller holds.
-//! None opens a transaction, with one exception: a draw that has to repair
-//! the counter does the repair and what follows from it in one transaction
-//! of its own, or in a savepoint when the caller holds one
-//! ([`next_rev_at`]).
+//! Two things here open a transaction of their own, or a savepoint when
+//! the caller holds a transaction (both through
+//! `outbox::in_transaction`):
+//!
+//! - a draw (`next_rev_noting_repair`, and the test-only `next_rev` and
+//!   `next_rev_at`; all three are `draw_rev_at`), and only when it has to
+//!   repair the counter: the repair and what follows from it are one
+//!   transaction;
+//! - [`with_full_sync`], always: it exists to run its body as one synced
+//!   write transaction.
+//!
+//! [`get`], [`set`], [`is_enabled`], [`raise_rev`] and [`raise_rev_at`]
+//! open none.
 
 use crate::store::SqliteStore;
 use crate::types::error::{ReinError, ReinResult};
@@ -127,17 +136,26 @@ fn bounded(value: u64, limit: u64) -> i64 {
     i64::try_from(value.min(limit)).unwrap_or(i64::MAX)
 }
 
-/// The next value of the `rev` counter, by the system clock: see
-/// [`next_rev_at`].
+/// The next value of the `rev` counter, by the system clock, without the
+/// word on a repair. Only tests draw this way.
+#[cfg(test)]
 pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
     next_rev_at(conn, now_ms())
 }
 
-/// [`next_rev`], and whether this draw had to repair the counter. A push
-/// needs to know: after a repair it must not put back a real hash it had
-/// replaced by `?` earlier ([`crate::hub::outbox::restore_marks`]).
+/// The next value of the `rev` counter, by the system clock, and whether
+/// this draw had to repair the counter: see [`draw_rev_at`]. What every
+/// draw of a push calls. The push needs to know of a repair: after one it
+/// must not put back a real hash it had replaced by `?` earlier
+/// ([`crate::hub::outbox::restore_marks`]).
 pub(crate) fn next_rev_noting_repair(conn: &Connection) -> ReinResult<(u64, bool)> {
     draw_rev_at(conn, now_ms())
+}
+
+/// [`draw_rev_at`] without the word on a repair. Only tests draw this way.
+#[cfg(test)]
+pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
+    draw_rev_at(conn, now_ms).map(|(rev, _)| rev)
 }
 
 /// The next value of the `rev` counter: the larger of the stored value plus
@@ -159,7 +177,9 @@ pub(crate) fn next_rev_noting_repair(conn: &Connection) -> ReinResult<(u64, bool
 /// itself: the draw treats it as 0, so the result is `now_ms`, and stores
 /// that. Nothing else could repair it, and every draw of every push would
 /// fail until then. One WARN line, without the value, says that it
-/// happened.
+/// happened (`hub rev counter could not be read and was set from the
+/// clock`); it is logged once the repair's transaction or savepoint has
+/// ended without an error.
 ///
 /// The repaired counter can be below values this device has already used,
 /// and so below what the hub has applied: for an id itself, and for an id
@@ -167,12 +187,17 @@ pub(crate) fn next_rev_noting_repair(conn: &Connection) -> ReinResult<(u64, bool
 /// So the repair, in the same transaction (a savepoint when the caller
 /// holds one), records for every id the hub holds that the hub's copy is
 /// no longer known and marks the id dirty
-/// ([`crate::hub::outbox::mark_held_as_maybe`]): each is sent again, an
-/// upsert for a live memory and a withdraw for any other, and wherever the
-/// hub is ahead it answers `stale` with its own `rev`, which
-/// [`raise_rev`] takes the counter to. Those answers are the only thing
-/// that tells the device how far ahead the hub is; without the items
-/// nothing would ask. The marks get a fresh `seq`, so a push that is
+/// ([`crate::hub::outbox::mark_held_as_maybe`]): each is examined again
+/// like any pending entry. It sends an upsert when its memory is live, a
+/// `forget` when its memory is gone and its entry is flagged forgotten,
+/// and a `withdraw` when it is not live and no live row lists it; while a
+/// live row lists it, it sends nothing of its own and waits for that row's
+/// upsert, which names it. Wherever the hub is ahead it answers an item
+/// `stale` with its own `rev`, which [`raise_rev`] takes the counter to
+/// (an upsert the hub stores although it is behind for an id the upsert
+/// names is answered with `not_removed`). Those answers are the only
+/// thing that tells the device how far ahead the hub is; without the
+/// items nothing would ask. The marks get a fresh `seq`, so a push that is
 /// walking the outbox leaves those ids to the next push: an item it had
 /// queued for one of them is dropped at its last look. An id that a queued
 /// item had already switched to `?` is not among them and keeps its `seq`;
@@ -180,8 +205,23 @@ pub(crate) fn next_rev_noting_repair(conn: &Connection) -> ReinResult<(u64, bool
 /// push does not put the id's real hash back
 /// ([`crate::hub::outbox::restore_marks`]). Only a repair does this. If
 /// the marking fails, the repair stands, the marking is rolled back, and a
-/// second WARN line (no value, no error text) says so: the draw itself
-/// never fails for it.
+/// WARN line of its own (`hub rev counter was repaired, but what the hub
+/// holds could not be marked for another upload`; no value, no error
+/// text) says so: the draw itself never fails for it.
+///
+/// The order of the two lines: the one about the marking is logged first,
+/// at the moment the marking fails, inside the repair's transaction; the
+/// one about the repair follows when that transaction or savepoint has
+/// ended. So the first can appear without the second, when ending the
+/// repair's own transaction fails (the draw then fails and nothing was
+/// repaired). And when the draw runs inside a caller's transaction,
+/// either line can have been logged for a repair that the caller's
+/// transaction then rolls back; the next draw finds the counter unreadable
+/// again, repairs it again and logs again. In a push that is the draw for
+/// an upsert, the draw for a withdraw of a memory whose row still exists,
+/// and the last look's draw. The draw for a `forget`, and for a withdraw
+/// of a memory whose row is gone, runs in no transaction: its repair is a
+/// transaction of its own and stays once it is committed.
 ///
 /// The value never gets a nineteenth digit, so a draw cannot fail for the
 /// length of what an earlier draw or raise stored: the clock counts up to
@@ -189,13 +229,10 @@ pub(crate) fn next_rev_noting_repair(conn: &Connection) -> ReinResult<(u64, bool
 /// counter at that ceiling (2^40 draws above anything a hub or the clock
 /// can put it at) returns the ceiling again; the hub answers a repeated
 /// `rev` with `stale`, so that end is visible, not silent.
-pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
-    draw_rev_at(conn, now_ms).map(|(rev, _)| rev)
-}
-
-/// [`next_rev_at`] with the second value saying whether the counter was
-/// repaired by this draw. Inside a caller's transaction that is rolled
-/// back later the repair is undone with it, and the value still says true.
+///
+/// The second value says whether this draw repaired the counter. Inside a
+/// caller's transaction that is rolled back later the repair is undone
+/// with it, and the value still says true.
 fn draw_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<(u64, bool)> {
     let now = bounded(now_ms.max(1), RAISE_LIMIT);
     // Twice at most: between the two statements another connection can
@@ -276,7 +313,7 @@ pub fn raise_rev(conn: &Connection, at_least: u64) -> ReinResult<()> {
 /// use the counter up; a hub whose `rev` for an id really is further ahead
 /// is reached by the following pushes, one bounded step each. A counter
 /// that cannot be read is left alone; the next draw repairs it
-/// ([`next_rev_at`]).
+/// ([`draw_rev_at`]).
 pub fn raise_rev_at(conn: &Connection, at_least: u64, now_ms: u64) -> ReinResult<()> {
     conn.execute(
         concat!(

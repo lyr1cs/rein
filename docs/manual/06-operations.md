@@ -603,8 +603,15 @@ result word; when the hub or the network stopped the push there is a second
 warning from the push itself, `hub push stopped`, with the same word. A request
 the hub refused and that is resent item by item, an entry skipped because
 it could not be read locally, and a revision counter that had to be repaired
-each log a warning of their own (the repair a second one if it could not mark
-what the hub holds for another upload). None of them
+each log a warning of their own. A repair that could not mark what the hub
+holds for another upload logs one more, `hub rev counter was repaired, but
+what the hub holds could not be marked for another upload`, and that line
+comes before the repair's own (see "Revisions"). A push may also log `hub push
+could not put the synchronous setting back after a commit` or `hub push could
+not put the synchronous setting back after a failed write`: the database
+connection of that push then stays in its slower, fully synced mode. The
+first says that the write before a request was committed all the same, the
+second that this write failed. None of them
 contains the URL, the token, a memory id or memory text. `rein doctor` has a `hub_sync`
 check.
 
@@ -674,7 +681,8 @@ still sent to the hub, and an unchanged memory is simply sent again.
   "may hold" before that upload was built, or the hub reports that it did not
   remove it: then it stays until an item of its own is acknowledged); or the
   item it was recorded for was never sent after all, in
-  which case the record is put back to what it was; or `rein hub enable
+  which case the record is put back to what it was (with one exception after
+  a repair of the revision counter, see "Revisions"); or `rein hub enable
   --reset`.
 
 The record is forced to disk before each request leaves, so that a power
@@ -690,7 +698,11 @@ before each request is sent, every item in it is checked against the database
 once more: an item whose memory was edited, deleted, forgotten or replaced
 since it was built is taken out of the request and handled by a later push
 with the memory's state as it is then (so an edit goes out with the new text,
-and a forget is sent only if the hub holds or may hold the memory). What
+and a forget is sent only if the hub holds or may hold the memory). A
+withdrawal is also taken out when, at that moment, a live memory names the
+withdrawn one as replaced: the old memory then waits for that successor's
+upload instead (see "A replaced memory and its successor"). A forget is never
+taken out for that reason. What
 remains is a request that is already on the wire: a forget or delete committed
 after that check does not stop that request. The hub then receives the upload,
 and the forget or withdrawal with the next push. One more case: after `rein
@@ -703,16 +715,22 @@ and the new one arrives in one step. Until then the replaced memory waits. It
 waits for as long as its successor is live and still has something to upload,
 whatever happens to that upload in the meantime: rejected, unanswered,
 answered with `stale`, taken out of its request by the check before sending,
-or not reached before the push stopped or hit its item limit. It also waits
-when the successor's entry in the queue is damaged and cannot be read (that
-entry is counted in `errors`).
+or not reached before the push stopped or hit its item limit.
+
+A damaged queue entry of the successor: its list of replaced memories is read
+item by item, so a list that also holds things that are not memory ids is read
+for the ids it holds, and the upload goes on as usual. A value that is no list
+at all names nothing: the entry is skipped and counted in `errors`, the
+successor is not uploaded, and the old memory does not wait for it but is
+withdrawn by an item of its own. Only a list that the database can read and
+the push cannot (one that also holds a number out of range, for example) both
+keeps the old memory waiting and is counted in `errors`.
 
 The reason is that the alternative is worse. Withdrawing the old memory while
 the new one has not been accepted would leave the hub with neither; an older
 statement of the same fact is better than none. The consequence: when the hub
-keeps refusing a successor (for example because it is too large), or the
-successor's entry is damaged, the hub keeps the older version until the
-successor is accepted or stops being live. `rein hub push` and `rein hub push
+keeps refusing a successor (for example because it is too large), the hub
+keeps the older version until the successor is accepted or stops being live. `rein hub push` and `rein hub push
 --dry-run` report such memories as `deferred`; `rein hub status` counts them
 among the pending items. The two reports give the same `deferred` only when
 no successor that something waits for is accepted in that push: a real push
@@ -734,10 +752,16 @@ end only. A memory you forgot never waits: its forget is sent at once.
 
 Which memories are named by a live successor is worked out at most once
 while a push walks the queue (the first time it matters) and once more when
-the push looks at the waiting ones again. If another
-rein process deprecates, deletes or replaces a successor while a push is
-running, that push may still leave the old memory waiting; the next push
-sees the change and handles it.
+the push looks at the waiting ones again. What another rein process changes
+after that is handled as follows. A memory that stops being named (its
+successor was deprecated, deleted or replaced while the push is running) may
+still be left waiting by that push; it is picked up when the push looks at
+the waiting ones again, or by the next push. A memory that comes to be named
+after the push worked this out (it was replaced meanwhile) may already have a
+withdrawal prepared for it: the check before each request works out the named
+memories once more for every request that holds a withdrawal, and takes such
+a withdrawal out. A dry run sends nothing and has no such check; it can count
+a withdrawal that a real push would not send.
 
 A hub can accept the successor and still keep the old memory: it removes a
 replaced memory only when the successor's `rev` is above the last one it
@@ -771,14 +795,26 @@ set from the clock` is logged. The device then no longer knows how high the
 counter had been, so the new values can be below ones the hub has already
 applied. Nothing on the device can tell; only the hub's `stale` answers can,
 and the hub only answers what it is sent. So the repair also records every
-memory the hub holds as "may hold" and puts all of them in the queue: each is
-sent again (an upload for a live memory, a withdrawal for any other), and
-wherever the hub is ahead it answers `stale` with its own `rev`, which raises
-the counter as described below. The push in which the repair happens sends
-none of them; the following pushes do, and an item answered `stale` goes out
-again in the push after. If the repair cannot queue the memories, it still
-repairs the counter and logs a second warning, `hub rev counter was repaired,
-but what the hub holds could not be marked for another upload`; `rein hub
+memory the hub holds as "may hold" and puts all of them in the queue. Each is
+then looked at again like anything else in the queue: a live memory is
+uploaded; a memory you forgot is forgotten at the hub; a memory that is no
+longer live and that no live memory names as replaced is withdrawn; and one
+that a live memory names as replaced sends nothing of its own and waits for
+that memory's upload, which names it. Wherever the hub is ahead it answers
+`stale` with its own `rev`, which raises the counter as described below. The
+push in which the repair happens sends nothing of their own for these
+memories; the following pushes do, and an item answered `stale` goes out
+again in the push after. A memory that this push had already recorded as "may
+hold" for an item of its own is not among them: that item still goes out,
+and if it is taken out of its request after all, the record is not put back
+to what it was, the memory stays "may hold" and is looked at again by a later
+push. If the repair cannot queue the memories, it still
+repairs the counter and logs another warning, `hub rev counter was repaired,
+but what the hub holds could not be marked for another upload`, which is
+written before the first one. (Both lines are written while the repair is
+being made. In the rare case that the surrounding database write then fails,
+the repair is undone with it although the lines are in the log; the next
+item repairs the counter again and logs them again.) `rein hub
 enable --hub <url> --reset` then uploads everything again (at the price
 described for `--reset` above: removals still waiting are dropped). If
 you restore the database from a backup, the restored copy keeps drawing above
@@ -809,7 +845,7 @@ is running) and `dry_run`. Every other result exits with 1:
 |---|---|
 | `ok` | The push ran to its end, and either the hub accepted at least one item or there was nothing to send. Items may still be pending: see the counts. |
 | `not_accepted` | The push ran to its end and sent at least one item, and the hub accepted none of them: it answered with an empty result list, or every item was `stale`, `rejected` or unanswered. Everything stays pending. |
-| `partial` | It ran to its end, but some entries could not be read locally and were skipped (`errors`). Memories such an entry replaces keep waiting for it (see "A replaced memory and its successor"). (If nothing that was sent was accepted either, the result is `not_accepted`.) |
+| `partial` | It ran to its end, but some entries could not be read locally and were skipped (`errors`). What happens to the memories such an entry replaces is described under "A replaced memory and its successor". (If nothing that was sent was accepted either, the result is `not_accepted`.) |
 | `unauthorized` | The token is missing, cannot be sent as a header, or the hub answered 401 / 403. The push stopped. |
 | `unreachable` | No connection, a timeout, or the hub answered 408, 429 or 5xx. The push stopped. |
 | `protocol` | The URL does not behave like a hub's push endpoint: a redirect, 404 or 405; a success answer that is not a push answer; or a request and its first item alone refused with the same status. The push stopped. |

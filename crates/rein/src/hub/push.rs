@@ -1,5 +1,8 @@
 //! The push loop: walks the outbox once, sends what each entry resolves to
-//! and records what the hub answered.
+//! and records what the hub answered. When it settled at least one row and
+//! was not stopped, it then takes a second look at the rows the walk left
+//! deferred, and at those only: a row that listed them may be gone by then
+//! ([`Pusher::walk`]).
 //!
 //! No database transaction is open while a request is in flight: an entry
 //! is resolved (reads, plus one short transaction for its `rev`), the
@@ -11,7 +14,9 @@
 //! not go out with it. So no resolved item waits behind a request it is not
 //! part of ([`Pusher::look`]), and immediately before a request leaves,
 //! every item in it is checked against the database once more
-//! ([`Pusher::last_look`]). What remains is a request already on the wire.
+//! ([`Pusher::last_look`]); a withdraw is also checked there against the
+//! rows that list ids now, because the walk works that out only once.
+//! What remains is a request already on the wire.
 
 use crate::config::ReinConfig;
 use crate::hub::client::{self, HubClient, PushError, Transport};
@@ -169,14 +174,8 @@ impl Default for Settings {
 ///
 /// Sync on purpose. Inside a tokio runtime it must be a multi-thread one
 /// (`block_in_place`).
-pub fn run_push(
-    store: &SqliteStore,
-    config: &ReinConfig,
-    opts: PushOptions,
-) -> ReinResult<PushReport> {
-    run_push_with(store, config, opts, Settings::default())
-}
-
+///
+/// `settings` is [`Settings::default`] for every command; tests vary it.
 pub(crate) fn run_push_with(
     store: &SqliteStore,
     config: &ReinConfig,
@@ -398,7 +397,8 @@ struct Queued {
     /// The item, serialized.
     item: Vec<u8>,
     /// What drawing the item's `rev` changed in `hub_sent`; put back if the
-    /// item is not sent.
+    /// item is not sent (a real hash only while the counter was not
+    /// repaired in this push: [`outbox::restore_marks`]).
     marks: Vec<Mark>,
 }
 
@@ -565,8 +565,8 @@ impl<'a> Pusher<'a> {
         // may have been settled in this push (a survivor's upsert that was
         // accepted, or a lister that needed no upsert), and then they are
         // resolved like any other entry. Nothing this push does frees them
-        // otherwise: a survivor that was rejected, unanswered, unresolvable
-        // or not sent keeps its row, and they keep waiting for it.
+        // otherwise: a survivor that was rejected, unanswered or not sent
+        // keeps its row, and they keep waiting for it.
         //
         // Without a settled row this push has changed nothing for them, and
         // the look is skipped. Another connection can have: it can
@@ -574,7 +574,9 @@ impl<'a> Pusher<'a> {
         // after which the id no longer has to wait. That is not looked for
         // here; the id stays deferred in this push and the next one
         // resolves it. The same holds for a change made after the second
-        // look worked out which ids are listed.
+        // look worked out which ids are listed. The opposite change, an
+        // id that comes to be listed after a walk worked that out, is
+        // caught for a withdraw by the last look.
         if self.stopped.is_some() || !self.settled_any {
             self.report.deferred = deferred.len();
             return Ok(());
@@ -615,9 +617,14 @@ impl<'a> Pusher<'a> {
     /// the database is at fault and that error ends the push. The error is
     /// not logged: its text can quote what is stored.
     ///
-    /// The ids its row lists keep waiting for it ([`outbox::resolve`]): the
-    /// hub keeps their older text until the entry can be resolved again or
-    /// is removed.
+    /// What the entry's `supersedes` holds decides what happens to the ids
+    /// it replaced. A value that is no JSON array lists nothing for the
+    /// question which ids live rows list either
+    /// ([`outbox::listed_by_live_rows`]): those ids do not wait for this
+    /// entry and are withdrawn by items of their own. Only a value SQLite
+    /// reads as a JSON array and this code cannot parse (a number out of
+    /// range in it, for example) still lists its string elements there,
+    /// and those ids keep waiting for the entry.
     fn skip(&mut self, pending: &Pending) -> ReinResult<()> {
         outbox::reseq(self.store, pending)?;
         self.report.errors += 1;
@@ -639,7 +646,10 @@ impl<'a> Pusher<'a> {
     /// item would not fit into the request that is being filled, what its
     /// draw wrote is taken back and the item is discarded, that request is
     /// sent, and the entry is resolved again from what the database holds
-    /// then. An item larger than the limit thus ends up alone.
+    /// then. An item larger than the limit thus ends up alone. ("Taken
+    /// back" has one exception, here and in [`Pusher::last_look`] and
+    /// [`Pusher::abandon`]: once the `rev` counter was repaired in this
+    /// push a real hash is not put back, see [`outbox::restore_marks`].)
     fn look(&mut self, pending: Pending) -> ReinResult<Option<Pending>> {
         loop {
             let drawn = outbox::resolve_to_send(self.store, &pending, &self.listed);
@@ -719,8 +729,10 @@ impl<'a> Pusher<'a> {
     /// Every queued item is checked against the database
     /// ([`outbox::still_current`]). One that may no longer be sent is
     /// dropped from the request, with what its draw wrote to `hub_sent`
-    /// taken back; its outbox row has a newer `seq` (or its memory is no
-    /// longer live) and is left for a later walk.
+    /// taken back ([`outbox::restore_marks`]; not a real hash once the
+    /// counter was repaired in this push); its outbox row has a newer
+    /// `seq` (or its memory is no longer live) and is left for a later
+    /// walk.
     ///
     /// The sync is what makes the marks of the items that do go durable
     /// before the hub can act on them: without it a power failure could
@@ -794,7 +806,9 @@ impl<'a> Pusher<'a> {
     /// Items that were resolved and will not be sent by this push: what
     /// their draws wrote to `hub_sent` is taken back in one transaction, so
     /// that no id is left saying the hub may hold what never left. Their
-    /// outbox rows stay as they are.
+    /// outbox rows stay as they are. Once the counter was repaired in this
+    /// push an id that had a real hash is left saying so after all, and is
+    /// marked dirty ([`outbox::restore_marks`]).
     fn abandon(&self, unsent: &[Queued]) -> ReinResult<()> {
         if unsent.is_empty() {
             return Ok(());
@@ -4261,6 +4275,40 @@ mod tests {
         assert_eq!(outbox_ids(&store), [old, new.clone()], "both pending");
         assert!(seq_of(&store, &new).unwrap() > seq_before, "at the tail");
         assert_eq!(sent(&store, &new), None, "never sent");
+    }
+
+    /// A value that is no JSON array lists nothing, for the push and for
+    /// the question which ids are listed alike: the successor's entry is
+    /// skipped, and the id it was meant to name does not wait for it.
+    #[test]
+    fn a_replaced_id_does_not_wait_for_a_successor_whose_list_is_no_array() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (old, new, _extra) = superseded_setup(&store);
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = 'not json' WHERE memory_id = ?1",
+                rusqlite::params![new],
+            )
+            .unwrap();
+        assert!(!is_deferred(&store, &old));
+        let report = push(&store);
+        assert_eq!(report.result, "partial");
+        assert_eq!(
+            (
+                report.upserted,
+                report.withdrawn,
+                report.errors,
+                report.deferred
+            ),
+            (1, 1, 1, 0)
+        );
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 1);
+        assert_eq!(sent_withdraws[0]["origin_id"], old.as_str());
+        assert_eq!(sent(&store, &new), None, "the successor was not sent");
+        assert_eq!(outbox_ids(&store), [new]);
     }
 
     // ── a replaced id the hub did not remove ────────────────────────────
