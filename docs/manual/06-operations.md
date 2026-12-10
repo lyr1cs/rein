@@ -607,7 +607,10 @@ rein hub push
   A push that is already running is not stopped: it finishes.
 - `rein hub status [--json]` shows the switch, the hub's host name, whether the
   token is set, how many items are pending, how many memories the hub holds or
-  may hold (`held`), `tombstones`, and the time and result of the last push.
+  may hold (`held`), `tombstones`, the time and result of the last push, and
+  the time of the last reconciliation (`reconciled` in the text,
+  `last_reconcile_at` in the JSON; `never` or `null` before the first one; see
+  "The daily reconciliation").
   `tombstones` counts the ids the device has on record as taken out of the
   hub again: the hub acknowledged their withdrawal, or the upload of a
   successor that named them. The record is kept while the memory still
@@ -619,7 +622,10 @@ rein hub push
   --reset` removes all of them. It never prints
   the token or the rest of the URL.
 - `rein hub push [--dry-run] [--limit N]` sends what is pending and prints a
-  report. See "Push results" below for the results and the exit code.
+  report. See "Push results" below for the results and the exit code. A push
+  whose last reconciliation is more than 24 hours back reconciles first (see
+  "The daily reconciliation"); `--dry-run` never does, so right before such a
+  push it can report less than the push then sends.
 
 Unless you pass `--no-push-after-gc`, every `rein gc` run from the command line
 is followed by a push of at most 500 items, and the output of that `rein gc`
@@ -633,7 +639,9 @@ the hub refused and that is resent item by item, an entry skipped because
 it could not be read locally, a queue entry whose list of replaced memories
 could not be read (`hub outbox entry held an unreadable supersedes list; read
 as empty and reset`), and a revision counter that had to be repaired
-each log a warning of their own. A repair that could not mark what the hub
+each log a warning of their own, and so does a daily reconciliation that
+failed (`hub outbox reconciliation failed; the push goes on without it`). A
+repair that could not mark what the hub
 holds for another upload logs one more, `hub rev counter was repaired, but
 what the hub holds could not be marked for another upload`, and that line
 comes before the repair's own (see "Revisions"). A push may also log `hub push
@@ -665,7 +673,11 @@ The same test decides where plain `http://` is accepted without
 superseded, not deprecated) and at least one of these holds: it is long-term;
 the device has a record of it at the hub (the hub holds it, may hold it, or
 held it until the device withdrew it); it replaces other memories (its
-successor role was recorded when it superseded, merged or outlived them). So
+successor role was recorded when it superseded, merged or outlived them). That
+role is recorded whenever the memory it replaces, or the deleted memory it
+outlives, would itself be eligible apart from being live: it is long-term, or
+the device has a record of it at the hub (also when that record says
+"withdrawn"), or it replaces other memories in turn. So
 a memory that was at the hub once, was taken out because it stopped being
 live, and is live again goes back, whatever its layer: a memory whose
 successor you deleted or forgot, or a deprecated memory made active again.
@@ -949,7 +961,8 @@ for removed and never mentions it again. Otherwise a delayed upload of a
 successor can remove a memory that was uploaded again in the meantime, or the
 hub keeps a replaced memory next to its successor for good.
 
-**What enable marks.** Every `rein hub enable` marks for another look: every
+**What enable marks.** Every `rein hub enable` reconciles, that is, it marks
+for another look: every
 live long-term memory; every memory the hub holds, may hold or was told to
 withdraw (this is what finds deletions, replacements and edits made while hub
 sync was disabled); and, for every long-term memory that was replaced, the
@@ -961,12 +974,50 @@ sources are gone and nothing records which memory replaced them, so a
 short-term result of such a consolidation is not uploaded until it becomes
 long-term.
 
+**The daily reconciliation.** The same marking runs by itself, as a safety
+net: a real push (`rein hub push`, or the push after `rein gc`; not
+`--dry-run`) whose last reconciliation is more than 24 hours back, or that
+finds none recorded, starts by marking exactly what `rein hub enable` marks,
+and records the time. It does so once it holds the push lock, so a push that
+ends before that (`disabled`, `wrong_database`, `config`, a missing token,
+`busy`, `lock_error`) does not reconcile. `rein hub enable` records the time too, so the first
+push after it does not repeat the marking. The interval is fixed. Nothing is
+reset and the device's record of what the hub holds is not changed. What
+`rein hub enable` would find is then found without running it again: by the
+first push that runs more than a day after the last reconciliation, while hub
+sync is enabled. What an enable would not find is not found this way either
+(see "Known limits").
+
+The reconciliation sends nothing by itself. It costs one pass over the
+long-term memories and over the device's record of the hub: each is put in the
+queue, and the push then looks at each like at anything else in the queue. A
+memory the hub holds with its current content, and that replaces nothing the
+hub holds, needs nothing and is taken out of the queue again without a
+request, as far as that push gets: one that reaches `--limit` (or the 500
+items after `rein gc`) or is stopped leaves the rest of the marked memories
+pending, and later pushes go through them. Only the marked memories that turn
+out to need an item are sent,
+and only they count against `--limit` and against the 500 items of the push
+after `rein gc`. The marking and the recorded time are one database
+transaction. If it fails, nothing is marked, the time is not recorded, one
+warning is logged, the push goes on with what was already pending, and the
+next push tries again. A recorded time that cannot be read, or that lies in
+the future (the clock was set back), counts as none.
+
 **Known limits.** A memory that the hub held and that is live again is
 uploaded again as long as the device still has its record of it (see "What is
-uploaded"; after `--reset` a withdrawn short-term memory has none). What is left are live short-term
-memories of which the device has no record at the hub and whose queue entry
-no longer says that they replace anything. The device then holds a live
-statement of a fact that was once at the hub, and the hub holds none:
+uploaded"). And a memory hands its place at the hub on when it is replaced or
+deleted, also while the device's record of it says "withdrawn". That closes
+two cases this section used to list: a short-term memory that was replaced
+before it was ever uploaded, by a successor that was uploaded, withdrawn and
+then deleted or forgotten, is now uploaded when it is live again; and a
+short-term memory that replaces a withdrawn memory which had become live again
+and had not been uploaded again yet is now uploaded.
+
+What is left are live short-term memories of which the device has no record
+at the hub and whose queue entry does not say that they replace anything. The
+device then holds a live statement of a fact that was once at the hub, and the
+hub holds none. These lead there:
 
 - A short-term successor that was deprecated before anything was sent for it.
   Its entry is settled and the record of what it replaced goes with it; the
@@ -974,18 +1025,22 @@ statement of a fact that was once at the hub, and the hub holds none:
   is live but not uploaded. (rein has no command that makes a deprecated
   memory active again; whether one of its internal rewrites can do so was not
   established.)
-- A short-term memory that was replaced before it was ever uploaded, by a
-  successor that was uploaded, then withdrawn (deprecated), then deleted or
-  forgotten. It is live again, but the deleted successor had nothing left to
-  hand on to it.
-- A short-term memory that replaces a withdrawn memory which had become live
-  again and had not been uploaded again yet.
 - A short-term successor whose list of replaced memories could not be read
   (see "A replaced memory and its successor").
+- After `rein hub enable --reset`, which drops the device's record of the hub:
+  a short-term memory that was withdrawn before the reset and becomes live
+  after it, and a short-term memory that takes the place of a memory whose
+  "withdrawn" record the reset dropped.
 
-Each lasts until the memory becomes long-term or `rein hub enable` is run
-again, which finds it when it is the live end of the chain of a replaced
-long-term memory that still exists.
+The daily reconciliation, like `rein hub enable`, finds such a memory in one
+way only: as the live end of the chain of replacements of a long-term memory
+that was replaced and whose row still exists on this device. Then it is
+uploaded by the first push that reconciles: the first one that runs more than
+24 hours after the last reconciliation. When no such long-term memory exists (the replaced memory
+was short-term itself, or the long-term one has since been deleted, pruned or
+forgotten), neither finds it, and it stays off the hub until it becomes
+long-term. The reconciliation does not follow a chain from a short-term
+memory, nor from a memory that is only in the device's record of the hub.
 
 **If you never enable it.** Nothing is recorded for upload: the outbox stays
 empty, no key is listed and no file is created. Once `rein hub enable` has run,
