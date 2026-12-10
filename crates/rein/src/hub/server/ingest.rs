@@ -185,17 +185,40 @@ pub const KEY_SCRUB_PENDING: &str = "scrub_pending";
 /// there.
 pub const MAX_REINDEX_PENDING: usize = 20_000;
 
-/// How long the checkpoint of the scrub waits for another connection. It
-/// runs at the end of a request, before the answer; what it could not do
-/// is recorded and done by a later one.
+/// How long the checkpoint of the scrub, and the removal of the records
+/// of finished work, wait for another connection. They run at the end of
+/// a request, before the answer; what they could not do stays recorded
+/// and is done by a later one.
 const SCRUB_CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// The busy timeout every rein connection has (`store/pool.rs`), put back
 /// after the checkpoint.
 const CONNECTION_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// One at a time in this process: the work on the side indexes after a
-/// request or a command, and the scrub.
-static INDEX_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One at a time per database in this process: the work on the side
+/// indexes after a request or a command, and the scrub. Keyed by the
+/// database's path; a server has one, the tests of one binary have many.
+static INDEX_GATES: std::sync::Mutex<
+    BTreeMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+fn index_gate(store: &SqliteStore) -> std::sync::Arc<std::sync::Mutex<()>> {
+    INDEX_GATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(store.db_path().to_path_buf())
+        .or_default()
+        .clone()
+}
+
+/// Runs `body` with the connection waiting only [`SCRUB_CHECKPOINT_WAIT`]
+/// for a database another connection holds, and puts the usual wait back.
+/// For what runs before an answer and can be left for a later call.
+fn with_a_short_wait<T>(conn: &Connection, body: impl FnOnce() -> T) -> T {
+    let _ = conn.busy_timeout(SCRUB_CHECKPOINT_WAIT);
+    let out = body();
+    let _ = conn.busy_timeout(CONNECTION_BUSY_WAIT);
+    out
+}
 
 /// What [`settle`] left undone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -272,9 +295,8 @@ fn clear_pending(conn: &Connection, key: &str, value: &str) -> ReinResult<()> {
 ///
 /// Never fails. What it could not do is in the answer.
 pub fn settle(store: &SqliteStore) -> Settled {
-    let _gate = INDEX_GATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let gate = index_gate(store);
+    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let reindex_pending = settle_indexes(store);
     let scrub_pending = settle_scrub(store);
     Settled {
@@ -312,8 +334,10 @@ pub fn settle_at_start(config: &ReinConfig) {
     );
 }
 
-/// One [`settle`] is waiting to start on its own thread.
-static SETTLE_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The databases for which a [`settle`] is waiting to start on its own
+/// thread, by path.
+static SETTLE_QUEUED: std::sync::Mutex<BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(BTreeSet::new());
 
 /// Has [`settle`] run on a thread of its own, so that the caller can
 /// answer first. At most one waits to start at a time; one that starts
@@ -322,17 +346,23 @@ static SETTLE_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// would wait for: if the process ends first, the record in the database
 /// stays and the next request or start settles it.
 pub fn settle_later(config: &ReinConfig) {
-    use std::sync::atomic::Ordering;
-    if SETTLE_QUEUED.swap(true, Ordering::SeqCst) {
+    let queued = || {
+        SETTLE_QUEUED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    let path = config.resolve_db_path();
+    if !queued().insert(path.clone()) {
         return;
     }
     let config = config.clone();
+    let started = path.clone();
     let spawned = std::thread::Builder::new()
         .name("rein-hub-scrub".to_string())
         .spawn(move || {
-            // Cleared before the work: a removal recorded while this runs
+            // Taken off before the work: a removal recorded while this runs
             // gets a run of its own.
-            SETTLE_QUEUED.store(false, Ordering::SeqCst);
+            queued().remove(&started);
             match config.open_store() {
                 Ok(store) => {
                     settle(&store);
@@ -343,7 +373,7 @@ pub fn settle_later(config: &ReinConfig) {
             }
         });
     if spawned.is_err() {
-        SETTLE_QUEUED.store(false, Ordering::SeqCst);
+        queued().remove(&path);
         tracing::warn!("no thread for the scrub after a forget; the next request runs it");
     }
 }
@@ -351,9 +381,8 @@ pub fn settle_later(config: &ReinConfig) {
 /// [`settle`] without the scrub: for a caller that answers first and has
 /// the scrub run afterwards ([`receive_answering_first`]).
 pub fn settle_indexes_only(store: &SqliteStore) -> Settled {
-    let _gate = INDEX_GATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let gate = index_gate(store);
+    let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let reindex_pending = settle_indexes(store);
     let scrub_pending = !matches!(
         crate::hub::state::read(store.conn(), KEY_SCRUB_PENDING),
@@ -401,14 +430,24 @@ fn settle_indexes(store: &SqliteStore) -> usize {
     if !done {
         return pending.len();
     }
-    let mut left = 0;
-    for (key, value) in &pending {
-        if let Err(error) = clear_pending(conn, key, value) {
-            tracing::debug!(error = %error, "a finished index refresh stays recorded");
-            left += 1;
+    // One transaction, with a short wait: while another connection holds
+    // the database the records stay, and the next call, which does the
+    // (harmless) work again, removes them.
+    let cleared = with_a_short_wait(conn, || {
+        in_transaction(conn, || {
+            for (key, value) in &pending {
+                clear_pending(conn, key, value)?;
+            }
+            Ok(())
+        })
+    });
+    match cleared {
+        Ok(()) => 0,
+        Err(error) => {
+            tracing::debug!(error = %error, "finished index refreshes stay recorded");
+            pending.len()
         }
     }
-    left
 }
 
 /// The scrub half of [`settle`]. Returns whether it is still to do.
@@ -425,11 +464,11 @@ fn settle_scrub(store: &SqliteStore) -> bool {
     if !scrub_after_forget(store) {
         return true;
     }
-    let cleared = match token {
+    let cleared = with_a_short_wait(conn, || match token {
         Some(token) => clear_pending(conn, KEY_SCRUB_PENDING, &token),
         // A value that is not text: no later removal wrote it.
         None => crate::hub::state::remove(conn, KEY_SCRUB_PENDING),
-    };
+    });
     if let Err(error) = cleared {
         tracing::debug!(error = %error, "a finished scrub stays recorded");
         return true;
@@ -438,10 +477,9 @@ fn settle_scrub(store: &SqliteStore) -> bool {
     // was empty: emptied again, so that it ends empty. That page holds no
     // memory text, so a failure here leaves nothing to scrub.
     if scrub_is_on() {
-        let _ = conn.busy_timeout(SCRUB_CHECKPOINT_WAIT);
-        let _: rusqlite::Result<i64> =
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
-        let _ = conn.busy_timeout(CONNECTION_BUSY_WAIT);
+        let _: rusqlite::Result<i64> = with_a_short_wait(conn, || {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        });
     }
     false
 }
@@ -546,9 +584,8 @@ fn receive_with(
         // The records of what there is to do cannot be removed while the
         // database is held by someone else: the indexes are refreshed for
         // what this request changed, and the next request settles.
-        let _gate = INDEX_GATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = index_gate(store);
+        let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         refresh_indexes(store, &outcome.changed);
         Settled {
             reindex_pending: outcome.changed.len(),
@@ -662,10 +699,9 @@ pub fn scrub_after_forget(store: &SqliteStore) -> bool {
     let conn = store.conn();
     // A short wait: this runs before the answer, and what is blocked now
     // stays recorded for a later call.
-    let _ = conn.busy_timeout(SCRUB_CHECKPOINT_WAIT);
-    let checkpoint: rusqlite::Result<i64> =
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
-    let _ = conn.busy_timeout(CONNECTION_BUSY_WAIT);
+    let checkpoint: rusqlite::Result<i64> = with_a_short_wait(conn, || {
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+    });
     let emptied = match checkpoint {
         Ok(0) => true,
         Ok(_) => {

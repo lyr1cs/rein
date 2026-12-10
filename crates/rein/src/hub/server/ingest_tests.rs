@@ -2482,14 +2482,15 @@ fn a_request_waits_for_a_tantivy_writer_another_handle_holds() {
     held.wait();
     let started = std::time::Instant::now();
     push(&store, A, vec![upsert("a2", 2, "the okapi fact")]);
-    assert!(
-        started.elapsed() >= std::time::Duration::from_millis(300),
-        "the writer was held while the request ended"
-    );
+    let waited = started.elapsed();
     holder.join().unwrap();
-    assert_eq!(tantivy_hits(&dir, "okapi").len(), 1, "the document is in");
     assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+    assert_eq!(tantivy_hits(&dir, "okapi").len(), 1, "the document is in");
     assert_eq!(pending_keys(&store), Vec::<String>::new());
+    assert!(
+        waited >= std::time::Duration::from_millis(300),
+        "the writer was held while the request ended: {waited:?}"
+    );
 }
 
 /// M11: the receive path of the HTTP handler brings the indexes up to
@@ -2665,4 +2666,36 @@ fn a_request_a_device_can_send_is_never_over_the_item_bound() {
         .collect();
     let outcome = apply_request(&store, &config(), A, &request(items)).unwrap();
     assert_eq!(outcome.response.results.len(), MAX_REQUEST_ITEMS);
+}
+
+/// The records of finished work are removed in one short transaction. When
+/// another connection holds the database, `settle` does not wait for it
+/// once per record: it leaves them all, and a later call removes them.
+#[test]
+fn settle_leaves_its_records_when_the_database_is_held() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    let items: Vec<PushItem> = (0..6u64)
+        .map(|n| upsert(&format!("a{n}"), n + 1, &format!("fact {n}")))
+        .collect();
+    let outcome = apply_request(&store, &config(), A, &request(items)).unwrap();
+    assert_eq!(outcome.changed.len(), 6);
+    assert_eq!(pending_keys(&store).len(), 6);
+
+    let other = rusqlite::Connection::open(dir.path().join("hub.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    let left = settle(&store);
+    let took = started.elapsed();
+    assert_eq!(left.reindex_pending, 6, "the records stay");
+    assert!(
+        took < std::time::Duration::from_secs(3),
+        "one short wait, not one per record: {took:?}"
+    );
+    // The index work itself was done.
+    assert_eq!(tantivy_hits(&dir, "fact").len(), 6);
+
+    other.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
 }

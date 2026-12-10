@@ -1616,6 +1616,33 @@ mod tests {
             .into_owned();
         assert_eq!(start_refusal(&absent, AuthPolicy::LoopbackOnly), None);
         assert!(!absent_dir.path().join("later.db").exists());
+        // A database from before the hub tables existed (a 1.5.x file on
+        // its first start after an upgrade, before anything migrated it),
+        // and an empty file: no hub, under either policy.
+        let old = absent_dir.path().join("old.db");
+        {
+            let conn = Connection::open(&old).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT);
+                 INSERT INTO memories VALUES ('m1', 'a memory of an ordinary database');
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        }
+        let empty = absent_dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        for path in [&old, &empty] {
+            let mut config = absent.clone();
+            config.database.path = path.to_string_lossy().into_owned();
+            for policy in [AuthPolicy::LoopbackOnly, AuthPolicy::Public] {
+                assert_eq!(start_refusal(&config, policy), None, "{path:?} {policy:?}");
+            }
+        }
+        let version: i64 = Connection::open(&old)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4, "asking migrated nothing");
         // One that cannot be read is not served without knowing.
         let mut unreadable = absent.clone();
         unreadable.database.path = absent_dir.path().to_string_lossy().into_owned();

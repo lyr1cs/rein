@@ -5793,6 +5793,18 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
              VALUES ('decoy a b', 'x', 'x', 'x', 'x');",
         )
         .unwrap();
+        // Ids that are text and not UTF-8, which only SQL can write.
+        conn.execute_batch(
+            "INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, \
+             source, decay_lambda, created_at, updated_at, last_accessed) \
+             VALUES (CAST(x'61ff62' AS TEXT), 'LTM', 'badutf8a', 's', 'c', '[]', 'medium', \
+                     'manual', 0.02, 't', 't', 't'), \
+                    (CAST(x'61c362' AS TEXT), 'LTM', 'badutf8b', 's', 'c', '[]', 'medium', \
+                     'manual', 0.02, 't', 't', 't'), \
+                    (CAST(x'ff' AS TEXT), 'LTM', 'badutf8c', 's', 'c', '[]', 'medium', \
+                     'manual', 0.02, 't', 't', 't');",
+        )
+        .unwrap();
         // A memory without an id, and one whose id is not text.
         conn.execute_batch(
             "INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, \
@@ -5877,6 +5889,37 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
                 assert_eq!(deleted, 1, "{id:?}");
             }
             assert_eq!(fts_rows(&old), fts_rows(&new), "after the delete of {id:?}");
+        }
+        for topic in ["badutf8a", "badutf8b", "badutf8c"] {
+            for conn in [&old, &new] {
+                let changed = conn
+                    .execute(
+                        "UPDATE memories SET content = 'edited' WHERE topic = ?1",
+                        rusqlite::params![topic],
+                    )
+                    .unwrap_or_else(|e| panic!("update of {topic}: {e}"));
+                assert_eq!(changed, 1, "{topic}");
+            }
+            assert_eq!(
+                fts_rows(&old),
+                fts_rows(&new),
+                "after the update of {topic}"
+            );
+            for conn in [&old, &new] {
+                // The edit changed the topic in the full-text row only.
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM memories WHERE topic = ?1",
+                        rusqlite::params![topic],
+                    )
+                    .unwrap_or_else(|e| panic!("delete of {topic}: {e}"));
+                assert_eq!(deleted, 1, "{topic}");
+            }
+            assert_eq!(
+                fts_rows(&old),
+                fts_rows(&new),
+                "after the delete of {topic}"
+            );
         }
         for conn in [&old, &new] {
             conn.execute_batch(

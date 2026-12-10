@@ -591,8 +591,10 @@ fn a_purge_is_one_transaction_per_batch() {
     );
     assert_eq!(hub.memories(), ["note number 7"]);
     hub.assert_verified();
-    // Five full batches, and one that finds nothing left.
-    assert_eq!(begins() - before, 6);
+    // Five full batches and one that finds nothing left; and after each
+    // of the five, the short transaction that removes the records of its
+    // finished index work.
+    assert_eq!(begins() - before, 6 + 5);
 }
 
 #[test]
