@@ -1136,6 +1136,337 @@ pub fn build_mcp_http_service(
     )
 }
 
+/// What the requests of one HTTP server share.
+pub(crate) struct HttpServing {
+    /// The MCP service every request that is not REST or GUI goes to.
+    pub service: StreamableHttpService<ReinServer, LocalSessionManager>,
+    /// The owner token (`REIN_HTTP_TOKEN`), when one is configured.
+    pub auth_token: Option<String>,
+    pub config: ReinConfig,
+    pub auth_policy: crate::auth::AuthPolicy,
+}
+
+/// Answers one HTTP request: everything `run_http` does per request, from
+/// the `/v1` rewrite and the host guard through authentication to the REST
+/// layer, the GUI or the MCP service. `run_http` calls this for every
+/// request of every connection, and so does the test harness that drives a
+/// device against a hub (`hub/server/e2e_tests.rs`).
+pub(crate) async fn serve_request<B>(
+    serving: &HttpServing,
+    peer_addr: std::net::SocketAddr,
+    req: hyper::Request<B>,
+) -> Result<hyper::Response<HttpBoxBody>, std::convert::Infallible>
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let svc = serving.service.clone();
+    let token = serving.auth_token.clone();
+    let cfg = serving.config.clone();
+    let runtime_auth_policy = serving.auth_policy;
+    let gui_enabled = cfg.server.gui_enabled;
+    let peer_is_loopback = peer_addr.ip().is_loopback();
+    let mut req = req;
+    normalize_versioned_api_path(&mut req);
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let allowed_hosts = cfg.server.allowed_hosts.as_deref();
+    let host_for_origin = if http_host_guard_enabled(&cfg.server.sse_bind, allowed_hosts) {
+        match validate_http_request_host(req.headers(), &cfg.server.sse_bind, allowed_hosts) {
+            Ok(host) => Some(host),
+            Err(rejection) => {
+                return Ok::<_, std::convert::Infallible>(http_guard_response(rejection, &path));
+            }
+        }
+    } else {
+        parse_http_request_host(req.headers()).ok()
+    };
+
+    if let Some(host) = host_for_origin.as_ref() {
+        if let Err(rejection) = validate_browser_mutation_guard(&method, &path, req.headers(), host)
+        {
+            return Ok::<_, std::convert::Infallible>(http_guard_response(rejection, &path));
+        }
+    } else if is_mutating_http_surface_request(&method, &path)
+        && request_has_browser_mutation_headers(req.headers())
+    {
+        return Ok::<_, std::convert::Infallible>(http_guard_response(
+            HttpGuardRejection::BadRequest("missing Host header"),
+            &path,
+        ));
+    }
+
+    if method == hyper::Method::GET && path == "/.well-known/oauth-authorization-server" {
+        if runtime_auth_policy != crate::auth::AuthPolicy::OAuth {
+            // v0.35: surface a JSON body instead of plain "Not
+            // Found" so claude.ai / Cowork / mobile see the
+            // actual reason (OAuth provider disabled by config)
+            // rather than a generic 404 in the connector
+            // dialog. Returns 404 so the discovery client treats
+            // the endpoint as unavailable (RFC 8414 §3
+            // compliant — discovery is optional), but with
+            // diagnostic context.
+            return Ok::<_, std::convert::Infallible>(json_http_response(
+                hyper::StatusCode::NOT_FOUND,
+                serde_json::json!({
+                    "error": "oauth_provider_disabled",
+                    "error_description": format!(
+                        "[server].auth = \"{}\"; OAuth Authorization Server metadata is only served when [server].auth = \"oauth\"",
+                        runtime_auth_policy.as_str()
+                    ),
+                    "active_policy": runtime_auth_policy.as_str(),
+                }),
+            ));
+        }
+        return Ok::<_, std::convert::Infallible>(json_http_response(
+            hyper::StatusCode::OK,
+            crate::auth::oauth::metadata::authorization_server_metadata(req.headers(), &cfg),
+        ));
+    }
+    if method == hyper::Method::GET && oauth_resource_path_from_metadata_path(&path).is_some() {
+        if runtime_auth_policy != crate::auth::AuthPolicy::OAuth {
+            // v0.35: same treatment as the authorization-server
+            // metadata endpoint above — JSON body so OAuth-aware
+            // clients (and human curl operators) see why
+            // discovery returns 404.
+            return Ok::<_, std::convert::Infallible>(json_http_response(
+                hyper::StatusCode::NOT_FOUND,
+                serde_json::json!({
+                    "error": "oauth_provider_disabled",
+                    "error_description": format!(
+                        "[server].auth = \"{}\"; Protected Resource Metadata is only served when [server].auth = \"oauth\"",
+                        runtime_auth_policy.as_str()
+                    ),
+                    "active_policy": runtime_auth_policy.as_str(),
+                }),
+            ));
+        }
+        let resource_path = oauth_resource_path_from_metadata_path(&path).unwrap_or("");
+        return Ok::<_, std::convert::Infallible>(json_http_response(
+            hyper::StatusCode::OK,
+            crate::auth::oauth::metadata::protected_resource_metadata(
+                req.headers(),
+                &cfg,
+                resource_path,
+            ),
+        ));
+    }
+
+    if runtime_auth_policy == crate::auth::AuthPolicy::OAuth && path.starts_with("/oauth/") {
+        let headers = req.headers().clone();
+        let query = req.uri().query().unwrap_or("").to_string();
+        let response = match (method.clone(), path.as_str()) {
+            (hyper::Method::POST, "/oauth/register") => {
+                let body = match collect_mcp_request_body_capped(req.into_body()).await {
+                    Ok(body) => body,
+                    Err(response) => return Ok::<_, std::convert::Infallible>(response),
+                };
+                crate::auth::oauth::register::handle_register(
+                    &body,
+                    &cfg,
+                    &registration_rate_limit_key(peer_addr.ip(), &headers),
+                )
+            }
+            (hyper::Method::GET, "/oauth/authorize") => {
+                crate::auth::oauth::authorize::handle_authorize_get(&headers, &query, &cfg)
+            }
+            (hyper::Method::POST, "/oauth/authorize") => {
+                if !crate::auth::oauth::authorize::owner_authorized(&cfg, &headers) {
+                    return Ok::<_, std::convert::Infallible>(oauth_http_response(
+                        crate::auth::oauth::oauth_error(
+                            hyper::StatusCode::UNAUTHORIZED,
+                            "access_denied",
+                            "owner authentication is required before approving OAuth access",
+                        ),
+                    ));
+                }
+                let body = match collect_mcp_request_body_capped(req.into_body()).await {
+                    Ok(body) => body,
+                    Err(response) => return Ok::<_, std::convert::Infallible>(response),
+                };
+                crate::auth::oauth::authorize::handle_authorize_post(&headers, &body, &cfg)
+            }
+            (hyper::Method::POST, "/oauth/token") => {
+                let body = match collect_mcp_request_body_capped(req.into_body()).await {
+                    Ok(body) => body,
+                    Err(response) => return Ok::<_, std::convert::Infallible>(response),
+                };
+                crate::auth::oauth::token::handle_token(&headers, &body, &cfg)
+            }
+            (hyper::Method::POST, "/oauth/revoke") => {
+                let body = match collect_mcp_request_body_capped(req.into_body()).await {
+                    Ok(body) => body,
+                    Err(response) => return Ok::<_, std::convert::Infallible>(response),
+                };
+                // v0.31 candidate (R2 P2-#2): only flush the bearer
+                // cache when `handle_revoke` actually revoked a token
+                // for the authenticated client. The R1 unconditional
+                // flush was a DoS amplifier — `/oauth/revoke` is an
+                // anonymous public endpoint per RFC 7009 and returns
+                // 200 even for unknown-client/malformed bodies, so a
+                // remote attacker could spray garbage and force every
+                // legitimate MCP request onto the DB slow path.
+                let (response, did_revoke) =
+                    crate::auth::oauth::revoke::handle_revoke(&headers, &body, &cfg);
+                if did_revoke {
+                    crate::auth::oauth::bearer_cache_clear();
+                }
+                response
+            }
+            _ => crate::auth::oauth::oauth_error(
+                hyper::StatusCode::NOT_FOUND,
+                "invalid_request",
+                "unknown OAuth endpoint",
+            ),
+        };
+        return Ok::<_, std::convert::Infallible>(oauth_http_response(response));
+    }
+
+    let request_host_is_loopback = request_is_direct_loopback_client(
+        peer_is_loopback,
+        host_for_origin.as_ref(),
+        allowed_hosts,
+        cfg.server.public_url.as_deref(),
+        req.headers(),
+    );
+    // The device of a `POST /api/sync/push` is resolved here,
+    // once, and handed to the REST layer with the request
+    // (`mcp/device_push.rs`).
+    let pre = crate::mcp::device_push::pre_dispatch(
+        runtime_auth_policy,
+        &cfg,
+        &crate::mcp::device_push::Incoming {
+            method: &method,
+            path: &path,
+            headers: req.headers(),
+            gui_enabled,
+            request_host_is_loopback,
+            rein_http_token: token.as_deref(),
+        },
+    );
+    if pre.device_push_refused {
+        crate::mcp::device_push::PUSH_AUTH_FAILURES.note(
+            &registration_rate_limit_key(peer_addr.ip(), req.headers()),
+            std::time::Instant::now(),
+        );
+    }
+    if pre.device_lookup_failed {
+        // Before the policy's decision: nobody looked at the
+        // token, so it is neither accepted nor refused.
+        crate::mcp::device_push::PUSH_LOOKUP_FAILURES.note_unchecked(
+            &registration_rate_limit_key(peer_addr.ip(), req.headers()),
+            std::time::Instant::now(),
+        );
+        return Ok::<_, std::convert::Infallible>(crate::mcp::rest::push_unavailable());
+    }
+    pre.attach(&mut req);
+    match pre.decision {
+        crate::auth::AuthDecision::Allow | crate::auth::AuthDecision::OAuthEndpoint => {}
+        crate::auth::AuthDecision::Deny(status) => {
+            if runtime_auth_policy == crate::auth::AuthPolicy::OAuth
+                && status == hyper::StatusCode::UNAUTHORIZED
+            {
+                // Spec-compliant clients (RFC 6750 §3, RFC 9728 §5.1)
+                // parse the WWW-Authenticate header on /mcp 401s, but
+                // claude.ai's UI also expects the body to be a
+                // JSON-RPC envelope; a plain text body becomes "An
+                // unknown error" with no diagnostic surface. Wrap the
+                // 401 in a JSON-RPC envelope on /mcp paths while
+                // preserving the WWW-Authenticate challenge header.
+                if path.starts_with("/mcp") {
+                    let issuer =
+                        crate::auth::oauth::metadata::issuer_from_request(req.headers(), &cfg);
+                    let metadata_path = oauth_protected_resource_metadata_path(&path);
+                    let challenge = format!("Bearer resource_metadata=\"{issuer}{metadata_path}\"");
+                    return Ok::<_, std::convert::Infallible>(mcp_jsonrpc_error_response(
+                        hyper::StatusCode::UNAUTHORIZED,
+                        -32001,
+                        "authentication required",
+                        serde_json::Value::Null,
+                        &[("www-authenticate", challenge)],
+                    ));
+                }
+                return Ok::<_, std::convert::Infallible>(oauth_unauthorized_response(
+                    req.headers(),
+                    &cfg,
+                    &path,
+                ));
+            }
+            if path.starts_with("/mcp") {
+                return Ok::<_, std::convert::Infallible>(mcp_jsonrpc_error_response(
+                    status,
+                    -32001,
+                    "authentication required",
+                    serde_json::Value::Null,
+                    &[],
+                ));
+            }
+            return Ok::<_, std::convert::Infallible>(plain_http_response(status, "Unauthorized"));
+        }
+    } // needs_auth
+
+    // H5 (Phase 2.2): /api/* always handled by REST; body bytes are
+    // collected for POST/PUT/PATCH/DELETE before dispatch. GUI asset
+    // paths (non-/api/, non-/mcp when gui_enabled) reuse the body-less
+    // entry point since they never consult the body. /mcp and unknown
+    // paths fall through to MCP dispatch with the original body.
+    if path.starts_with("/api/") {
+        if pre.public_mutation_blocked {
+            return Ok::<_, std::convert::Infallible>(plain_http_response(
+                hyper::StatusCode::FORBIDDEN,
+                "unauthenticated public HTTP REST cannot mutate state",
+            ));
+        }
+        let response = crate::mcp::rest::handle_api_request(req, &cfg).await;
+        return Ok::<_, std::convert::Infallible>(response);
+    }
+
+    if gui_enabled && !path.starts_with("/mcp") {
+        if let Some(response) = crate::mcp::rest::handle_rest_request(&req, &cfg).await {
+            return Ok::<_, std::convert::Infallible>(response);
+        }
+    }
+
+    // /mcp or unmatched path: pass through with original body.
+    // F2 (post-v0.30.1): wrap the body-collect rejection (>1 MiB
+    // cap or transport read error) in a JSON-RPC envelope so
+    // claude.ai surfaces "request body exceeds cap" instead of
+    // the generic "unknown error" produced by the plain
+    // `{"error":"..."}` body from `collect_body_capped`. The
+    // wrap unconditionally targets `/mcp` because non-`/api/`,
+    // non-GUI paths fall through to the MCP service.
+    let (parts, body) = req.into_parts();
+    let body = match collect_mcp_body_or_jsonrpc(body).await {
+        Ok(body) => body,
+        Err(response) => return Ok::<_, std::convert::Infallible>(response),
+    };
+    if runtime_auth_policy == crate::auth::AuthPolicy::Public && !request_host_is_loopback {
+        if let Some(tool_name) = mcp_body_mutating_tool_name(&body) {
+            tracing::warn!(
+                tool = tool_name,
+                "blocked unauthenticated public HTTP MCP mutating tool call"
+            );
+            // Body is already collected at this point; echo the
+            // request id so claude.ai's UI can correlate the error
+            // with the originating tool call. Path is necessarily
+            // `/mcp` (only path that reaches this block), so wrap
+            // the rejection in a JSON-RPC envelope so the broker
+            // can surface the actual reason instead of "unknown
+            // error".
+            let id = extract_jsonrpc_id(&body);
+            return Ok::<_, std::convert::Infallible>(mcp_jsonrpc_error_response(
+                hyper::StatusCode::FORBIDDEN,
+                -32001,
+                "unauthenticated public HTTP MCP cannot call mutating tools",
+                id,
+                &[],
+            ));
+        }
+    }
+    let req = hyper::Request::from_parts(parts, http_body_util::Full::new(body));
+    Ok::<_, std::convert::Infallible>(svc.handle(req).await)
+}
+
 /// Start the MCP server over HTTP (Streamable HTTP / SSE).
 /// Accessible via Tailscale or LAN for remote memory queries.
 pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
@@ -1224,365 +1555,17 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
     };
     let _ = crate::service::write_pid(pid_name);
 
-    let rest_config = config.clone();
-    let gui_enabled = config.server.gui_enabled;
-    let runtime_auth_policy = auth_policy;
+    let serving = Arc::new(HttpServing {
+        service,
+        auth_token,
+        config: config.clone(),
+        auth_policy,
+    });
     let make_service = move |peer_addr: std::net::SocketAddr| {
-        let service = service.clone();
-        let auth_token = auth_token.clone();
-        let rest_config = rest_config.clone();
+        let serving = serving.clone();
         hyper::service::service_fn(move |req: hyper::Request<_>| {
-            let svc = service.clone();
-            let token = auth_token.clone();
-            let cfg = rest_config.clone();
-            let peer_is_loopback = peer_addr.ip().is_loopback();
-            async move {
-                let mut req = req;
-                normalize_versioned_api_path(&mut req);
-                let path = req.uri().path().to_string();
-                let method = req.method().clone();
-                let allowed_hosts = cfg.server.allowed_hosts.as_deref();
-                let host_for_origin =
-                    if http_host_guard_enabled(&cfg.server.sse_bind, allowed_hosts) {
-                        match validate_http_request_host(
-                            req.headers(),
-                            &cfg.server.sse_bind,
-                            allowed_hosts,
-                        ) {
-                            Ok(host) => Some(host),
-                            Err(rejection) => {
-                                return Ok::<_, std::convert::Infallible>(http_guard_response(
-                                    rejection, &path,
-                                ));
-                            }
-                        }
-                    } else {
-                        parse_http_request_host(req.headers()).ok()
-                    };
-
-                if let Some(host) = host_for_origin.as_ref() {
-                    if let Err(rejection) =
-                        validate_browser_mutation_guard(&method, &path, req.headers(), host)
-                    {
-                        return Ok::<_, std::convert::Infallible>(http_guard_response(
-                            rejection, &path,
-                        ));
-                    }
-                } else if is_mutating_http_surface_request(&method, &path)
-                    && request_has_browser_mutation_headers(req.headers())
-                {
-                    return Ok::<_, std::convert::Infallible>(http_guard_response(
-                        HttpGuardRejection::BadRequest("missing Host header"),
-                        &path,
-                    ));
-                }
-
-                if method == hyper::Method::GET && path == "/.well-known/oauth-authorization-server"
-                {
-                    if runtime_auth_policy != crate::auth::AuthPolicy::OAuth {
-                        // v0.35: surface a JSON body instead of plain "Not
-                        // Found" so claude.ai / Cowork / mobile see the
-                        // actual reason (OAuth provider disabled by config)
-                        // rather than a generic 404 in the connector
-                        // dialog. Returns 404 so the discovery client treats
-                        // the endpoint as unavailable (RFC 8414 §3
-                        // compliant — discovery is optional), but with
-                        // diagnostic context.
-                        return Ok::<_, std::convert::Infallible>(json_http_response(
-                            hyper::StatusCode::NOT_FOUND,
-                            serde_json::json!({
-                                "error": "oauth_provider_disabled",
-                                "error_description": format!(
-                                    "[server].auth = \"{}\"; OAuth Authorization Server metadata is only served when [server].auth = \"oauth\"",
-                                    runtime_auth_policy.as_str()
-                                ),
-                                "active_policy": runtime_auth_policy.as_str(),
-                            }),
-                        ));
-                    }
-                    return Ok::<_, std::convert::Infallible>(json_http_response(
-                        hyper::StatusCode::OK,
-                        crate::auth::oauth::metadata::authorization_server_metadata(
-                            req.headers(),
-                            &cfg,
-                        ),
-                    ));
-                }
-                if method == hyper::Method::GET
-                    && oauth_resource_path_from_metadata_path(&path).is_some()
-                {
-                    if runtime_auth_policy != crate::auth::AuthPolicy::OAuth {
-                        // v0.35: same treatment as the authorization-server
-                        // metadata endpoint above — JSON body so OAuth-aware
-                        // clients (and human curl operators) see why
-                        // discovery returns 404.
-                        return Ok::<_, std::convert::Infallible>(json_http_response(
-                            hyper::StatusCode::NOT_FOUND,
-                            serde_json::json!({
-                                "error": "oauth_provider_disabled",
-                                "error_description": format!(
-                                    "[server].auth = \"{}\"; Protected Resource Metadata is only served when [server].auth = \"oauth\"",
-                                    runtime_auth_policy.as_str()
-                                ),
-                                "active_policy": runtime_auth_policy.as_str(),
-                            }),
-                        ));
-                    }
-                    let resource_path = oauth_resource_path_from_metadata_path(&path).unwrap_or("");
-                    return Ok::<_, std::convert::Infallible>(json_http_response(
-                        hyper::StatusCode::OK,
-                        crate::auth::oauth::metadata::protected_resource_metadata(
-                            req.headers(),
-                            &cfg,
-                            resource_path,
-                        ),
-                    ));
-                }
-
-                if runtime_auth_policy == crate::auth::AuthPolicy::OAuth
-                    && path.starts_with("/oauth/")
-                {
-                    let headers = req.headers().clone();
-                    let query = req.uri().query().unwrap_or("").to_string();
-                    let response = match (method.clone(), path.as_str()) {
-                        (hyper::Method::POST, "/oauth/register") => {
-                            let body = match collect_mcp_request_body_capped(req.into_body()).await
-                            {
-                                Ok(body) => body,
-                                Err(response) => {
-                                    return Ok::<_, std::convert::Infallible>(response)
-                                }
-                            };
-                            crate::auth::oauth::register::handle_register(
-                                &body,
-                                &cfg,
-                                &registration_rate_limit_key(peer_addr.ip(), &headers),
-                            )
-                        }
-                        (hyper::Method::GET, "/oauth/authorize") => {
-                            crate::auth::oauth::authorize::handle_authorize_get(
-                                &headers, &query, &cfg,
-                            )
-                        }
-                        (hyper::Method::POST, "/oauth/authorize") => {
-                            if !crate::auth::oauth::authorize::owner_authorized(&cfg, &headers) {
-                                return Ok::<_, std::convert::Infallible>(oauth_http_response(
-                                    crate::auth::oauth::oauth_error(
-                                        hyper::StatusCode::UNAUTHORIZED,
-                                        "access_denied",
-                                        "owner authentication is required before approving OAuth access",
-                                    ),
-                                ));
-                            }
-                            let body = match collect_mcp_request_body_capped(req.into_body()).await
-                            {
-                                Ok(body) => body,
-                                Err(response) => {
-                                    return Ok::<_, std::convert::Infallible>(response)
-                                }
-                            };
-                            crate::auth::oauth::authorize::handle_authorize_post(
-                                &headers, &body, &cfg,
-                            )
-                        }
-                        (hyper::Method::POST, "/oauth/token") => {
-                            let body = match collect_mcp_request_body_capped(req.into_body()).await
-                            {
-                                Ok(body) => body,
-                                Err(response) => {
-                                    return Ok::<_, std::convert::Infallible>(response)
-                                }
-                            };
-                            crate::auth::oauth::token::handle_token(&headers, &body, &cfg)
-                        }
-                        (hyper::Method::POST, "/oauth/revoke") => {
-                            let body = match collect_mcp_request_body_capped(req.into_body()).await
-                            {
-                                Ok(body) => body,
-                                Err(response) => {
-                                    return Ok::<_, std::convert::Infallible>(response)
-                                }
-                            };
-                            // v0.31 candidate (R2 P2-#2): only flush the bearer
-                            // cache when `handle_revoke` actually revoked a token
-                            // for the authenticated client. The R1 unconditional
-                            // flush was a DoS amplifier — `/oauth/revoke` is an
-                            // anonymous public endpoint per RFC 7009 and returns
-                            // 200 even for unknown-client/malformed bodies, so a
-                            // remote attacker could spray garbage and force every
-                            // legitimate MCP request onto the DB slow path.
-                            let (response, did_revoke) =
-                                crate::auth::oauth::revoke::handle_revoke(&headers, &body, &cfg);
-                            if did_revoke {
-                                crate::auth::oauth::bearer_cache_clear();
-                            }
-                            response
-                        }
-                        _ => crate::auth::oauth::oauth_error(
-                            hyper::StatusCode::NOT_FOUND,
-                            "invalid_request",
-                            "unknown OAuth endpoint",
-                        ),
-                    };
-                    return Ok::<_, std::convert::Infallible>(oauth_http_response(response));
-                }
-
-                let request_host_is_loopback = request_is_direct_loopback_client(
-                    peer_is_loopback,
-                    host_for_origin.as_ref(),
-                    allowed_hosts,
-                    cfg.server.public_url.as_deref(),
-                    req.headers(),
-                );
-                // The device of a `POST /api/sync/push` is resolved here,
-                // once, and handed to the REST layer with the request
-                // (`mcp/device_push.rs`).
-                let pre = crate::mcp::device_push::pre_dispatch(
-                    runtime_auth_policy,
-                    &cfg,
-                    &crate::mcp::device_push::Incoming {
-                        method: &method,
-                        path: &path,
-                        headers: req.headers(),
-                        gui_enabled,
-                        request_host_is_loopback,
-                        rein_http_token: token.as_deref(),
-                    },
-                );
-                if pre.device_push_refused {
-                    crate::mcp::device_push::PUSH_AUTH_FAILURES.note(
-                        &registration_rate_limit_key(peer_addr.ip(), req.headers()),
-                        std::time::Instant::now(),
-                    );
-                }
-                if pre.device_lookup_failed {
-                    // Before the policy's decision: nobody looked at the
-                    // token, so it is neither accepted nor refused.
-                    crate::mcp::device_push::PUSH_LOOKUP_FAILURES.note_unchecked(
-                        &registration_rate_limit_key(peer_addr.ip(), req.headers()),
-                        std::time::Instant::now(),
-                    );
-                    return Ok::<_, std::convert::Infallible>(crate::mcp::rest::push_unavailable());
-                }
-                pre.attach(&mut req);
-                match pre.decision {
-                    crate::auth::AuthDecision::Allow | crate::auth::AuthDecision::OAuthEndpoint => {
-                    }
-                    crate::auth::AuthDecision::Deny(status) => {
-                        if runtime_auth_policy == crate::auth::AuthPolicy::OAuth
-                            && status == hyper::StatusCode::UNAUTHORIZED
-                        {
-                            // Spec-compliant clients (RFC 6750 §3, RFC 9728 §5.1)
-                            // parse the WWW-Authenticate header on /mcp 401s, but
-                            // claude.ai's UI also expects the body to be a
-                            // JSON-RPC envelope; a plain text body becomes "An
-                            // unknown error" with no diagnostic surface. Wrap the
-                            // 401 in a JSON-RPC envelope on /mcp paths while
-                            // preserving the WWW-Authenticate challenge header.
-                            if path.starts_with("/mcp") {
-                                let issuer = crate::auth::oauth::metadata::issuer_from_request(
-                                    req.headers(),
-                                    &cfg,
-                                );
-                                let metadata_path = oauth_protected_resource_metadata_path(&path);
-                                let challenge =
-                                    format!("Bearer resource_metadata=\"{issuer}{metadata_path}\"");
-                                return Ok::<_, std::convert::Infallible>(
-                                    mcp_jsonrpc_error_response(
-                                        hyper::StatusCode::UNAUTHORIZED,
-                                        -32001,
-                                        "authentication required",
-                                        serde_json::Value::Null,
-                                        &[("www-authenticate", challenge)],
-                                    ),
-                                );
-                            }
-                            return Ok::<_, std::convert::Infallible>(oauth_unauthorized_response(
-                                req.headers(),
-                                &cfg,
-                                &path,
-                            ));
-                        }
-                        if path.starts_with("/mcp") {
-                            return Ok::<_, std::convert::Infallible>(mcp_jsonrpc_error_response(
-                                status,
-                                -32001,
-                                "authentication required",
-                                serde_json::Value::Null,
-                                &[],
-                            ));
-                        }
-                        return Ok::<_, std::convert::Infallible>(plain_http_response(
-                            status,
-                            "Unauthorized",
-                        ));
-                    }
-                } // needs_auth
-
-                // H5 (Phase 2.2): /api/* always handled by REST; body bytes are
-                // collected for POST/PUT/PATCH/DELETE before dispatch. GUI asset
-                // paths (non-/api/, non-/mcp when gui_enabled) reuse the body-less
-                // entry point since they never consult the body. /mcp and unknown
-                // paths fall through to MCP dispatch with the original body.
-                if path.starts_with("/api/") {
-                    if pre.public_mutation_blocked {
-                        return Ok::<_, std::convert::Infallible>(plain_http_response(
-                            hyper::StatusCode::FORBIDDEN,
-                            "unauthenticated public HTTP REST cannot mutate state",
-                        ));
-                    }
-                    let response = crate::mcp::rest::handle_api_request(req, &cfg).await;
-                    return Ok::<_, std::convert::Infallible>(response);
-                }
-
-                if gui_enabled && !path.starts_with("/mcp") {
-                    if let Some(response) = crate::mcp::rest::handle_rest_request(&req, &cfg).await
-                    {
-                        return Ok::<_, std::convert::Infallible>(response);
-                    }
-                }
-
-                // /mcp or unmatched path: pass through with original body.
-                // F2 (post-v0.30.1): wrap the body-collect rejection (>1 MiB
-                // cap or transport read error) in a JSON-RPC envelope so
-                // claude.ai surfaces "request body exceeds cap" instead of
-                // the generic "unknown error" produced by the plain
-                // `{"error":"..."}` body from `collect_body_capped`. The
-                // wrap unconditionally targets `/mcp` because non-`/api/`,
-                // non-GUI paths fall through to the MCP service.
-                let (parts, body) = req.into_parts();
-                let body = match collect_mcp_body_or_jsonrpc(body).await {
-                    Ok(body) => body,
-                    Err(response) => return Ok::<_, std::convert::Infallible>(response),
-                };
-                if runtime_auth_policy == crate::auth::AuthPolicy::Public
-                    && !request_host_is_loopback
-                {
-                    if let Some(tool_name) = mcp_body_mutating_tool_name(&body) {
-                        tracing::warn!(
-                            tool = tool_name,
-                            "blocked unauthenticated public HTTP MCP mutating tool call"
-                        );
-                        // Body is already collected at this point; echo the
-                        // request id so claude.ai's UI can correlate the error
-                        // with the originating tool call. Path is necessarily
-                        // `/mcp` (only path that reaches this block), so wrap
-                        // the rejection in a JSON-RPC envelope so the broker
-                        // can surface the actual reason instead of "unknown
-                        // error".
-                        let id = extract_jsonrpc_id(&body);
-                        return Ok::<_, std::convert::Infallible>(mcp_jsonrpc_error_response(
-                            hyper::StatusCode::FORBIDDEN,
-                            -32001,
-                            "unauthenticated public HTTP MCP cannot call mutating tools",
-                            id,
-                            &[],
-                        ));
-                    }
-                }
-                let req = hyper::Request::from_parts(parts, http_body_util::Full::new(body));
-                Ok::<_, std::convert::Infallible>(svc.handle(req).await)
-            }
+            let serving = serving.clone();
+            async move { serve_request(&serving, peer_addr, req).await }
         })
     };
 

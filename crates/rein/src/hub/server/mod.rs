@@ -24,6 +24,8 @@
 pub mod derive;
 pub mod devices;
 #[cfg(test)]
+mod e2e_tests;
+#[cfg(test)]
 mod guard_tests;
 pub mod ingest;
 #[cfg(test)]
