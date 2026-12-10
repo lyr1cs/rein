@@ -920,8 +920,18 @@ impl rusqlite::ToSql for Cell {
 /// last row, as stored, whatever their types.
 pub type Cursor = (Cell, Cell);
 
+/// The largest `seq` a row is read with. A `seq` counts marks and comes
+/// nowhere near this; one above it is damage like a `seq` of the wrong
+/// type ([`PendingRow::Damaged`]), and for the same reason: `MAX(seq) +
+/// 1`, which the triggers and every mark take for a fresh `seq`, leaves
+/// the integers at the top of them, and every `seq` drawn after that is a
+/// real number no page reads. Half the range, so that no sum of a `seq`
+/// that is read and a small number overflows.
+pub const SEQ_CEILING: i64 = i64::MAX / 2;
+
 /// An outbox row whose `memory_id`, `seq` or `forgotten` is not of the
-/// type the column is written with, so that no [`Pending`] can be made of
+/// type the column is written with, or whose `seq` is above
+/// [`SEQ_CEILING`], so that no [`Pending`] can be made of
 /// it. A push sets it aside ([`set_aside`]); it is never resolved.
 pub struct Damaged {
     /// The row is addressed by this: its `memory_id` or `seq` may be a
@@ -963,8 +973,9 @@ impl PendingRow {
 /// Reads the columns `memory_id, seq, forgotten, supersedes, rowid`. Every
 /// value is taken as SQLite hands it out (`Row::get_ref`): one damaged
 /// value must not make the whole page unreadable. A `memory_id` that is
-/// not UTF-8 text, a `seq` that is not an integer, or a `forgotten` that is
-/// not an integer makes the row [`PendingRow::Damaged`]; an unreadable
+/// not UTF-8 text, a `seq` that is not an integer or is above
+/// [`SEQ_CEILING`], or a `forgotten` that is not an integer makes the row
+/// [`PendingRow::Damaged`]; an unreadable
 /// `supersedes` reads as empty ([`read_supersedes`]). Only a `rowid` that
 /// is not an integer fails, and SQLite stores no such thing.
 fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
@@ -974,7 +985,7 @@ fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
         _ => None,
     };
     let seq = match row.get_ref(1)? {
-        ValueRef::Integer(seq) => Some(seq),
+        ValueRef::Integer(seq) if seq <= SEQ_CEILING => Some(seq),
         _ => None,
     };
     let forgotten = match row.get_ref(2)? {
@@ -1019,9 +1030,9 @@ const PENDING_AFTER_SQL: &str =
 /// marked again or moved to the tail while it runs is not met twice.
 ///
 /// No stored value fails a page: a row that cannot be read comes back as
-/// [`PendingRow::Damaged`]. A row whose `seq` is text or a BLOB is on no
-/// page, because such a value is above every bound; [`unpaged`] finds
-/// those.
+/// [`PendingRow::Damaged`]. A row whose `seq` is text or a BLOB, or a
+/// number above [`SEQ_CEILING`], is on no page, because such a value is
+/// above every bound; [`unpaged`] finds those.
 pub fn pending_after(
     store: &SqliteStore,
     after: Option<&Cursor>,
@@ -1041,10 +1052,10 @@ pub fn pending_after(
     Ok(rows)
 }
 
-/// The rows no page reaches: those whose `seq` is above every integer,
-/// which in SQLite's order is every text and every BLOB (and a real number
-/// beyond the integers). All of them are [`PendingRow::Damaged`]. Read off
-/// the index, so it costs one probe while there is none.
+/// The rows no page reaches: those whose `seq` is above [`SEQ_CEILING`],
+/// which in SQLite's order is also every text and every BLOB (and a real
+/// number beyond the integers). All of them are [`PendingRow::Damaged`].
+/// Read off the index, so it costs one probe while there is none.
 ///
 /// Such a row does more than sit there: `MAX(seq)` is that value, and
 /// `MAX(seq) + 1`, which the triggers and every mark use for a fresh
@@ -1056,7 +1067,7 @@ pub fn unpaged(store: &SqliteStore) -> ReinResult<Vec<Damaged>> {
           WHERE seq > ?1 ORDER BY seq, memory_id",
     )?;
     let rows = stmt
-        .query_map(rusqlite::params![i64::MAX], read_pending)?
+        .query_map(rusqlite::params![SEQ_CEILING], read_pending)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows
         .into_iter()
@@ -1070,24 +1081,39 @@ pub fn unpaged(store: &SqliteStore) -> ReinResult<Vec<Damaged>> {
 /// Takes a row that cannot be read out of the way of the walk. One without
 /// a usable `memory_id` is deleted: it identifies nothing, and nothing
 /// could ever be sent for it. Any other is moved to the tail with a fresh
-/// integer `seq`, which is also what repairs a `seq` of the wrong type; a
-/// row whose `forgotten` cannot be read stays damaged and is set aside
-/// again by every push. Addressed by `rowid`: a damaged `memory_id` or
-/// `seq` is not a value a statement can be given to compare with.
+/// integer `seq`, which is also what repairs a `seq` of the wrong type or
+/// above [`SEQ_CEILING`], and a `forgotten` that is not an integer is
+/// written again: 0 while the memory has a row, 1 once it has none. A
+/// memory that is still there was not forgotten; for one that is gone the
+/// flag chooses between a withdraw and a forget, and the forget is the
+/// one that removes at least what the other does. So a set-aside row can
+/// be read by the next push, and no row is set aside by every push.
+///
+/// Addressed by `rowid`, since a damaged `memory_id` or `seq` is not a
+/// value a statement finds a row by, and only while the row still holds
+/// the `seq` and the `memory_id` it was read with (`IS`, which also
+/// compares NULL and values of any type): a row that has taken the place
+/// of the one that was read is left alone.
 pub fn set_aside(store: &SqliteStore, damaged: &Damaged) -> ReinResult<()> {
     let conn = store.conn();
+    let (seq, memory_id) = &damaged.cursor;
     if damaged.nameless {
         conn.execute(
-            "DELETE FROM hub_outbox WHERE rowid = ?1",
-            rusqlite::params![damaged.rowid],
+            "DELETE FROM hub_outbox WHERE rowid = ?1 AND seq IS ?2 AND memory_id IS ?3",
+            rusqlite::params![damaged.rowid, seq, memory_id],
         )?;
     } else {
         conn.execute(
             "UPDATE hub_outbox
                 SET seq = (SELECT CAST(COALESCE(MAX(seq), 0) AS INTEGER) + 1
-                             FROM hub_outbox WHERE seq <= ?2)
-              WHERE rowid = ?1",
-            rusqlite::params![damaged.rowid, i64::MAX],
+                             FROM hub_outbox WHERE seq <= ?4),
+                    forgotten = CASE
+                        WHEN typeof(forgotten) = 'integer' THEN forgotten
+                        WHEN EXISTS (SELECT 1 FROM memories
+                                      WHERE memories.id = hub_outbox.memory_id) THEN 0
+                        ELSE 1 END
+              WHERE rowid = ?1 AND seq IS ?2 AND memory_id IS ?3",
+            rusqlite::params![damaged.rowid, seq, memory_id, SEQ_CEILING],
         )?;
     }
     Ok(())
@@ -1095,7 +1121,8 @@ pub fn set_aside(store: &SqliteStore, damaged: &Damaged) -> ReinResult<()> {
 
 /// The outbox row of one memory id, if it has one that can be read. A row
 /// whose `seq` or `forgotten` is damaged reads as none here: no caller
-/// could do anything with it, and the walk of the next push sets it aside.
+/// could do anything with it, and the walk of the next push sets it aside
+/// and repairs both.
 pub fn pending_entry(store: &SqliteStore, memory_id: &str) -> ReinResult<Option<Pending>> {
     Ok(store
         .conn()
@@ -1110,14 +1137,15 @@ pub fn pending_entry(store: &SqliteStore, memory_id: &str) -> ReinResult<Option<
 }
 
 /// The largest `seq` a page can reach, 0 when there is none: the largest
-/// number in the column, rounded up when it is not an integer. Text and
-/// BLOBs are left out ([`unpaged`]). Read off the index, from its end.
+/// number in the column up to [`SEQ_CEILING`], rounded up when it is not
+/// an integer. Text, BLOBs and numbers above the ceiling are left out
+/// ([`unpaged`]). Read off the index, from its end.
 pub fn max_seq(store: &SqliteStore) -> ReinResult<i64> {
     let top: Option<i64> = store
         .conn()
         .query_row(
             "SELECT seq FROM hub_outbox WHERE seq <= ?1 ORDER BY seq DESC LIMIT 1",
-            rusqlite::params![i64::MAX],
+            rusqlite::params![SEQ_CEILING],
             |row| {
                 Ok(match row.get_ref(0)? {
                     rusqlite::types::ValueRef::Integer(seq) => seq,

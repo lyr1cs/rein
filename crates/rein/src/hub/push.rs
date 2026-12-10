@@ -775,10 +775,12 @@ impl<'a> Pusher<'a> {
     }
 
     /// An outbox row that cannot be read (a `memory_id`, `seq` or
-    /// `forgotten` of the wrong type): one such row must not end the push,
-    /// nor keep the rows on its page from being read. It is moved to the
-    /// tail, or deleted when it has no usable `memory_id`
-    /// ([`outbox::set_aside`]), and counted in `errors`. If that write
+    /// `forgotten` of the wrong type, or a `seq` above
+    /// `outbox::SEQ_CEILING`): one such row must not end the push, nor keep
+    /// the rows on its page from being read. It is moved to the tail with
+    /// values that can be read, or deleted when it has no usable
+    /// `memory_id` ([`outbox::set_aside`]), and counted in `errors`, once:
+    /// the walk that follows reads it as any other row. If that write
     /// fails, the database is at fault and the error ends the push. The
     /// WARN line names nothing.
     fn set_aside(&mut self, damaged: &outbox::Damaged) -> ReinResult<()> {
@@ -6917,24 +6919,205 @@ mod tests {
                     assert!(held(&store, &ids[1]), "{shown}");
                     assert!(outbox_ids(&store).is_empty(), "{shown}");
                 } else {
-                    // Nothing can say what the flag was: the row stays, at
-                    // the tail, and every push says so.
-                    let rows: i64 = store
-                        .conn()
-                        .query_row("SELECT COUNT(*) FROM hub_outbox", [], |r| r.get(0))
-                        .unwrap();
-                    assert_eq!(rows, 1, "{shown}");
+                    // M10: moving the row also wrote the flag again, from
+                    // whether the memory is still there (it is: not
+                    // forgotten). The next push sends it and is `ok`; the
+                    // row is not set aside by every push for ever.
                     let later = ltm(&store, "later");
                     let report = push_paged(&store, page_size, false);
                     assert_eq!(
                         (report.result, report.errors, report.upserted),
-                        ("partial", 1, 1),
+                        ("ok", 0, 2),
                         "{shown}"
                     );
-                    assert!(held(&store, &later), "{shown}");
+                    assert!(held(&store, &later) && held(&store, &ids[1]), "{shown}");
+                    assert!(outbox_ids(&store).is_empty(), "{shown}");
                 }
             }
         }
+    }
+
+    /// M10: a row whose `forgotten` cannot be read and whose memory is
+    /// gone is sent as a forget: the stronger of the two removals it can
+    /// have stood for.
+    #[test]
+    fn an_unreadable_forgotten_of_a_memory_that_is_gone_is_sent_as_a_forget() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "one");
+        assert_eq!(push(&store).upserted, 1);
+        store.delete(&id).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET forgotten = 'x' WHERE memory_id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        let report = push(&store);
+        assert_eq!((report.result, report.errors), ("partial", 1), "{report:?}");
+        let report = push(&store);
+        assert_eq!(
+            (
+                report.result,
+                report.errors,
+                report.forgotten,
+                report.withdrawn
+            ),
+            ("ok", 0, 1, 0),
+            "{report:?}"
+        );
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// M10: a row with more than one damaged value is one error, in a push
+    /// and in a dry run.
+    #[test]
+    fn a_row_with_two_damaged_values_is_counted_once() {
+        for damage in [
+            "seq = 'abc', forgotten = 'x'",
+            "seq = 1e300, forgotten = x'ff'",
+            "seq = 1.5, forgotten = 0.5",
+        ] {
+            let stub = accepting_stub();
+            let store = hub_store(&stub.url);
+            let ids = [ltm(&store, "one"), ltm(&store, "two")];
+            store
+                .conn()
+                .execute(
+                    &format!("UPDATE hub_outbox SET {damage} WHERE memory_id = ?1"),
+                    rusqlite::params![ids[1]],
+                )
+                .unwrap();
+            let report = push_paged(&store, PAGE_SIZE, true);
+            assert_eq!((report.result, report.errors), ("dry_run", 1), "{damage}");
+            let report = push_paged(&store, PAGE_SIZE, false);
+            assert_eq!((report.result, report.errors), ("partial", 1), "{damage}");
+            let report = push_paged(&store, PAGE_SIZE, false);
+            assert_eq!((report.result, report.errors), ("ok", 0), "{damage}");
+            assert!(ids.iter().all(|id| held(&store, id)), "{damage}");
+        }
+    }
+
+    /// M10: a row whose `seq` is the largest integer there is. `MAX(seq) +
+    /// 1`, which every later mark takes, is then no integer any more. The
+    /// push moves that row down and the queue goes on: what is marked
+    /// afterwards has an integer `seq` and is sent.
+    #[test]
+    fn a_seq_at_the_top_of_the_integers_does_not_stall_the_queue() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        // A row that stays: short-term memories are not uploaded, and a
+        // marked one is settled by a push; this one is put there by hand
+        // for an id that waits (a memory that does not exist yet settles
+        // as nothing, so it is made to wait by the item limit instead).
+        let stuck = ltm(&store, "the one at the top");
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET seq = ?2 WHERE memory_id = ?1",
+                rusqlite::params![stuck, i64::MAX],
+            )
+            .unwrap();
+        let next = ltm(&store, "marked after it");
+        let seq_type = |id: &str| -> String {
+            store
+                .conn()
+                .query_row(
+                    "SELECT typeof(seq) FROM hub_outbox WHERE memory_id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(seq_type(&next), "real", "the next mark overflowed");
+
+        // A push that may send nothing still repairs the queue.
+        let report = push_limited(&store, 0);
+        assert_eq!(report.upserted, 0);
+        assert_eq!(seq_type(&next), "integer");
+        assert_eq!(seq_type(&stuck), "integer");
+        let top: i64 = store
+            .conn()
+            .query_row("SELECT MAX(seq) FROM hub_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert!(top < i64::MAX / 2, "{top}");
+        let later = ltm(&store, "marked later still");
+        assert_eq!(seq_type(&later), "integer");
+
+        let report = push(&store);
+        assert_eq!((report.result, report.upserted), ("ok", 3), "{report:?}");
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// M10: a damaged row is set aside only while it is still the row that
+    /// was read: another row that has taken its rowid since is left alone.
+    #[test]
+    fn set_aside_leaves_a_row_that_took_the_damaged_rows_place() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let conn = store.conn();
+        conn.execute_batch(
+            "INSERT INTO hub_outbox (memory_id, seq, enqueued_at) VALUES ('damaged', 'abc', 't')",
+        )
+        .unwrap();
+        let damaged = outbox::unpaged(&store).unwrap().remove(0);
+        let rowid: i64 = conn
+            .query_row(
+                "SELECT rowid FROM hub_outbox WHERE memory_id = 'damaged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // The damaged row goes, and a sound row gets its rowid.
+        conn.execute_batch("DELETE FROM hub_outbox WHERE memory_id = 'damaged'")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO hub_outbox (rowid, memory_id, seq, enqueued_at)
+             VALUES (?1, 'sound', 7, 't')",
+            rusqlite::params![rowid],
+        )
+        .unwrap();
+        outbox::set_aside(&store, &damaged).unwrap();
+        let seq: i64 = conn
+            .query_row(
+                "SELECT seq FROM hub_outbox WHERE memory_id = 'sound'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seq, 7, "the sound row was not moved");
+
+        // And one without a usable id is deleted only while it is there.
+        conn.execute_batch(
+            "DELETE FROM hub_outbox;
+             INSERT INTO hub_outbox (memory_id, seq, enqueued_at) VALUES (NULL, 3, 't');",
+        )
+        .unwrap();
+        let nameless = outbox::pending_after(&store, None, i64::MAX / 4, 10)
+            .unwrap()
+            .into_iter()
+            .find_map(|row| match row {
+                outbox::PendingRow::Damaged(damaged) => Some(damaged),
+                outbox::PendingRow::Entry(_) => None,
+            })
+            .unwrap();
+        let rowid: i64 = conn
+            .query_row("SELECT rowid FROM hub_outbox", [], |r| r.get(0))
+            .unwrap();
+        conn.execute_batch("DELETE FROM hub_outbox").unwrap();
+        conn.execute(
+            "INSERT INTO hub_outbox (rowid, memory_id, seq, enqueued_at)
+             VALUES (?1, 'sound', 3, 't')",
+            rusqlite::params![rowid],
+        )
+        .unwrap();
+        outbox::set_aside(&store, &nameless).unwrap();
+        assert_eq!(
+            outbox_ids(&store),
+            ["sound"],
+            "the sound row was not deleted"
+        );
     }
 
     /// A row whose `memory_id` is not usable text identifies nothing: the
