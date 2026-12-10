@@ -37,6 +37,8 @@ use crate::types::error::{ReinError, ReinResult};
 pub const HUB_TOKEN_SECRET: &str = "REIN_HUB_TOKEN";
 
 /// A request body stays under this size; one larger item is sent alone.
+/// After a request got no answer in time a push holds its requests to
+/// less ([`RequestLimit`]).
 pub const MAX_REQUEST_BYTES: usize = 512 * 1024;
 
 /// A request holds at most this many items. The hub applies each item in a
@@ -51,6 +53,74 @@ pub const MAX_REQUEST_ITEMS: usize = 500;
 pub(crate) const PUSH_LOCK_SUFFIX: &str = ".hub_push.lock";
 
 const PAGE_SIZE: usize = 200;
+
+/// How much one request may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestLimit {
+    pub bytes: usize,
+    pub items: usize,
+}
+
+impl RequestLimit {
+    /// What a request holds while none has timed out.
+    pub(crate) const FULL: Self = Self {
+        bytes: MAX_REQUEST_BYTES,
+        items: MAX_REQUEST_ITEMS,
+    };
+
+    /// The limit recorded on this device: [`Self::FULL`] without a
+    /// record, and for one that cannot be read. What is read is brought
+    /// into the range a request can have.
+    pub(crate) fn read(conn: &rusqlite::Connection) -> Self {
+        let stored = state::get(conn, state::KEY_REQUEST_LIMIT).ok().flatten();
+        let parsed = stored.as_deref().and_then(|stored| {
+            let (bytes, items) = stored.split_once(':')?;
+            Some((bytes.parse::<usize>().ok()?, items.parse::<usize>().ok()?))
+        });
+        match parsed {
+            Some((bytes, items)) => Self {
+                bytes: bytes.clamp(1, MAX_REQUEST_BYTES),
+                items: items.clamp(1, MAX_REQUEST_ITEMS),
+            },
+            None => Self::FULL,
+        }
+    }
+
+    /// Records this limit; the full size is no record.
+    fn store(self, conn: &rusqlite::Connection) -> ReinResult<()> {
+        if self == Self::FULL {
+            state::remove(conn, state::KEY_REQUEST_LIMIT)
+        } else {
+            state::set(
+                conn,
+                state::KEY_REQUEST_LIMIT,
+                &format!("{}:{}", self.bytes, self.items),
+            )
+        }
+    }
+
+    /// The limit after a request of `bytes` and `items` (two or more) got
+    /// no answer in time under this one: half of the items that request
+    /// held, and half of the bytes its items took (what every request
+    /// carries around its items is not halved), so the next is smaller
+    /// whatever the limit was, down to one item.
+    fn after_timeout(self, bytes: usize, items: usize) -> Self {
+        let around = envelope_start().len() + ENVELOPE_END.len();
+        Self {
+            bytes: (around + bytes.saturating_sub(around) / 2).clamp(1, self.bytes),
+            items: (items / 2).clamp(1, self.items),
+        }
+    }
+
+    /// The limit after a push that ran to its end: twice as much, up to
+    /// the full size.
+    fn grown(self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_mul(2).min(MAX_REQUEST_BYTES),
+            items: self.items.saturating_mul(2).min(MAX_REQUEST_ITEMS),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PushOptions {
@@ -96,7 +166,8 @@ pub struct PushReport {
     pub remaining: usize,
     /// `ok`, `not_accepted` (ran to its end and sent at least one item, and
     /// the hub accepted none), `partial` (ran to its end, but `errors`
-    /// entries were skipped), `unauthorized`, `unreachable`, `protocol`, `config`, `busy`,
+    /// entries were skipped), `unauthorized`, `forbidden`, `unreachable`
+    /// (also a request that got no answer in time), `protocol`, `config`, `busy`,
     /// `lock_error`, `disabled`, `wrong_database` or `dry_run`. A push that
     /// fails with a local error returns no report; `hub_state` then records
     /// `error`.
@@ -291,6 +362,17 @@ fn push_checked(
     reconcile_if_due(store, chrono::Utc::now());
 
     pusher.run(page_size)?;
+    if pusher.stopped.is_none() {
+        // Every request of this push was answered in time.
+        if pusher.sent_any && pusher.limit != RequestLimit::FULL {
+            pusher.limit.grown().store(conn)?;
+        }
+        // And it went through the whole queue, so whatever item once got
+        // no answer alone was among them.
+        if pusher.queued < pusher.max_items {
+            state::remove(conn, state::KEY_SLOW_ITEM_AT)?;
+        }
+    }
     let mut report = pusher.report;
     report.result = outcome(pusher.stopped, pusher.sent_any, &report);
     report.remaining = outbox::pending_count(store)?;
@@ -370,7 +452,8 @@ fn result_of(error: PushError) -> &'static str {
     match error {
         PushError::Config => "config",
         PushError::Unauthorized => "unauthorized",
-        PushError::Unreachable => "unreachable",
+        PushError::Forbidden => "forbidden",
+        PushError::Unreachable | PushError::Timeout => "unreachable",
         PushError::Protocol => "protocol",
         // Handled where it occurs; a refusal that reaches here is the
         // hub's, not the network's.
@@ -561,6 +644,9 @@ struct Pusher<'a> {
     sent_any: bool,
     /// Set when the push must stop: the result to report.
     stopped: Option<&'static str>,
+    /// How much one request of this push holds: read once, when the push
+    /// starts ([`RequestLimit::read`]).
+    limit: RequestLimit,
     batch: Vec<Queued>,
     /// Size of the request body the batch makes.
     batch_bytes: usize,
@@ -597,6 +683,7 @@ impl<'a> Pusher<'a> {
             settled_any: false,
             sent_any: false,
             stopped: None,
+            limit: RequestLimit::read(store.conn()),
             batch: Vec::new(),
             batch_bytes: 0,
             listed: outbox::Listed::new(),
@@ -899,8 +986,8 @@ impl<'a> Pusher<'a> {
             // The request being filled ends here: this item would take it
             // past its bytes, or it holds as many items as a request may.
             if !self.batch.is_empty()
-                && (self.batch_bytes + 1 + item.len() > MAX_REQUEST_BYTES
-                    || self.batch.len() >= MAX_REQUEST_ITEMS)
+                && (self.batch_bytes + 1 + item.len() > self.limit.bytes
+                    || self.batch.len() >= self.limit.items)
             {
                 let conn = self.store.conn();
                 let repaired = self.repaired.get();
@@ -1125,6 +1212,10 @@ impl<'a> Pusher<'a> {
                             break;
                         }
                         Err(PushError::Status(_)) => self.reject(queued)?,
+                        Err(PushError::Timeout) => {
+                            self.timed_out(one)?;
+                            break;
+                        }
                         Err(error) => {
                             self.stop(error);
                             break;
@@ -1133,8 +1224,41 @@ impl<'a> Pusher<'a> {
                 }
             }
             Err(PushError::Status(_)) => self.reject(all[0])?,
+            Err(PushError::Timeout) => self.timed_out(&all)?,
             Err(error) => self.stop(error),
         }
+        Ok(())
+    }
+
+    /// A request that got no answer within the time one request is given
+    /// ([`PushError::Timeout`]): the push stops, and what it leaves makes
+    /// the next push able to get further.
+    ///
+    /// A request of several items: the next push holds its requests to
+    /// half of what this one held, in bytes and in items
+    /// ([`RequestLimit::after_timeout`]), recorded in `hub_state`. Its
+    /// items stay where they are in the queue.
+    ///
+    /// A request of one item cannot be made smaller. The item goes to the
+    /// tail like any that went out and got no usable answer
+    /// ([`Pusher::unanswered`]), so the rest of the queue is not behind
+    /// it, and the time is recorded for `rein hub status`
+    /// ([`state::KEY_SLOW_ITEM_AT`]).
+    fn timed_out(&mut self, sent: &[&Queued]) -> ReinResult<()> {
+        let conn = self.store.conn();
+        if let [alone] = sent {
+            self.unanswered(alone)?;
+            state::set(
+                conn,
+                state::KEY_SLOW_ITEM_AT,
+                &chrono::Utc::now().to_rfc3339(),
+            )?;
+        } else {
+            self.limit
+                .after_timeout(request_body(sent).len(), sent.len())
+                .store(conn)?;
+        }
+        self.stop(PushError::Timeout);
         Ok(())
     }
 
@@ -1702,7 +1826,7 @@ mod tests {
     fn a_refused_token_or_an_unavailable_hub_stops_the_push_with_nothing_settled() {
         for (status, result) in [
             (401, "unauthorized"),
-            (403, "unauthorized"),
+            (403, "forbidden"),
             (503, "unreachable"),
             (429, "unreachable"),
         ] {
@@ -1712,6 +1836,204 @@ mod tests {
             let report = push(&store);
             assert_nothing_settled(&store, &ids, &report, result);
             assert_eq!(stub.requests().len(), 1, "HTTP {status}: stopped at once");
+        }
+    }
+
+    // ── a request that gets no answer in time ───────────────────────────
+
+    /// The time one request is given in these tests, and how long the
+    /// stub sleeps to exceed it.
+    const REQUEST_TIME: std::time::Duration = std::time::Duration::from_millis(1000);
+    const TOO_LONG: std::time::Duration = std::time::Duration::from_millis(1600);
+
+    fn impatient() -> Settings {
+        Settings {
+            transport: Transport {
+                timeout: REQUEST_TIME,
+                ..Transport::for_test()
+            },
+            ..settings()
+        }
+    }
+
+    fn push_impatiently(store: &SqliteStore) -> PushReport {
+        run_push_with(store, &config(), PushOptions::default(), impatient()).unwrap()
+    }
+
+    /// The stub serves one request at a time: after one it was too slow
+    /// for, it is still asleep.
+    fn let_the_stub_wake() {
+        std::thread::sleep(TOO_LONG - REQUEST_TIME + std::time::Duration::from_millis(200));
+    }
+
+    /// A request of four items gets no answer in time. The push stops,
+    /// and the next one sends requests of half as many items, which are
+    /// answered: everything is delivered. A push that ran to its end lets
+    /// the next request be twice as large again.
+    #[test]
+    fn after_a_request_timed_out_the_next_push_sends_smaller_requests() {
+        let stub = StubServer::start_with(|req| {
+            if items(req).len() > 2 {
+                std::thread::sleep(TOO_LONG);
+            }
+            accept(req)
+        });
+        let store = hub_store(&stub.url);
+        for n in 0..4 {
+            ltm(&store, &format!("memory number {n}"));
+        }
+        let report = push_impatiently(&store);
+        assert_eq!(report.result, "unreachable", "{report:?}");
+        assert_eq!(report.remaining, 4);
+        assert_eq!(RequestLimit::read(store.conn()).items, 2);
+        let_the_stub_wake();
+
+        let report = push_impatiently(&store);
+        assert_eq!(report.result, "ok", "{report:?}");
+        assert_eq!(report.upserted, 4);
+        let sizes: Vec<usize> = stub.requests().iter().map(|req| items(req).len()).collect();
+        assert_eq!(sizes, [4, 2, 2]);
+        assert_eq!(
+            RequestLimit::read(store.conn()).items,
+            4,
+            "twice as many after a push that ran to its end"
+        );
+        // And back at the full size the record is gone.
+        let mut pushes = 0;
+        while RequestLimit::read(store.conn()) != RequestLimit::FULL {
+            pushes += 1;
+            assert!(pushes < 40, "the limit never came back to the full size");
+            ltm(&store, &format!("one more, number {pushes}"));
+            assert_eq!(push_impatiently(&store).result, "ok");
+        }
+        assert_eq!(RequestLimit::read(store.conn()), RequestLimit::FULL);
+        assert_eq!(
+            state::get(store.conn(), state::KEY_REQUEST_LIMIT).unwrap(),
+            None
+        );
+    }
+
+    /// An item that gets no answer in time even alone goes to the tail,
+    /// so the rest of the queue is not behind it, and the status says so
+    /// until a push has gone through the whole queue.
+    #[test]
+    fn an_item_that_times_out_alone_goes_to_the_tail_and_is_reported() {
+        let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stub = StubServer::start_with({
+            let slow = slow.clone();
+            move |req| {
+                let heavy = items(req).iter().any(|item| {
+                    item["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("heavy"))
+                });
+                if heavy && slow.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(TOO_LONG);
+                }
+                accept(req)
+            }
+        });
+        let store = hub_store(&stub.url);
+        let heavy = ltm(&store, "the heavy one");
+        let light = ltm(&store, "the light one");
+        let status = |store: &SqliteStore| {
+            crate::hub::admin::diagnose_with(
+                store,
+                &config(),
+                &TokenSource::Fixed(Some(TOKEN.to_string())),
+            )
+            .unwrap()
+        };
+
+        // Both in one request: no answer in time; then one item each.
+        assert_eq!(push_impatiently(&store).result, "unreachable");
+        assert_eq!(RequestLimit::read(store.conn()).items, 1);
+        assert_eq!(status(&store).status.slow_item_at, None);
+        let_the_stub_wake();
+
+        // The heavy one alone gets none either: to the tail.
+        let report = push_impatiently(&store);
+        assert_eq!(report.result, "unreachable", "{report:?}");
+        assert_eq!(report.unanswered, 1);
+        assert_eq!(outbox_ids(&store), [light.clone(), heavy.clone()]);
+        let found = status(&store);
+        assert!(found.status.slow_item_at.is_some());
+        assert!(
+            found.warnings.iter().any(|w| w.contains("a single item")),
+            "{:?}",
+            found.warnings
+        );
+        assert!(found.status.render().contains("slow item:"));
+        assert!(!found.status.render().contains(&heavy));
+        let_the_stub_wake();
+
+        // The light one is delivered although the heavy one still is not.
+        let report = push_impatiently(&store);
+        assert_eq!(report.upserted, 1, "{report:?}");
+        assert!(held(&store, &light) && !held(&store, &heavy));
+        assert!(status(&store).status.slow_item_at.is_some(), "still so");
+        let_the_stub_wake();
+
+        // Once it gets through, a push that went through the whole queue
+        // takes the note away.
+        slow.store(false, std::sync::atomic::Ordering::SeqCst);
+        let report = push_impatiently(&store);
+        assert_eq!(report.result, "ok", "{report:?}");
+        assert!(held(&store, &heavy));
+        assert_eq!(status(&store).status.slow_item_at, None);
+        assert!(!status(&store).status.render().contains("slow item:"));
+    }
+
+    /// What is not about the time a transfer takes leaves the size of a
+    /// request alone: a hub that cannot take a push now, a refusal, a
+    /// connection that is refused.
+    #[test]
+    fn only_a_timeout_makes_requests_smaller() {
+        for status in [503, 429, 401, 403] {
+            let stub = StubServer::start_with(move |req| (status, accept(req).1));
+            let store = hub_store(&stub.url);
+            ltm(&store, "one");
+            ltm(&store, "two");
+            push_impatiently(&store);
+            assert_eq!(
+                state::get(store.conn(), state::KEY_REQUEST_LIMIT).unwrap(),
+                None,
+                "HTTP {status}"
+            );
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let store = hub_store(&url);
+        ltm(&store, "one");
+        ltm(&store, "two");
+        assert_eq!(push_impatiently(&store).result, "unreachable");
+        assert_eq!(
+            state::get(store.conn(), state::KEY_REQUEST_LIMIT).unwrap(),
+            None
+        );
+    }
+
+    /// A recorded limit that cannot be read, or is out of range, is the
+    /// full size or the nearest size a request can have.
+    #[test]
+    fn a_damaged_request_limit_is_read_as_a_usable_one() {
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        assert_eq!(RequestLimit::read(conn), RequestLimit::FULL);
+        for (stored, bytes, items) in [
+            ("1000:7", 1000, 7),
+            ("0:0", 1, 1),
+            ("99999999999:99999", MAX_REQUEST_BYTES, MAX_REQUEST_ITEMS),
+            ("nonsense", MAX_REQUEST_BYTES, MAX_REQUEST_ITEMS),
+            ("12", MAX_REQUEST_BYTES, MAX_REQUEST_ITEMS),
+        ] {
+            state::set(conn, state::KEY_REQUEST_LIMIT, stored).unwrap();
+            assert_eq!(
+                RequestLimit::read(conn),
+                RequestLimit { bytes, items },
+                "{stored}"
+            );
         }
     }
 

@@ -46,6 +46,13 @@ pub const KEY_PUSH_AFTER_GC: &str = "push_after_gc";
 pub const KEY_EVER_ENABLED: &str = "ever_enabled";
 pub const KEY_LAST_PUSH_AT: &str = "last_push_at";
 pub const KEY_LAST_PUSH_RESULT: &str = "last_push_result";
+/// The size a request is held to after one got no answer in time:
+/// `<bytes>:<items>`, written and read by `crate::hub::push::RequestLimit`.
+/// No row means the full size.
+pub const KEY_REQUEST_LIMIT: &str = "request_limit";
+/// When a request that held a single item last got no answer in time
+/// (RFC 3339). Removed by a push that ran through the whole queue.
+pub const KEY_SLOW_ITEM_AT: &str = "slow_item_at";
 /// When the outbox was last reconciled (RFC 3339):
 /// [`crate::hub::outbox::reconcile`] writes it in the transaction of the
 /// marking, for `rein hub enable` and for the push that finds it due

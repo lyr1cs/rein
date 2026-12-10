@@ -25,11 +25,23 @@ pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub enum PushError {
     /// The hub URL cannot be used; no request was made.
     Config,
-    /// The hub refused the token (HTTP 401 or 403), or there is none, or
-    /// it cannot be sent as a header value.
+    /// The hub refused the token (HTTP 401), or there is none, or it
+    /// cannot be sent as a header value.
     Unauthorized,
-    /// No usable answer: transport failure, timeout, HTTP 408, 429 or 5xx.
+    /// The hub's side refused the request with HTTP 403. A hub answers a
+    /// token it does not know with 401, so this is not about the token:
+    /// the host name of the URL is not one the hub accepts
+    /// (`[server].allowed_hosts`), or something in front of the hub
+    /// refused the request.
+    Forbidden,
+    /// No usable answer: transport failure, a connection that could not
+    /// be made in time, HTTP 408, 429 or 5xx.
     Unreachable,
+    /// The connection was made and the request got no answer within the
+    /// time one request is given ([`Transport::timeout`]), which runs
+    /// from the start of the request to the end of the answer and so
+    /// includes sending the body.
+    Timeout,
     /// A 2xx answer whose body is not a push response of this protocol, or
     /// is larger than [`MAX_RESPONSE_BYTES`].
     Protocol,
@@ -274,11 +286,12 @@ impl HubClient {
             .body(body)
             .send()
             .await
-            .map_err(|_| PushError::Unreachable)?;
+            .map_err(|error| transport_failure(&error))?;
         let status = response.status().as_u16();
         match status {
             200..=299 => {}
-            401 | 403 => return Err(PushError::Unauthorized),
+            401 => return Err(PushError::Unauthorized),
+            403 => return Err(PushError::Forbidden),
             408 | 429 | 500..=599 => return Err(PushError::Unreachable),
             other => return Err(PushError::Status(other)),
         }
@@ -292,7 +305,11 @@ impl HubClient {
         }
         let mut response = response;
         let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| PushError::Unreachable)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| transport_failure(&error))?
+        {
             if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(PushError::Protocol);
             }
@@ -304,6 +321,19 @@ impl HubClient {
             return Err(PushError::Protocol);
         }
         Ok(answer)
+    }
+}
+
+/// What a request that failed in transport is reported as:
+/// [`PushError::Timeout`] when it ran out of the time one request is
+/// given after its connection was made, [`PushError::Unreachable`] for
+/// everything else, a connection that could not be made in time included.
+/// Only the first says something about the size of the request.
+fn transport_failure(error: &reqwest::Error) -> PushError {
+    if error.is_timeout() && !error.is_connect() {
+        PushError::Timeout
+    } else {
+        PushError::Unreachable
     }
 }
 
@@ -521,7 +551,7 @@ mod tests {
     async fn statuses_map_to_errors() {
         for (status, expected) in [
             (401, PushError::Unauthorized),
-            (403, PushError::Unauthorized),
+            (403, PushError::Forbidden),
             (408, PushError::Unreachable),
             (429, PushError::Unreachable),
             (500, PushError::Unreachable),
@@ -815,7 +845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_hub_times_out_as_unreachable() {
+    async fn a_hub_that_answers_too_late_is_a_timeout() {
         let stub = StubServer::start_with(|_| {
             std::thread::sleep(Duration::from_millis(1500));
             (200, OK_BODY.to_string())
@@ -829,7 +859,7 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(
             client.push(&request()).await.err(),
-            Some(PushError::Unreachable)
+            Some(PushError::Timeout)
         );
         assert!(started.elapsed() < Duration::from_millis(1200));
     }

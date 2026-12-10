@@ -307,6 +307,19 @@ pub struct HubStatus {
     /// When the outbox was last reconciled: by `rein hub enable`, or by a
     /// push that found the last time more than a day back.
     pub last_reconcile_at: Option<String>,
+    /// How many bytes and items a request is held to after one got no
+    /// answer in time; `None` at the full size.
+    pub request_limit: Option<RequestLimitStatus>,
+    /// When a request that held a single item last got no answer in
+    /// time.
+    pub slow_item_at: Option<String>,
+}
+
+/// [`HubStatus::request_limit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RequestLimitStatus {
+    pub bytes: usize,
+    pub items: usize,
 }
 
 fn count(store: &SqliteStore, sql: &str) -> ReinResult<usize> {
@@ -348,6 +361,13 @@ pub(crate) fn status_with(
         last_push_at: state::get(conn, state::KEY_LAST_PUSH_AT)?,
         last_push_result: state::get(conn, state::KEY_LAST_PUSH_RESULT)?,
         last_reconcile_at: state::get(conn, state::KEY_LAST_RECONCILE_AT)?,
+        request_limit: Some(crate::hub::push::RequestLimit::read(conn))
+            .filter(|limit| *limit != crate::hub::push::RequestLimit::FULL)
+            .map(|limit| RequestLimitStatus {
+                bytes: limit.bytes,
+                items: limit.items,
+            }),
+        slow_item_at: state::get(conn, state::KEY_SLOW_ITEM_AT)?,
     })
 }
 
@@ -360,7 +380,7 @@ impl HubStatus {
             (None, Some(result)) => result.clone(),
             _ => "never".to_string(),
         };
-        format!(
+        let mut out = format!(
             "hub sync:      {}\n\
              hub:           {}\n\
              token:         {}\n\
@@ -379,7 +399,21 @@ impl HubStatus {
             self.tombstones,
             last,
             self.last_reconcile_at.as_deref().unwrap_or("never"),
-        )
+        );
+        if let Some(limit) = self.request_limit {
+            out.push_str(&format!(
+                "requests:      held to {} items and {} bytes each, since one got no answer in \
+                 time; twice as much after each push that runs to its end\n",
+                limit.items, limit.bytes
+            ));
+        }
+        if let Some(at) = &self.slow_item_at {
+            out.push_str(&format!(
+                "slow item:     a request with a single item got no answer in time at {at}; \
+                 the item stays pending and every push sends it again\n"
+            ));
+        }
+        out
     }
 }
 
@@ -427,6 +461,9 @@ pub(crate) fn diagnose_with(
         if let Some(result) = status.last_push_result.as_deref().filter(|r| *r != "ok") {
             warnings.push(format!("the last push ended with `{result}`"));
         }
+        if status.slow_item_at.is_some() {
+            warnings.push(SLOW_ITEM.into());
+        }
     }
     // Whatever the switch says: the notes are gated on this value.
     let conn = store.conn();
@@ -454,6 +491,12 @@ pub(crate) fn diagnose_with(
     }
     Ok(HubDiagnosis { status, warnings })
 }
+
+/// The warning while `rein hub status` shows a slow item.
+pub const SLOW_ITEM: &str = "a request that held a single item got no answer within the time \
+a request is given. The item stays pending and every push sends it again, after the others. \
+Either the connection is too slow for an item of its size, or the hub takes too long to answer \
+(`rein doctor` on the hub)";
 
 /// The warning for an `ever_enabled` that holds anything but the text `1`.
 pub const EVER_ENABLED_DAMAGED: &str = "the setting `ever_enabled` holds a value other than `1`: \
@@ -662,7 +705,16 @@ pub fn render_push(report: &PushReport) -> String {
         "unauthorized" => {
             "the hub token is missing or was refused; set it with `rein keys set REIN_HUB_TOKEN`"
         }
-        "unreachable" => "the hub did not answer; what is pending stays pending",
+        "forbidden" => {
+            "the request was refused with 403, which is not about the token (a hub answers a \
+             token it does not know with 401): either the host name in the hub URL is not one \
+             the hub accepts (on the hub, list it in `[server].allowed_hosts`), or a proxy in \
+             front of the hub refused the request"
+        }
+        "unreachable" => {
+            "the hub did not answer, or not in time; what is pending stays pending (`rein hub \
+             status` shows it when the next push sends smaller requests)"
+        }
         "protocol" => {
             "the URL did not answer like a rein hub's push endpoint of this version; check the \
              hub URL"
@@ -1564,6 +1616,8 @@ mod tests {
                 last_push_at: None,
                 last_push_result: None,
                 last_reconcile_at: None,
+                request_limit: None,
+                slow_item_at: None,
             }
         );
         assert_eq!(
