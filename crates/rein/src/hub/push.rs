@@ -377,6 +377,11 @@ impl Queued {
         std::iter::once(self.pending.memory_id.as_str()).chain(replaced.iter().map(String::as_str))
     }
 
+    /// Whether the item may only be sent while its memory is live.
+    fn needs_live(&self) -> bool {
+        matches!(self.resolution, Resolution::Upsert { .. })
+    }
+
     /// The `rev` the item went out with.
     fn rev(&self) -> Option<u64> {
         match &self.resolution {
@@ -473,6 +478,18 @@ impl<'a> Pusher<'a> {
     }
 
     fn run(&mut self, page_size: usize) -> ReinResult<()> {
+        let walked = self.walk(page_size);
+        if walked.is_err() {
+            // Best effort: the failure that is being returned may well keep
+            // this from being written too. A mark that stays only makes a
+            // later push say more than it must.
+            let unsent = std::mem::take(&mut self.batch);
+            let _ = self.abandon(&unsent);
+        }
+        walked
+    }
+
+    fn walk(&mut self, page_size: usize) -> ReinResult<()> {
         // Rows above this were marked, or moved to the tail, after the
         // push began; they wait for the next one.
         let bound = outbox::max_seq(self.store)?;
@@ -625,20 +642,37 @@ impl<'a> Pusher<'a> {
             .block_on(self.client.push_body(request_body(items)))
     }
 
-    /// The last look before a request leaves: in one short transaction,
-    /// every queued item is checked against the database
-    /// ([`outbox::still_current`]), and one that may no longer be sent is
+    /// The last look before a request leaves, in one short transaction
+    /// whose commit is synced ([`state::with_full_sync`]).
+    ///
+    /// Every queued item is checked against the database
+    /// ([`outbox::still_current`]). One that may no longer be sent is
     /// dropped from the request, with what its draw wrote to `hub_sent`
-    /// taken back. Its outbox row has a newer `seq` (or its memory is no
-    /// longer live) and is left for a later walk. Returns the items to
-    /// send.
-    fn recheck(&mut self, batch: Vec<Queued>) -> ReinResult<Vec<Queued>> {
+    /// taken back; its outbox row has a newer `seq` (or its memory is no
+    /// longer live) and is left for a later walk.
+    ///
+    /// The sync is what makes the marks of the items that do go durable
+    /// before the hub can act on them: without it a power failure could
+    /// lose a committed `?` after the hub applied the request, and a later
+    /// forget of that memory would send nothing. One sync per request. The
+    /// transaction draws a `rev` it does not use, so that it always writes.
+    ///
+    /// With `sent_before` the items already went out once in this push (in
+    /// a request the hub refused as a whole): one that is dropped now keeps
+    /// its mark, because the hub may hold it.
+    ///
+    /// Returns, for each item, whether it is to be sent.
+    fn last_look(&self, batch: &[Queued], sent_before: bool) -> ReinResult<Vec<bool>> {
         let conn = self.store.conn();
-        let current = outbox::in_transaction(conn, || {
+        state::with_full_sync(conn, || {
+            state::next_rev(conn)?;
             let mut current = Vec::with_capacity(batch.len());
-            for queued in &batch {
-                let needs_live = matches!(queued.resolution, Resolution::Upsert { .. });
-                current.push(outbox::still_current(conn, &queued.pending, needs_live)?);
+            for queued in batch {
+                current.push(outbox::still_current(
+                    conn,
+                    &queued.pending,
+                    queued.needs_live(),
+                )?);
             }
             let keep: std::collections::HashSet<&str> = batch
                 .iter()
@@ -647,28 +681,57 @@ impl<'a> Pusher<'a> {
                 .flat_map(|(queued, _)| queued.touches())
                 .collect();
             for (queued, current) in batch.iter().zip(&current) {
-                if !current {
+                if !current && !sent_before {
                     outbox::restore_marks(conn, &queued.marks, &keep)?;
                 }
             }
             Ok(current)
-        })?;
-        Ok(batch
-            .into_iter()
-            .zip(current)
-            .filter_map(|(queued, current)| current.then_some(queued))
-            .collect())
+        })
     }
 
-    /// Sends what is waiting and records the answers. Nothing is sent once
-    /// the push has stopped.
+    /// Items that were resolved and will not be sent by this push: what
+    /// their draws wrote to `hub_sent` is taken back in one transaction, so
+    /// that no id is left saying the hub may hold what never left. Their
+    /// outbox rows stay as they are.
+    fn abandon(&self, unsent: &[Queued]) -> ReinResult<()> {
+        if unsent.is_empty() {
+            return Ok(());
+        }
+        let conn = self.store.conn();
+        let keep = std::collections::HashSet::new();
+        outbox::in_transaction(conn, || {
+            for queued in unsent {
+                outbox::restore_marks(conn, &queued.marks, &keep)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Sends what is waiting and records the answers. Once the push has
+    /// stopped nothing is sent, and what was waiting is abandoned
+    /// ([`Pusher::abandon`]).
     fn flush(&mut self) -> ReinResult<()> {
         let batch = std::mem::take(&mut self.batch);
         self.batch_bytes = 0;
-        if batch.is_empty() || self.stopped.is_some() {
+        if batch.is_empty() {
             return Ok(());
         }
-        let batch = self.recheck(batch)?;
+        if self.stopped.is_some() {
+            return self.abandon(&batch);
+        }
+        let current = match self.last_look(&batch, false) {
+            Ok(current) => current,
+            Err(error) => {
+                // Nothing left: see `run` for why this is best effort.
+                let _ = self.abandon(&batch);
+                return Err(error);
+            }
+        };
+        let batch: Vec<Queued> = batch
+            .into_iter()
+            .zip(current)
+            .filter_map(|(queued, current)| current.then_some(queued))
+            .collect();
         if batch.is_empty() {
             return Ok(());
         }
@@ -689,8 +752,7 @@ impl<'a> Pusher<'a> {
                     // Its text went out with the refused request; it does
                     // not go out again once it may no longer be sent.
                     // `hub_sent` keeps saying the hub may hold it.
-                    let needs_live = matches!(queued.resolution, Resolution::Upsert { .. });
-                    if !outbox::still_current(self.store.conn(), &queued.pending, needs_live)? {
+                    if !self.last_look(std::slice::from_ref(*queued), true)?[0] {
                         continue;
                     }
                     let one = std::slice::from_ref(queued);
@@ -2259,6 +2321,156 @@ mod tests {
         assert_eq!(all_items(&stub).last().unwrap()["op"], "forget");
         assert!(outbox_ids(&store).is_empty());
         assert_eq!(sent(&store, &c), None);
+    }
+
+    // ── the mark is on disk before a request, and gone for what never left ──
+
+    fn synced_commits() -> usize {
+        state::SYNCED_COMMITS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn every_request_is_preceded_by_one_synced_commit() {
+        // One request for three items: one sync, not one per item.
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        for n in 0..3 {
+            ltm(&store, &format!("memory {n}"));
+        }
+        let before = synced_commits();
+        assert_eq!(push(&store).upserted, 3);
+        assert_eq!(stub.requests().len(), 1);
+        assert_eq!(synced_commits() - before, 1);
+
+        // A refused request resent item by item: one sync per request.
+        let stub = StubServer::start_with(|req| {
+            if items(req).len() > 1 {
+                (413, String::new())
+            } else {
+                accept(req)
+            }
+        });
+        let store = hub_store(&stub.url);
+        for n in 0..3 {
+            ltm(&store, &format!("memory {n}"));
+        }
+        let before = synced_commits();
+        assert_eq!(push(&store).upserted, 3);
+        assert_eq!(stub.requests().len(), 4);
+        assert_eq!(synced_commits() - before, 4);
+
+        // Nothing to send: nothing to sync.
+        let before = synced_commits();
+        push(&store);
+        assert_eq!(synced_commits(), before);
+    }
+
+    /// Ids in every state `hub_sent` can be in before a draw, each with an
+    /// item queued for it: a held memory edited since, a new memory, a
+    /// memory whose withdrawal was acknowledged and that is live again
+    /// (tombstone), and a held memory replaced by a new one. Returns
+    /// `(id, hub_sent before the draw)` for each id a draw touches.
+    fn queued_over_every_state(store: &SqliteStore) -> Vec<(String, Option<String>)> {
+        let edited = ltm(store, "held, then edited");
+        let replaced = ltm(store, "held, then replaced");
+        let back = ltm(store, "withdrawn, then live again");
+        assert_eq!(push(store).upserted, 3);
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET status = 'deprecated' WHERE id = ?1",
+                rusqlite::params![back],
+            )
+            .unwrap();
+        assert_eq!(push(store).withdrawn, 1);
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET status = 'active' WHERE id = ?1",
+                rusqlite::params![back],
+            )
+            .unwrap();
+        set_content(store, &edited, "edited");
+        let survivor = stm(store, "replaces a held memory");
+        store.mark_superseded(&replaced, &survivor).unwrap();
+        let new = ltm(store, "never sent");
+        let before: Vec<(String, Option<String>)> = [edited, replaced, back, survivor, new]
+            .into_iter()
+            .map(|id| {
+                let state = sent(store, &id);
+                (id, state)
+            })
+            .collect();
+        let states: Vec<Option<&str>> = before.iter().map(|(_, s)| s.as_deref()).collect();
+        assert!(matches!(
+            states[..],
+            [Some(a), Some(b), Some(""), None, None] if a.len() == 64 && b.len() == 64
+        ));
+        before
+    }
+
+    /// With no resolved item ever waiting behind a request, a push cannot
+    /// be stopped by the hub while a request is still queued; so this
+    /// drives the pusher directly.
+    #[test]
+    fn a_push_that_stops_with_items_queued_puts_their_marks_back() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let before = queued_over_every_state(&store);
+        let requests = stub.requests().len();
+        with_pusher(&store, |pusher| {
+            for p in outbox::pending(&store, 10_000).unwrap() {
+                pusher.look(p).unwrap();
+            }
+            assert_eq!(pusher.batch.len(), 4, "the replaced id waits");
+            for (id, _) in &before {
+                assert!(maybe(&store, id), "drawn: the hub may hold it");
+            }
+            pusher.stopped = Some("unauthorized");
+            pusher.flush().unwrap();
+            assert!(pusher.batch.is_empty());
+        });
+        assert_eq!(stub.requests().len(), requests, "nothing was sent");
+        for (id, state) in &before {
+            assert_eq!(&sent(&store, id), state, "as before the draw");
+        }
+    }
+
+    #[test]
+    fn a_push_that_fails_locally_with_items_queued_puts_their_marks_back() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let before = queued_over_every_state(&store);
+        let requests = stub.requests().len();
+        with_pusher(&store, |pusher| {
+            for p in outbox::pending(&store, 10_000).unwrap() {
+                pusher.look(p).unwrap();
+            }
+            // The last look before sending cannot read the outbox.
+            store
+                .conn()
+                .execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_gone")
+                .unwrap();
+            assert!(pusher.flush().is_err());
+        });
+        assert_eq!(stub.requests().len(), requests, "nothing was sent");
+        for (id, state) in &before {
+            assert_eq!(&sent(&store, id), state, "as before the draw");
+        }
+    }
+
+    #[test]
+    fn an_item_that_was_sent_keeps_its_mark_when_the_push_stops() {
+        let stub = StubServer::start_with(|_| (401, String::new()));
+        let store = hub_store(&stub.url);
+        let first = ltm(&store, &"f".repeat(300 * 1024));
+        let second = ltm(&store, &"s".repeat(300 * 1024));
+        let report = push(&store);
+        assert_eq!(report.result, "unauthorized");
+        assert_eq!(stub.requests().len(), 1);
+        assert!(maybe(&store, &first), "it was on the wire");
+        assert_eq!(sent(&store, &second), None, "it never left");
+        assert_eq!(outbox_ids(&store), [first, second]);
     }
 
     // ── dry run ─────────────────────────────────────────────────────────

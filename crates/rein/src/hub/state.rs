@@ -151,8 +151,128 @@ pub fn raise_rev(conn: &Connection, at_least: u64) -> ReinResult<()> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many synced transactions this thread has committed.
+    pub(crate) static SYNCED_COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `body` as one write transaction whose commit is synced, so that it
+/// and everything this database committed before it is on disk when this
+/// returns.
+///
+/// The store runs in WAL mode with `synchronous=NORMAL`
+/// (`store::pool::apply_rein_pragmas`): a commit is appended to the WAL and
+/// not synced, so a power failure can lose commits that already returned.
+/// Under `synchronous=FULL` a commit syncs the WAL, and the WAL holds every
+/// earlier commit that has not been checkpointed. So the pragma is set to
+/// FULL before `BEGIN`, `body` runs in a `BEGIN IMMEDIATE` transaction, and
+/// the pragma is put back to what it was, whether `body` succeeded or not.
+/// `body` must write something: a transaction that changes nothing appends
+/// nothing and syncs nothing.
+///
+/// How far "on disk" goes is the operating system's business: SQLite calls
+/// `fsync`, which on macOS does not make the drive empty its own cache
+/// (that takes `PRAGMA fullfsync`, which the store does not set).
+///
+/// Inside a caller's transaction the pragma cannot be changed: `body` then
+/// runs in a savepoint and nothing is synced. An in-memory database has
+/// nothing to sync.
+pub(crate) fn with_full_sync<T>(
+    conn: &Connection,
+    body: impl FnOnce() -> ReinResult<T>,
+) -> ReinResult<T> {
+    if !conn.is_autocommit() {
+        return crate::hub::outbox::in_transaction(conn, body);
+    }
+    let before: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    conn.execute_batch("PRAGMA synchronous=FULL")?;
+    // On failure the transaction is rolled back in there, so the pragma
+    // can be set again below in either case.
+    let result = crate::hub::outbox::in_transaction(conn, body);
+    let restored = conn.execute_batch(&format!("PRAGMA synchronous={before}"));
+    let value = result?;
+    restored?;
+    #[cfg(test)]
+    SYNCED_COMMITS.with(|count| count.set(count.get() + 1));
+    Ok(value)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synchronous(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn data_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// What can be tested of the sync before a request: the write runs
+    /// with `synchronous=FULL`, it is committed, and the connection is
+    /// left as it was whether the write succeeds or fails. That the bytes
+    /// are on the disk afterwards cannot be tested here.
+    #[test]
+    fn a_synced_write_runs_under_full_and_leaves_the_connection_as_it_was() {
+        const NORMAL: i64 = 1;
+        const FULL: i64 = 2;
+        const EXTRA: i64 = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memories.db");
+        let store = SqliteStore::new(&path, "test-model", 3072).unwrap();
+        let conn = store.conn();
+        let other = crate::store::pool::open_conn(&path).unwrap();
+        assert_eq!(synchronous(conn), NORMAL, "what the store sets");
+
+        let seen_before = data_version(&other);
+        let synced_before = SYNCED_COMMITS.with(std::cell::Cell::get);
+        let inside = with_full_sync(conn, || {
+            next_rev(conn)?;
+            Ok((synchronous(conn), conn.is_autocommit()))
+        })
+        .unwrap();
+        assert_eq!(inside, (FULL, false), "one write transaction under FULL");
+        assert_eq!(synchronous(conn), NORMAL, "restored");
+        assert!(conn.is_autocommit());
+        assert_ne!(data_version(&other), seen_before, "it was committed");
+        assert_eq!(SYNCED_COMMITS.with(std::cell::Cell::get), synced_before + 1);
+
+        // A write that fails: rolled back, and the pragma is restored.
+        let rev_before = get(conn, KEY_REV).unwrap();
+        let failed = with_full_sync(conn, || -> ReinResult<()> {
+            next_rev(conn)?;
+            assert_eq!(synchronous(conn), FULL);
+            Err(ReinError::Config("refused".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(synchronous(conn), NORMAL, "restored after a failure");
+        assert!(conn.is_autocommit());
+        assert_eq!(get(conn, KEY_REV).unwrap(), rev_before, "rolled back");
+        assert_eq!(SYNCED_COMMITS.with(std::cell::Cell::get), synced_before + 1);
+
+        // Whatever the connection was set to is what it gets back.
+        conn.execute_batch("PRAGMA synchronous=EXTRA").unwrap();
+        with_full_sync(conn, || next_rev(conn)).unwrap();
+        assert_eq!(synchronous(conn), EXTRA);
+        conn.execute_batch("PRAGMA synchronous=NORMAL").unwrap();
+
+        // Inside a caller's transaction the pragma cannot be changed: the
+        // write joins that transaction and nothing is synced.
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let joined = with_full_sync(conn, || {
+            next_rev(conn)?;
+            Ok(synchronous(conn))
+        })
+        .unwrap();
+        assert_eq!(joined, NORMAL);
+        assert!(!conn.is_autocommit(), "the caller's transaction stays open");
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(synchronous(conn), NORMAL);
+        assert_eq!(SYNCED_COMMITS.with(std::cell::Cell::get), synced_before + 2);
+    }
 
     #[test]
     fn get_and_set_round_trip_and_overwrite() {
