@@ -54,6 +54,26 @@ pub struct Transport {
     /// a proxy. Only for the test that shows what that call prevents.
     #[cfg(test)]
     pub(crate) without_the_loopback_rule: bool,
+    /// Replaces the system's name resolution with one that resolves
+    /// nothing and counts how often it was asked. A name then leads
+    /// somewhere only through the pin ([`loopback_pin`]), and a test that
+    /// uses a name never asks a real resolver.
+    #[cfg(test)]
+    pub(crate) refusing_resolver: Option<&'static std::sync::atomic::AtomicUsize>,
+}
+
+/// A resolver that resolves nothing: see `Transport::refusing_resolver`.
+#[cfg(test)]
+struct RefusingResolver(&'static std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl reqwest::dns::Resolve for RefusingResolver {
+    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Err(
+            "no name is resolved in this test".into()
+        )))
+    }
 }
 
 impl Default for Transport {
@@ -66,6 +86,8 @@ impl Default for Transport {
             test_proxy: None,
             #[cfg(test)]
             without_the_loopback_rule: false,
+            #[cfg(test)]
+            refusing_resolver: None,
         }
     }
 }
@@ -199,6 +221,10 @@ impl HubClient {
         if !use_proxy {
             builder = builder.no_proxy();
         }
+        #[cfg(test)]
+        if let Some(asked) = transport.refusing_resolver {
+            builder = builder.dns_resolver(std::sync::Arc::new(RefusingResolver(asked)));
+        }
         // A loopback hub that is named, not numbered, is connected to at
         // the loopback addresses themselves, whatever a resolver would say.
         if let Some(host) = endpoint.host_str() {
@@ -290,6 +316,7 @@ impl Transport {
             use_proxy: false,
             test_proxy: None,
             without_the_loopback_rule: false,
+            refusing_resolver: None,
         }
     }
 }
@@ -596,8 +623,9 @@ mod tests {
             );
             // Not every machine routes the mapped form to the stub; what
             // matters for it is that the proxy saw nothing. (The dotted
-            // `localhost.` is not sent to here: resolving it is the
-            // resolver's business. `loopback_hosts` covers it.)
+            // `localhost.` has a test of its own, which also shows that no
+            // resolver is asked for it:
+            // `a_hub_named_localhost_is_reached_through_the_pin_and_no_resolver`.)
             if url == hub.url || url == format!("http://localhost:{port}") {
                 assert!(answer.is_ok(), "{url}");
                 assert_eq!(hub.requests().len(), before + 1, "{url}: sent directly");
@@ -638,6 +666,43 @@ mod tests {
             "with the token: this is what the rule prevents"
         );
         assert_eq!(hub.requests().len(), before, "and the hub saw nothing");
+    }
+
+    /// The wiring of the pin: the client is built the way a push builds
+    /// it, except that name resolution is replaced by a resolver that
+    /// resolves nothing and counts its calls. A hub named `localhost` or
+    /// `localhost.` is reached all the same, so it is the pin that leads
+    /// to the stub, and the resolver is never asked. Without the
+    /// `resolve_to_addrs` call in `with_transport` the request fails and
+    /// the resolver was asked once.
+    #[tokio::test]
+    async fn a_hub_named_localhost_is_reached_through_the_pin_and_no_resolver() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hub = StubServer::start_with(|_| (200, OK_BODY.to_string()));
+        let port = hub.url.rsplit(':').next().unwrap();
+        for name in ["localhost.", "localhost", "LocalHost."] {
+            let asked: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+            let transport = Transport {
+                refusing_resolver: Some(asked),
+                ..Transport::for_test()
+            };
+            let url = format!("http://{name}:{port}");
+            let before = hub.requests().len();
+            let client = HubClient::with_transport(&url, TOKEN, false, transport).unwrap();
+            let answer = client.push(&request()).await;
+            assert!(answer.is_ok(), "{name}: {:?}", answer.err());
+            assert_eq!(hub.requests().len(), before + 1, "{name}: the stub got it");
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "{name}: no resolver");
+        }
+
+        // The control: that resolver refuses whatever it is asked, and
+        // counts it.
+        let asked: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let resolver = RefusingResolver(asked);
+        use reqwest::dns::Resolve;
+        let name: reqwest::dns::Name = "localhost.".parse().unwrap();
+        assert!(resolver.resolve(name).await.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// What the URL parser makes of a host is what the policy, the proxy

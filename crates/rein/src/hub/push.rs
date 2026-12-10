@@ -329,6 +329,8 @@ fn record(store: &SqliteStore, result: &str) -> ReinResult<()> {
 fn dry_run(store: &SqliteStore, max_items: usize, page_size: usize) -> ReinResult<PushReport> {
     let mut report = PushReport::new("dry_run");
     let bound = outbox::max_seq(store)?;
+    // One walk, one record of which ids live rows list.
+    let listed = outbox::Listed::new();
     let mut after: Option<(i64, String)> = None;
     let mut counted = 0usize;
     'walk: loop {
@@ -339,7 +341,7 @@ fn dry_run(store: &SqliteStore, max_items: usize, page_size: usize) -> ReinResul
             if counted >= max_items {
                 break 'walk;
             }
-            match outbox::resolve(store, &p, false) {
+            match outbox::resolve_listed(store, &p, false, &listed) {
                 Ok(Resolution::Upsert { .. }) => report.upserted += 1,
                 Ok(Resolution::Withdraw { .. }) => report.withdrawn += 1,
                 Ok(Resolution::Forget { .. }) => report.forgotten += 1,
@@ -484,6 +486,9 @@ struct Pusher<'a> {
     batch: Vec<Queued>,
     /// Size of the request body the batch makes.
     batch_bytes: usize,
+    /// Which ids live rows list, for the walk that is running: worked out
+    /// when an entry first needs it and replaced before the second look.
+    listed: outbox::Listed,
 }
 
 impl<'a> Pusher<'a> {
@@ -505,6 +510,7 @@ impl<'a> Pusher<'a> {
             stopped: None,
             batch: Vec::new(),
             batch_bytes: 0,
+            listed: outbox::Listed::new(),
         }
     }
 
@@ -558,6 +564,8 @@ impl<'a> Pusher<'a> {
             self.report.deferred = deferred.len();
             return Ok(());
         }
+        // Rows were settled since the walk worked out which ids are listed.
+        self.listed = outbox::Listed::new();
         for earlier in deferred {
             if self.stopped.is_some() {
                 self.report.deferred += 1;
@@ -572,7 +580,7 @@ impl<'a> Pusher<'a> {
             // it is settled when it needs no send and left otherwise.
             let may_send = self.queued < self.max_items;
             if !may_send {
-                match outbox::resolve(self.store, &p, false) {
+                match outbox::resolve_listed(self.store, &p, false, &self.listed) {
                     Ok(Resolution::Defer) => self.report.deferred += 1,
                     Ok(Resolution::Nothing) => self.settle_unsent(&p)?,
                     Ok(_) => {}
@@ -619,7 +627,7 @@ impl<'a> Pusher<'a> {
     /// then. An item larger than the limit thus ends up alone.
     fn look(&mut self, pending: Pending) -> ReinResult<Option<Pending>> {
         loop {
-            let drawn = outbox::resolve_to_send(self.store, &pending);
+            let drawn = outbox::resolve_to_send(self.store, &pending, &self.listed);
             let Drawn { resolution, marks } = match drawn {
                 Ok(drawn) => drawn,
                 Err(_) => {
@@ -878,6 +886,10 @@ impl<'a> Pusher<'a> {
         let mut statuses: std::collections::HashMap<&str, Option<PushStatus>> =
             std::collections::HashMap::new();
         let mut hub_rev: Option<u64> = None;
+        // What the answers that count for an id say the hub did not
+        // remove. Hub-supplied text: compared with ids, never logged.
+        let mut not_removed: std::collections::HashMap<&str, Vec<String>> =
+            std::collections::HashMap::new();
         for result in &answer.results {
             let Some(sent_rev) = sent_revs.get(result.origin_id.as_str()) else {
                 continue;
@@ -886,6 +898,12 @@ impl<'a> Pusher<'a> {
                 hub_rev = hub_rev.max(result.rev);
             } else if result.rev.is_some() && result.rev != *sent_rev {
                 continue;
+            }
+            if !result.not_removed.is_empty() {
+                not_removed
+                    .entry(result.origin_id.as_str())
+                    .or_default()
+                    .extend(result.not_removed.iter().cloned());
             }
             statuses
                 .entry(result.origin_id.as_str())
@@ -918,11 +936,15 @@ impl<'a> Pusher<'a> {
                 self.report.stale += 1;
                 continue;
             }
-            outbox::settle(
+            let kept = not_removed
+                .get(queued.pending.memory_id.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            outbox::settle_with(
                 self.store,
                 &queued.pending,
                 &queued.resolution,
                 Some(status),
+                kept,
             )?;
             self.settled_any = true;
             match (&queued.resolution, status) {
@@ -4172,6 +4194,255 @@ mod tests {
         assert_eq!(outbox_ids(&store), [old, new.clone()], "both pending");
         assert!(seq_of(&store, &new).unwrap() > seq_before, "at the tail");
         assert_eq!(sent(&store, &new), None, "never sent");
+    }
+
+    // ── a replaced id the hub did not remove ────────────────────────────
+
+    /// A hub whose last `rev` for every id is `hub_rev()`. An upsert is
+    /// stored whatever its `rev` (as for an id the hub has not seen), but
+    /// the hub removes none of the ids it lists while the upsert's `rev` is
+    /// not above `hub_rev()`, and says so in `not_removed`. A withdraw or a
+    /// forget with such a `rev` is `stale`.
+    fn not_removing_stub() -> StubServer {
+        StubServer::start_with(|req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    let above = rev_of(item) > hub_rev();
+                    if item["op"] == "upsert" {
+                        let kept = if above {
+                            json!([])
+                        } else {
+                            item["supersedes"].clone()
+                        };
+                        json!({"origin_id": item["origin_id"], "status": "stored",
+                               "rev": item["rev"], "not_removed": kept})
+                    } else if above {
+                        json!({"origin_id": item["origin_id"], "status": "removed",
+                               "rev": item["rev"]})
+                    } else {
+                        json!({"origin_id": item["origin_id"], "status": "stale",
+                               "rev": hub_rev()})
+                    }
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        })
+    }
+
+    /// The hub stored the successor and did not remove the id it replaces
+    /// (the successor's `rev` was not above the hub's last one for that
+    /// id). The device must not believe the id is gone: it keeps the id as
+    /// maybe held and pending, sends a `withdraw` of its own, learns from
+    /// the `stale` answer how far the counter is behind, and the withdraw
+    /// after that is accepted.
+    #[test]
+    fn a_replaced_id_the_hub_did_not_remove_is_withdrawn_by_an_item_of_its_own() {
+        let stub = not_removing_stub();
+        let store = hub_store(&stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.withdrawn), (1, 0));
+        let upsert = all_items(&stub).pop().unwrap();
+        assert_eq!(upsert["origin_id"], new.as_str());
+        assert_eq!(upsert["supersedes"], json!([old]));
+        assert!(held(&store, &new), "the successor was stored");
+        assert!(maybe(&store, &old), "not a tombstone: the hub kept it");
+        assert_eq!(outbox_ids(&store), [old.clone()], "and it is pending");
+        assert!(withdrawals(&stub).is_empty(), "not in the same push");
+        assert_eq!(report.remaining, 1);
+
+        // Its own withdraw, with a `rev` the hub is ahead of.
+        let report = push(&store);
+        assert_eq!((report.withdrawn, report.stale), (0, 1));
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 1);
+        assert_eq!(sent_withdraws[0]["origin_id"], old.as_str());
+        assert!(rev_of(&sent_withdraws[0]) <= hub_rev());
+        let counter: u64 = state::get(store.conn(), state::KEY_REV)
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(counter >= hub_rev(), "the stale answer raised the counter");
+        assert!(maybe(&store, &old));
+        assert_eq!(outbox_ids(&store), [old.clone()]);
+
+        // And the one that is accepted.
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.withdrawn, report.stale), (1, 0));
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 2);
+        assert!(rev_of(&sent_withdraws[1]) > hub_rev());
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "withdrawn");
+        assert!(outbox_ids(&store).is_empty());
+        assert!(held(&store, &new));
+    }
+
+    /// `not_removed` is honoured for `unchanged` as for `stored`, and for
+    /// a replaced id whose memory row is gone (the source of a
+    /// consolidation): its entry is created when it has none.
+    #[test]
+    fn a_replaced_id_without_a_row_or_an_entry_that_was_not_removed_gets_an_entry() {
+        let stub = StubServer::start_with(|req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    if item["op"] == "upsert" {
+                        json!({"origin_id": item["origin_id"], "status": "unchanged",
+                               "not_removed": item["supersedes"]})
+                    } else {
+                        json!({"origin_id": item["origin_id"], "status": "removed"})
+                    }
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        let survivor = ltm(&store, "the merged text");
+        let source = "source-of-a-consolidation";
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES (?1, 'h', 't')",
+                rusqlite::params![source],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                rusqlite::params![survivor, json!([source]).to_string()],
+            )
+            .unwrap();
+        assert_eq!(outbox_ids(&store), [survivor.clone()]);
+
+        let report = push(&store);
+        assert_eq!((report.unchanged, report.withdrawn), (1, 0));
+        assert!(held(&store, &survivor));
+        assert!(maybe(&store, source), "kept as maybe held");
+        assert_eq!(outbox_ids(&store), [source], "with an entry of its own");
+
+        let report = push(&store);
+        assert_eq!(report.withdrawn, 1);
+        assert_eq!(sent(&store, source), None);
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// Ids in `not_removed` that the upsert did not list change nothing:
+    /// not another held id, not the upsert's own id, not an unknown one.
+    #[test]
+    fn an_id_in_not_removed_that_the_upsert_did_not_list_changes_nothing() {
+        let stub = StubServer::start_with(|req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    let status = if item["op"] == "upsert" {
+                        "stored"
+                    } else {
+                        "removed"
+                    };
+                    json!({"origin_id": item["origin_id"], "status": status,
+                           "not_removed": req.json()["items"].as_array().unwrap().iter()
+                               .map(|i| i["origin_id"].clone())
+                               .chain([json!("bystander"), json!("never-heard-of")])
+                               .collect::<Vec<Value>>()})
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        let old = ltm(&store, "old");
+        let other = ltm(&store, "other");
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_sent (memory_id, content_hash, sent_at) \
+                 VALUES ('bystander', 'h', 't')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(push(&store).upserted, 2);
+        let other_hash = sent(&store, &other).unwrap();
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        set_content(&store, &other, "other, edited");
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.remaining), (2, 0));
+        assert!(outbox_ids(&store).is_empty());
+        assert!(held(&store, &new) && held(&store, &other));
+        assert_ne!(sent(&store, &other).unwrap(), other_hash, "its new hash");
+        assert_eq!(
+            sent(&store, &old).as_deref(),
+            Some(""),
+            "removed: listed and not named"
+        );
+        assert_eq!(sent(&store, "bystander").as_deref(), Some("h"));
+        assert_eq!(sent(&store, "never-heard-of"), None);
+    }
+
+    // ── the listing of replaced ids is computed per walk, not per row ───
+
+    /// Seeds `rows` ids the hub holds whose memory is gone (each resolves
+    /// to a withdraw, after the question whether a live row lists it) and
+    /// one replaced memory with its live successor, pushes, and returns
+    /// how often the set of listed ids was computed, with the report.
+    fn listings_of_a_push(rows: usize, dry_run: bool) -> (usize, PushReport) {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (old, _new, _extra) = superseded_setup(&store);
+        let conn = store.conn();
+        conn.execute_batch("BEGIN").unwrap();
+        for n in 0..rows {
+            let id = format!("gone-{n:05}");
+            conn.execute(
+                "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES (?1, 'h', 't')",
+                rusqlite::params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+                 VALUES (?1, (SELECT MAX(seq) FROM hub_outbox) + 1, 't')",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        let before = outbox::LISTINGS.with(std::cell::Cell::get);
+        let report = if dry_run { dry(&store) } else { push(&store) };
+        let listings = outbox::LISTINGS.with(std::cell::Cell::get) - before;
+        if !dry_run {
+            assert_eq!(report.result, "ok");
+            assert_eq!((report.upserted, report.withdrawn), (2, rows));
+            assert_eq!((report.deferred, report.remaining), (0, 0));
+            assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        } else {
+            assert_eq!((report.upserted, report.withdrawn), (2, rows));
+            assert_eq!(report.deferred, 1);
+        }
+        (listings, report)
+    }
+
+    /// Right after `rein hub enable` the outbox holds every id the hub was
+    /// ever sent. Which ids live rows list is worked out once for the walk
+    /// and once more for the second look, however many rows there are.
+    #[test]
+    fn the_listed_ids_are_computed_a_constant_number_of_times_per_push() {
+        let (few, _) = listings_of_a_push(20, false);
+        let (many, _) = listings_of_a_push(3_000, false);
+        assert_eq!(few, many, "not proportional to the rows");
+        assert!((1..=2).contains(&many), "{many}");
+        let (few, _) = listings_of_a_push(20, true);
+        let (many, _) = listings_of_a_push(3_000, true);
+        assert_eq!((few, many), (1, 1), "a dry run: once");
     }
 
     #[test]

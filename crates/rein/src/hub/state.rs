@@ -5,8 +5,11 @@
 //! `push_after_gc`, `db_path`, `rev`, `last_push_at`, `last_push_result`.
 //!
 //! Every function that reads or writes the table takes the caller's
-//! connection and opens no transaction, so it joins whatever transaction or
-//! savepoint the caller holds.
+//! connection and joins whatever transaction or savepoint the caller holds.
+//! None opens a transaction, with one exception: a draw that has to repair
+//! the counter does the repair and what follows from it in one transaction
+//! of its own, or in a savepoint when the caller holds one
+//! ([`next_rev_at`]).
 
 use crate::store::SqliteStore;
 use crate::types::error::{ReinError, ReinResult};
@@ -92,6 +95,25 @@ pub const RAISE_HEADROOM: u64 = 1 << 40;
 /// distance to [`REV_CEILING`] is left for the draws themselves, one each.
 pub const RAISE_LIMIT: u64 = REV_CEILING - RAISE_HEADROOM;
 
+/// The SQL test for a stored counter that can be read: as text it is a plain
+/// decimal number of at most 18 digits. Every statement that reads the
+/// counter uses this one test, on `CAST(value AS TEXT)`, so that no value
+/// (a BLOB, a text with a NUL byte in it) is readable for one statement
+/// and unreadable for another.
+macro_rules! readable_rev {
+    ($value:literal) => {
+        concat!(
+            "(CAST(",
+            $value,
+            " AS TEXT) <> '' AND CAST(",
+            $value,
+            " AS TEXT) NOT GLOB '*[^0-9]*' AND length(CAST(",
+            $value,
+            " AS TEXT)) <= 18)"
+        )
+    };
+}
+
 /// Milliseconds since the Unix epoch; 0 when the clock is before it.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -125,13 +147,30 @@ pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
 /// of the caller's transaction or savepoint otherwise. It does not assume
 /// the row exists.
 ///
-/// A stored value that is not a plain decimal number of at most 18 digits
-/// (empty, not decimal, too long) repairs itself: the draw treats it as 0,
-/// so the result is `now_ms`, and stores that. Nothing else could repair
-/// it, and every draw of every push would fail until then. The repaired
-/// counter can be below what the hub has already applied; the hub's `stale`
-/// answer raises it then, as for a restored backup. One WARN line, without
-/// the value, says that it happened.
+/// A stored value that is not, as text, a plain decimal number of at most
+/// 18 digits (empty, not decimal, too long; `readable_rev!`) repairs
+/// itself: the draw treats it as 0, so the result is `now_ms`, and stores
+/// that. Nothing else could repair it, and every draw of every push would
+/// fail until then. One WARN line, without the value, says that it
+/// happened.
+///
+/// The repaired counter can be below values this device has already used,
+/// and so below what the hub has applied: for an id itself, and for an id
+/// an upsert asks the hub to remove. The device cannot tell for which ids.
+/// So the repair, in the same transaction (a savepoint when the caller
+/// holds one), records for every id the hub holds that the hub's copy is
+/// no longer known and marks the id dirty
+/// ([`crate::hub::outbox::mark_held_as_maybe`]): each is sent again, an
+/// upsert for a live memory and a withdraw for any other, and wherever the
+/// hub is ahead it answers `stale` with its own `rev`, which
+/// [`raise_rev`] takes the counter to. Those answers are the only thing
+/// that tells the device how far ahead the hub is; without the items
+/// nothing would ask. The marks get a fresh `seq`, so a push that is
+/// walking the outbox sends them in the next push, and drops the items it
+/// had queued for those ids at its last look. Only a repair does this. If
+/// the marking fails, the repair stands, the marking is rolled back, and a
+/// second WARN line (no value, no error text) says so: the draw itself
+/// never fails for it.
 ///
 /// The value never gets a nineteenth digit, so a draw cannot fail for the
 /// length of what an earlier draw or raise stored: the clock counts up to
@@ -146,13 +185,14 @@ pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
     for _ in 0..2 {
         let next: Option<String> = conn
             .query_row(
-                "INSERT INTO hub_state (key, value) VALUES (?1, CAST(?2 AS TEXT))
-                 ON CONFLICT(key) DO UPDATE
-                    SET value = CAST(MIN(MAX(CAST(hub_state.value AS INTEGER) + 1, ?2), ?3) AS TEXT)
-                  WHERE hub_state.value <> ''
-                    AND hub_state.value NOT GLOB '*[^0-9]*'
-                    AND length(hub_state.value) <= 18
-                 RETURNING value",
+                concat!(
+                    "INSERT INTO hub_state (key, value) VALUES (?1, CAST(?2 AS TEXT))
+                     ON CONFLICT(key) DO UPDATE
+                        SET value = CAST(MIN(MAX(CAST(hub_state.value AS INTEGER) + 1, ?2), ?3) AS TEXT)
+                      WHERE ",
+                    readable_rev!("hub_state.value"),
+                    " RETURNING value"
+                ),
                 rusqlite::params![KEY_REV, now, bounded(REV_CEILING, REV_CEILING)],
                 |row| row.get(0),
             )
@@ -160,20 +200,41 @@ pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
         if let Some(rev) = next.and_then(|value| value.parse::<u64>().ok()) {
             return Ok(rev);
         }
-        // The row exists and cannot be read: as if it held 0.
-        let repaired: Option<String> = conn
-            .query_row(
-                "UPDATE hub_state SET value = CAST(?2 AS TEXT)
-                  WHERE key = ?1
-                    AND NOT (CAST(value AS TEXT) <> ''
-                             AND CAST(value AS TEXT) NOT GLOB '*[^0-9]*'
-                             AND length(CAST(value AS TEXT)) <= 18)
-                 RETURNING value",
-                rusqlite::params![KEY_REV, now],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(rev) = repaired.and_then(|value| value.parse::<u64>().ok()) {
+        // The row exists and cannot be read: as if it held 0. The repair
+        // and what follows from it are one transaction (a savepoint in the
+        // caller's), so a repaired counter is never seen without it.
+        let repaired = crate::hub::outbox::in_transaction(conn, || {
+            let repaired: Option<String> = conn
+                .query_row(
+                    concat!(
+                        "UPDATE hub_state SET value = CAST(?2 AS TEXT)
+                          WHERE key = ?1 AND NOT ",
+                        readable_rev!("value"),
+                        " RETURNING value"
+                    ),
+                    rusqlite::params![KEY_REV, now],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let repaired = repaired.and_then(|value| value.parse::<u64>().ok());
+            if repaired.is_some() {
+                // In a savepoint of its own: a failure in there takes back
+                // what it wrote and nothing else, and must not fail the
+                // draw. The error is not logged: its text can quote what
+                // is stored.
+                let marked = crate::hub::outbox::in_transaction(conn, || {
+                    Ok(crate::hub::outbox::mark_held_as_maybe(conn)?)
+                });
+                if marked.is_err() {
+                    tracing::warn!(
+                        "hub rev counter was repaired, but what the hub holds could not be \
+                         marked for another upload"
+                    );
+                }
+            }
+            Ok(repaired)
+        })?;
+        if let Some(rev) = repaired {
             tracing::warn!("hub rev counter could not be read and was set from the clock");
             return Ok(rev);
         }
@@ -200,15 +261,16 @@ pub fn raise_rev(conn: &Connection, at_least: u64) -> ReinResult<()> {
 /// ([`next_rev_at`]).
 pub fn raise_rev_at(conn: &Connection, at_least: u64, now_ms: u64) -> ReinResult<()> {
     conn.execute(
-        "INSERT INTO hub_state (key, value) VALUES (?1, CAST(MIN(?2, ?3 + ?4, ?5) AS TEXT))
-         ON CONFLICT(key) DO UPDATE
-            SET value = CAST(MAX(CAST(hub_state.value AS INTEGER),
-                                 MIN(?2,
-                                     MAX(CAST(hub_state.value AS INTEGER), ?3) + ?4,
-                                     ?5)) AS TEXT)
-          WHERE hub_state.value <> ''
-            AND hub_state.value NOT GLOB '*[^0-9]*'
-            AND length(hub_state.value) <= 18",
+        concat!(
+            "INSERT INTO hub_state (key, value) VALUES (?1, CAST(MIN(?2, ?3 + ?4, ?5) AS TEXT))
+             ON CONFLICT(key) DO UPDATE
+                SET value = CAST(MAX(CAST(hub_state.value AS INTEGER),
+                                     MIN(?2,
+                                         MAX(CAST(hub_state.value AS INTEGER), ?3) + ?4,
+                                         ?5)) AS TEXT)
+              WHERE ",
+            readable_rev!("hub_state.value")
+        ),
         rusqlite::params![
             KEY_REV,
             bounded(at_least, REV_CEILING),
@@ -231,6 +293,11 @@ thread_local! {
     /// were complete when it was called.
     pub(crate) static SYNC_LOG: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<i64>>>>> =
         const { std::cell::RefCell::new(None) };
+    /// When a test sets it: putting `PRAGMA synchronous` back fails on this
+    /// thread, as it would on a connection that cannot run the pragma.
+    /// Nothing in SQLite makes it fail once the transaction is closed, so
+    /// this is the only way to see what happens then.
+    pub(crate) static FAIL_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Puts `PRAGMA synchronous` back to what it was: when asked to, or when
@@ -244,6 +311,10 @@ struct RestoreSynchronous<'a> {
 impl RestoreSynchronous<'_> {
     fn restore(&mut self) -> rusqlite::Result<()> {
         self.armed = false;
+        #[cfg(test)]
+        if FAIL_RESTORE.with(std::cell::Cell::get) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         self.conn
             .execute_batch(&format!("PRAGMA synchronous={}", self.before))
     }
@@ -278,7 +349,10 @@ impl Drop for RestoreSynchronous<'_> {
 /// was synced, and reporting a failure would make the caller treat a
 /// committed transaction as one that did not happen. The connection then
 /// stays at `synchronous=FULL` (every later commit on it is synced, which
-/// is slower and loses nothing), and one WARN line says so.
+/// is slower and loses nothing), and one WARN line says so. When `body`
+/// failed and the pragma cannot be put back either, the same holds for the
+/// connection, a WARN line of its own is logged, and `body`'s error is
+/// returned.
 ///
 /// How far "on disk" goes is the operating system's business: SQLite calls
 /// `fsync`, which on macOS does not make the drive empty its own cache
@@ -307,7 +381,19 @@ pub(crate) fn with_full_sync<T>(
     // can be set again below in either case.
     let result = crate::hub::outbox::in_transaction(conn, body);
     let restored = synchronous.restore();
-    let value = result?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            // Said before the body's error is returned: the caller hears
+            // only of that one.
+            if restored.is_err() {
+                tracing::warn!(
+                    "hub push could not put the synchronous setting back after a failed write"
+                );
+            }
+            return Err(error);
+        }
+    };
     if restored.is_err() {
         tracing::warn!("hub push could not put the synchronous setting back after a commit");
     }
@@ -434,6 +520,229 @@ mod tests {
         with_full_sync(conn, || next_rev(conn)).unwrap();
         assert_eq!(synchronous(conn), NORMAL);
         assert_eq!(SYNCED_COMMITS.with(std::cell::Cell::get), synced_before + 1);
+    }
+
+    /// Runs `body` and returns what it logged at INFO and above.
+    fn logged<T>(body: impl FnOnce() -> T) -> (T, String) {
+        let captured = crate::hub::tests::Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // See `push::tests::info_and_warn_lines_carry_no_url_token_or_memory_text`
+        // for why a second dispatcher exists while this one is used.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let value = tracing::dispatcher::with_default(&capture, body);
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        (value, log)
+    }
+
+    /// The pragma that cannot be put back is reported in both cases: after
+    /// a commit (the body's value is returned) and after a body that failed
+    /// (the body's error is returned, and the warning is logged before it).
+    #[test]
+    fn a_pragma_that_cannot_be_put_back_is_logged_whether_the_body_succeeded_or_failed() {
+        const WARNING: &str = "hub push could not put the synchronous setting back";
+        const FULL: i64 = 2;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_RESTORE.with(|fail| fail.set(false));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memories.db");
+        let store = SqliteStore::new(&path, "test-model", 3072).unwrap();
+        let conn = store.conn();
+        let _reset = Reset;
+
+        FAIL_RESTORE.with(|fail| fail.set(true));
+        let (succeeded, log) = logged(|| with_full_sync(conn, || next_rev(conn)));
+        assert!(
+            succeeded.is_ok(),
+            "the commit happened: its value is returned"
+        );
+        assert_eq!(log.matches(WARNING).count(), 1, "captured: {log}");
+        assert!(log.contains("WARN"), "captured: {log}");
+        assert_eq!(synchronous(conn), FULL, "the connection stays at FULL");
+
+        let rev_before = get(conn, KEY_REV).unwrap();
+        let (failed, log) = logged(|| {
+            with_full_sync(conn, || -> ReinResult<()> {
+                next_rev(conn)?;
+                Err(ReinError::Config("the body refused".into()))
+            })
+        });
+        let error = failed.expect_err("the body's error is what is returned");
+        assert!(error.to_string().contains("the body refused"), "{error}");
+        assert_eq!(log.matches(WARNING).count(), 1, "captured: {log}");
+        assert!(conn.is_autocommit(), "rolled back");
+        assert_eq!(get(conn, KEY_REV).unwrap(), rev_before);
+
+        // Without the failure nothing is logged.
+        FAIL_RESTORE.with(|fail| fail.set(false));
+        let (_, log) = logged(|| with_full_sync(conn, || next_rev(conn)));
+        assert!(!log.contains(WARNING), "captured: {log}");
+    }
+
+    fn held_hashes(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare("SELECT memory_id, content_hash FROM hub_sent ORDER BY memory_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn pending_ids(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT memory_id FROM hub_outbox ORDER BY memory_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn seed_sent(conn: &Connection) {
+        conn.execute_batch(
+            "DELETE FROM hub_sent; DELETE FROM hub_outbox;
+             INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES
+                ('held-a', 'aaaa', 't'), ('held-b', 'bbbb', 't'), ('held-c', 'cccc', 't'),
+                ('maybe', '?', 't'), ('tombstone', '', 't');
+             INSERT INTO hub_outbox (memory_id, seq, forgotten, supersedes, enqueued_at)
+                VALUES ('held-b', 4, 1, '[\"x\"]', 't');",
+        )
+        .unwrap();
+    }
+
+    /// After a repair the device no longer knows whether its `rev`s are
+    /// above what the hub applied. Everything the hub holds is therefore
+    /// marked maybe held and pending, so that it is sent again and the
+    /// hub's `stale` answers bring the counter back above its past.
+    #[test]
+    fn a_repaired_counter_marks_everything_held_as_maybe_held_and_pending() {
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        seed_sent(conn);
+        set(conn, KEY_REV, "abc").unwrap();
+        assert_eq!(next_rev_at(conn, 7_000).unwrap(), 7_000);
+        let q = |hash: &str| hash.to_string();
+        assert_eq!(
+            held_hashes(conn),
+            [
+                (q("held-a"), q("?")),
+                (q("held-b"), q("?")),
+                (q("held-c"), q("?")),
+                (q("maybe"), q("?")),
+                (q("tombstone"), q("")),
+            ]
+        );
+        assert_eq!(pending_ids(conn), ["held-a", "held-b", "held-c"]);
+        // An entry that was there keeps what it said and gets a fresh seq.
+        let (seq, forgotten, supersedes): (i64, i64, String) = conn
+            .query_row(
+                "SELECT seq, forgotten, supersedes FROM hub_outbox WHERE memory_id = 'held-b'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(seq > 4, "{seq}");
+        assert_eq!((forgotten, supersedes.as_str()), (1, "[\"x\"]"));
+
+        // Only a repair does this: a draw from a readable counter leaves
+        // `hub_sent` and the outbox alone.
+        seed_sent(conn);
+        assert_eq!(next_rev_at(conn, 0).unwrap(), 7_001);
+        assert_eq!(held_hashes(conn)[0], (q("held-a"), q("aaaa")));
+        assert_eq!(pending_ids(conn), ["held-b"]);
+
+        // Inside a caller's transaction all of it is part of that one.
+        set(conn, KEY_REV, "abc").unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(next_rev_at(conn, 9_000).unwrap(), 9_000);
+        assert_eq!(held_hashes(conn)[0], (q("held-a"), q("?")));
+        assert!(!conn.is_autocommit(), "the caller's transaction stays open");
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(get(conn, KEY_REV).unwrap().as_deref(), Some("abc"));
+        assert_eq!(held_hashes(conn)[0], (q("held-a"), q("aaaa")));
+        assert_eq!(pending_ids(conn), ["held-b"]);
+    }
+
+    /// The marking after a repair must not be able to fail the draw: when
+    /// it fails, the repair stands, nothing of the marking stays, and one
+    /// warning without any value says so.
+    #[test]
+    fn a_repair_whose_marking_fails_still_repairs_the_counter() {
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        seed_sent(conn);
+        // The marking writes to the outbox; without the table it fails
+        // after it has changed `hub_sent`.
+        conn.execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_gone")
+            .unwrap();
+        set(conn, KEY_REV, "abc").unwrap();
+        let (drawn, log) = logged(|| next_rev_at(conn, 9_000));
+        assert_eq!(drawn.unwrap(), 9_000, "the draw succeeds");
+        assert_eq!(get(conn, KEY_REV).unwrap().as_deref(), Some("9000"));
+        assert!(conn.is_autocommit(), "nothing is left open");
+        assert_eq!(
+            held_hashes(conn)[0],
+            ("held-a".to_string(), "aaaa".to_string()),
+            "the half-done marking was rolled back"
+        );
+        assert!(
+            log.contains("hub rev counter could not be read and was set from the clock"),
+            "captured: {log}"
+        );
+        assert_eq!(
+            log.matches("could not be marked for another upload")
+                .count(),
+            1,
+            "captured: {log}"
+        );
+        for value in ["abc", "held-a", "aaaa", "hub_outbox"] {
+            assert!(!log.contains(value), "{value:?} in a log line: {log}");
+        }
+        assert_eq!(next_rev_at(conn, 0).unwrap(), 9_001, "and goes on");
+    }
+
+    /// The test for "unreadable" and the repair must agree on every value,
+    /// or a draw finds the counter unreadable and the repair finds nothing
+    /// to repair. A BLOB with a NUL byte is where they could differ: as a
+    /// BLOB it is 22 bytes long, as text it ends at the NUL.
+    #[test]
+    fn a_counter_that_is_a_blob_with_a_nul_byte_does_not_fail_the_draw() {
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        let mut blob = vec![b'1', 0];
+        blob.extend_from_slice(b"12345678901234567890");
+        for value in [blob, vec![0, b'7'], vec![b'x', 0, b'1'], Vec::new()] {
+            conn.execute(
+                "INSERT INTO hub_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![KEY_REV, value],
+            )
+            .unwrap();
+            let stored_as: String = conn
+                .query_row(
+                    "SELECT typeof(value) FROM hub_state WHERE key = ?1",
+                    rusqlite::params![KEY_REV],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored_as, "blob");
+            let drawn = next_rev_at(conn, 5_000);
+            assert!(drawn.is_ok(), "value {value:?}: {:?}", drawn.err());
+            let stored = get(conn, KEY_REV).expect("readable as text afterwards");
+            assert_eq!(stored, Some(drawn.unwrap().to_string()), "value {value:?}");
+            // `raise_rev` reads it the same way from then on.
+            raise_rev_at(conn, 6_000, 5_000).unwrap();
+            assert_eq!(next_rev_at(conn, 0).unwrap(), 6_001, "value {value:?}");
+            raise_rev_at(conn, 1, 1).unwrap();
+        }
     }
 
     #[test]

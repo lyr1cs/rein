@@ -65,6 +65,15 @@ pub struct PushResult {
     /// The `rev` of the item this answers, when the hub echoes it.
     #[serde(default)]
     pub rev: Option<u64>,
+    /// For an upsert that was applied (`stored` or `unchanged`): the ids of
+    /// its `supersedes` that the hub did not remove, because the upsert's
+    /// `rev` is not above the last `rev` the hub applied for that id. A hub
+    /// MUST fill this in: an id it leaves out is taken for removed, and the
+    /// device never mentions it again. An id that is named gets a
+    /// `withdraw` of its own from the device. Empty or absent means every
+    /// listed id was removed (or the hub did not hold it).
+    #[serde(default)]
+    pub not_removed: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]

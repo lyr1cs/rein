@@ -144,6 +144,31 @@ fn mark_dirty(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Records that the hub's copy of every id it holds is no longer known
+/// ([`MAYBE_HASH`] in place of the hash of an acknowledged upsert) and
+/// marks each of those ids dirty; returns how many. Ids that are already
+/// maybe held, and tombstones, are left as they are. What a repaired `rev`
+/// counter calls for ([`state::next_rev_at`]): each id is sent again, and
+/// the hub's `stale` answers show where it is ahead. Runs on the caller's
+/// connection; the caller wraps it in a transaction.
+pub(crate) fn mark_held_as_maybe(conn: &Connection) -> rusqlite::Result<usize> {
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "UPDATE hub_sent SET content_hash = ?1
+              WHERE content_hash NOT IN ('', ?1)
+             RETURNING memory_id",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![MAYBE_HASH], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+    for id in &ids {
+        mark_dirty(conn, id)?;
+    }
+    Ok(ids.len())
+}
+
 fn sent_state(conn: &Connection, memory_id: &str) -> rusqlite::Result<Sent> {
     let hash: Option<String> = conn
         .query_row(
@@ -160,15 +185,22 @@ fn sent_state(conn: &Connection, memory_id: &str) -> rusqlite::Result<Sent> {
 }
 
 /// The `supersedes` list on `memory_id`'s own outbox row; empty without one.
+/// Read as whatever is stored, like [`read_pending`]: a value that is not
+/// text, or not a JSON array of strings, is an empty list, so that a note
+/// on such a row is still recorded ([`append_supersedes`] then replaces
+/// the value with a valid array).
 fn listed_on(conn: &Connection, memory_id: &str) -> rusqlite::Result<Vec<String>> {
-    let json: Option<String> = conn
+    let stored: Option<rusqlite::types::Value> = conn
         .query_row(
             "SELECT supersedes FROM hub_outbox WHERE memory_id = ?1",
             rusqlite::params![memory_id],
             |row| row.get(0),
         )
         .optional()?;
-    Ok(json.as_deref().map(parse_ids).unwrap_or_default())
+    Ok(match stored {
+        Some(rusqlite::types::Value::Text(json)) => parse_ids(&json),
+        _ => Vec::new(),
+    })
 }
 
 /// Carries(id): the hub holds it, or its outbox row says it replaces
@@ -591,29 +623,74 @@ fn load_row(conn: &Connection, memory_id: &str) -> rusqlite::Result<Option<Row>>
     .optional()
 }
 
-/// Whether an outbox row other than `memory_id`'s own lists it in
-/// `supersedes`, and that row's own memory is live (exists, not superseded,
-/// not deprecated). Exact ids, read from the JSON array.
+#[cfg(test)]
+thread_local! {
+    /// How often this thread worked out which ids live rows list.
+    pub(crate) static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The ids that outbox rows list in `supersedes`, counting only rows whose
+/// own memory is live (exists, not superseded, not deprecated) and never a
+/// row's own id. Exact ids, read from the JSON arrays.
 ///
 /// Only a live memory is ever upserted, and only an upsert removes the ids
 /// it names. A listing row whose memory is not live sends a withdraw or
 /// nothing, so it must not keep anything waiting: in a chain A, B, C the
 /// row of B still lists A, and A waits for C alone.
-fn listed_elsewhere(conn: &Connection, memory_id: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (
-            SELECT 1 FROM hub_outbox o
-             WHERE o.memory_id != ?1
-               AND EXISTS (SELECT 1 FROM memories m
-                            WHERE m.id = o.memory_id
-                              AND m.superseded_by IS NULL
-                              AND m.status != 'deprecated')
-               AND json_valid(o.supersedes)
-               AND json_type(o.supersedes) = 'array'
-               AND EXISTS (SELECT 1 FROM json_each(o.supersedes) j WHERE j.value = ?1))",
-        rusqlite::params![memory_id],
-        |row| row.get(0),
-    )
+///
+/// Worked out once, when it is first asked, and kept: reading every row's
+/// list for every row examined is quadratic right after `rein hub enable`.
+/// One value serves one walk over the outbox, so what it says is the state
+/// when that walk first needed it. A row that changes afterwards (settled
+/// by this push, or deprecated, deleted or noted by another connection) is
+/// read by the next value: the second look of the same push, or the next
+/// push. Until then an id it listed stays deferred, which is the safe
+/// side.
+#[derive(Default)]
+pub struct Listed {
+    ids: std::cell::OnceCell<std::collections::HashSet<String>>,
+}
+
+impl Listed {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a live row other than `memory_id`'s own lists it.
+    fn lists(&self, conn: &Connection, memory_id: &str) -> rusqlite::Result<bool> {
+        if self.ids.get().is_none() {
+            // Cannot be set already: this is the only place that sets it.
+            let _ = self.ids.set(listed_by_live_rows(conn)?);
+        }
+        Ok(self.ids.get().is_some_and(|ids| ids.contains(memory_id)))
+    }
+}
+
+/// What [`Listed`] holds. `json_each` only ever sees a JSON array: any
+/// other value (not text, not JSON, not an array) is replaced by an empty
+/// array in a `CASE`, which, unlike the terms of an `AND`, is evaluated in
+/// the order written. Elements that are not strings are skipped.
+fn listed_by_live_rows(conn: &Connection) -> rusqlite::Result<std::collections::HashSet<String>> {
+    #[cfg(test)]
+    LISTINGS.with(|count| count.set(count.get() + 1));
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT j.value
+           FROM hub_outbox o
+           JOIN memories m
+             ON m.id = o.memory_id AND m.superseded_by IS NULL AND m.status != 'deprecated',
+                json_each(CASE WHEN typeof(o.supersedes) = 'text'
+                               THEN CASE WHEN json_valid(o.supersedes)
+                                         THEN CASE WHEN json_type(o.supersedes) = 'array'
+                                                   THEN o.supersedes
+                                                   ELSE '[]' END
+                                         ELSE '[]' END
+                               ELSE '[]' END) j
+          WHERE j.type = 'text' AND j.value != o.memory_id",
+    )?;
+    let ids = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
 }
 
 /// The text the hub should hold. A row the cold strip cut down to its
@@ -809,15 +886,29 @@ pub fn still_current(conn: &Connection, p: &Pending, needs_live: bool) -> ReinRe
 /// a transaction that may roll back. Without `draw_rev` nothing is written
 /// and `rev` is 0, for a dry run.
 pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<Resolution> {
-    resolve_marking(store, p, draw_rev, &mut Vec::new())
+    resolve_listed(store, p, draw_rev, &Listed::new())
 }
 
-/// [`resolve`] for an item that is to be sent: draws its `rev`, and returns
-/// with the resolution what the draw changed in `hub_sent`, so that it can
-/// be taken back if the item is not sent after all ([`restore_marks`]).
-pub fn resolve_to_send(store: &SqliteStore, p: &Pending) -> ReinResult<Drawn> {
+/// [`resolve`] for one entry of a walk over the outbox: `listed` is the
+/// walk's record of which ids live rows list ([`Listed`]), worked out at
+/// most once for all its entries. [`resolve`] works it out for its one
+/// entry.
+pub fn resolve_listed(
+    store: &SqliteStore,
+    p: &Pending,
+    draw_rev: bool,
+    listed: &Listed,
+) -> ReinResult<Resolution> {
+    resolve_marking(store, p, draw_rev, listed, &mut Vec::new())
+}
+
+/// [`resolve_listed`] for an item that is to be sent: draws its `rev`, and
+/// returns with the resolution what the draw changed in `hub_sent`, so that
+/// it can be taken back if the item is not sent after all
+/// ([`restore_marks`]).
+pub fn resolve_to_send(store: &SqliteStore, p: &Pending, listed: &Listed) -> ReinResult<Drawn> {
     let mut marks = Vec::new();
-    let resolution = resolve_marking(store, p, true, &mut marks)?;
+    let resolution = resolve_marking(store, p, true, listed, &mut marks)?;
     Ok(Drawn { resolution, marks })
 }
 
@@ -825,6 +916,7 @@ fn resolve_marking(
     store: &SqliteStore,
     p: &Pending,
     draw_rev: bool,
+    listed: &Listed,
     marks: &mut Vec<Mark>,
 ) -> ReinResult<Resolution> {
     let conn = store.conn();
@@ -840,7 +932,7 @@ fn resolve_marking(
     // better than the hub holding neither. A forgotten id is never
     // deferred: its `forget` must reach the hub, and a survivor's upsert
     // leaves it out (see `replaced` below).
-    if !live && !p.forgotten && sent.is_held() && listed_elsewhere(conn, id)? {
+    if !live && !p.forgotten && sent.is_held() && listed.lists(conn, id)? {
         return Ok(Resolution::Defer);
     }
     let Some(row) = row else {
@@ -992,6 +1084,29 @@ pub fn settle(
     r: &Resolution,
     answer: Option<PushStatus>,
 ) -> ReinResult<()> {
+    settle_with(store, p, r, answer, &[])
+}
+
+/// [`settle`] with what the hub said about the ids an upsert asked it to
+/// remove: `not_removed` are the ids its answer named as not removed
+/// (`PushResult::not_removed`). The hub stored the upsert and kept such an
+/// id, because the upsert's `rev` was not above the last one the hub
+/// applied for the id. A replaced id named there is not taken for removed:
+/// its `hub_sent` row says [`MAYBE_HASH`] (it stays that, or becomes it),
+/// and its outbox row is marked dirty with a fresh `seq`, created when
+/// missing. With the upsert's own row settled no live row lists the id any
+/// more, so its entry sends a `withdraw` of its own in the next push, and
+/// the hub's `stale` answer to that raises the counter above the `rev` the
+/// hub has for the id. Ids in `not_removed` that the upsert did not list
+/// are ignored, and so is all of it for anything but an acknowledged
+/// upsert.
+pub fn settle_with(
+    store: &SqliteStore,
+    p: &Pending,
+    r: &Resolution,
+    answer: Option<PushStatus>,
+    not_removed: &[String],
+) -> ReinResult<()> {
     let accepted = matches!(
         answer,
         Some(PushStatus::Stored | PushStatus::Unchanged | PushStatus::Removed)
@@ -1023,7 +1138,18 @@ pub fn settle(
                     rusqlite::params![id, hash],
                 )?;
                 for old in replaced {
-                    if unsettled.contains(old) {
+                    if not_removed.contains(old) {
+                        // The hub kept it. Whatever the row says by now,
+                        // the hub may hold the id.
+                        conn.execute(
+                            "INSERT INTO hub_sent (memory_id, content_hash, sent_at)
+                             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                             ON CONFLICT(memory_id) DO UPDATE
+                                SET content_hash = excluded.content_hash",
+                            rusqlite::params![old, MAYBE_HASH],
+                        )?;
+                        mark_dirty(conn, old)?;
+                    } else if unsettled.contains(old) {
                         // An item for `old` itself went unanswered before
                         // and may still be on its way. The hub dropped the
                         // id through this item's `supersedes`, but only an
@@ -1178,6 +1304,100 @@ mod tests {
             state::get(conn, "panic_probe").unwrap().as_deref(),
             Some("now")
         );
+    }
+
+    /// A `supersedes` value that is not text must not make a note vanish:
+    /// it reads as an empty list, and the note overwrites it with a valid
+    /// array naming the replaced id.
+    #[test]
+    fn a_note_on_a_row_whose_supersedes_is_not_text_is_still_recorded() {
+        for damaged in [
+            rusqlite::types::Value::Blob(vec![0x5b, 0x00, 0xff, 0x5d]),
+            rusqlite::types::Value::Integer(7),
+            rusqlite::types::Value::Real(1.5),
+            rusqlite::types::Value::Text("not json".into()),
+            rusqlite::types::Value::Text("{\"a\":1}".into()),
+        ] {
+            let store = enabled_store();
+            let conn = store.conn();
+            let old = ltm(&store, "old");
+            set_sent(&store, &old, "h");
+            let survivor = stm(&store, "new");
+            mark_dirty(conn, &survivor).unwrap();
+            conn.execute(
+                "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                rusqlite::params![survivor, damaged],
+            )
+            .unwrap();
+            // What the supersede paths do: the note, then the write.
+            note_superseded(conn, &old, &survivor);
+            let row = entry(&store, &survivor);
+            assert!(!row.supersedes_unreadable, "{damaged:?}");
+            assert_eq!(row.supersedes, [old.clone()], "{damaged:?}");
+
+            // The same for a resurrection note.
+            let victim = ltm(&store, "victim");
+            set_sent(&store, &victim, "h");
+            conn.execute(
+                "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                rusqlite::params![survivor, damaged],
+            )
+            .unwrap();
+            note_resurrected(conn, &victim, &survivor);
+            assert_eq!(entry(&store, &survivor).supersedes, [victim], "{damaged:?}");
+        }
+    }
+
+    /// Whatever other rows hold in `supersedes`, the question whether a
+    /// live row lists an id is answered and never fails; only JSON arrays
+    /// are looked into, and only their text elements count.
+    #[test]
+    fn rows_with_a_damaged_supersedes_never_fail_the_listing() {
+        let store = enabled_store();
+        let conn = store.conn();
+        let old = ltm(&store, "old");
+        set_sent(&store, &old, "h");
+        let tip = stm(&store, "tip");
+        store.mark_superseded(&old, &tip).unwrap();
+        let waiting = entry(&store, &old);
+        assert_eq!(kind(&resolve(&store, &waiting, false).unwrap()), "defer");
+
+        let damaged: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Blob(vec![0x5b, 0x00, 0xff, 0x5d]),
+            rusqlite::types::Value::Blob(b"[\"x\"]".to_vec()),
+            rusqlite::types::Value::Integer(7),
+            rusqlite::types::Value::Real(1.5),
+            rusqlite::types::Value::Text(String::new()),
+            rusqlite::types::Value::Text("not json".into()),
+            rusqlite::types::Value::Text("{\"a\":1}".into()),
+            rusqlite::types::Value::Text("\"a string\"".into()),
+            rusqlite::types::Value::Text("[1, null, [\"nested\"], {\"k\":\"v\"}]".into()),
+        ];
+        for (n, value) in damaged.iter().enumerate() {
+            let other = ltm(&store, &format!("another live memory {n}"));
+            conn.execute(
+                "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                rusqlite::params![other, value],
+            )
+            .unwrap();
+            let resolved = resolve(&store, &waiting, false);
+            assert!(resolved.is_ok(), "{value:?}");
+            assert_eq!(kind(&resolved.unwrap()), "defer", "{value:?}");
+        }
+        // With the one readable listing gone, nothing lists the id.
+        conn.execute(
+            "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+            rusqlite::params![tip, damaged[0]],
+        )
+        .unwrap();
+        assert_eq!(kind(&resolve(&store, &waiting, false).unwrap()), "withdraw");
+        // A list with one odd element still names its text elements.
+        conn.execute(
+            "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+            rusqlite::params![tip, format!("[7, \"{old}\"]")],
+        )
+        .unwrap();
+        assert_eq!(kind(&resolve(&store, &waiting, false).unwrap()), "defer");
     }
 
     fn ltm(store: &SqliteStore, text: &str) -> String {
