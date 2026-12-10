@@ -17,7 +17,12 @@
 //! answer, so the device keeps it pending.
 //!
 //! Tantivy and HNSW are not transactional. They are brought up to date
-//! once per request, after its last item ([`refresh_indexes`]).
+//! once per request, after its last item. Each item's transaction records
+//! which memories that is still to do for, and a forget's that the scrub
+//! is still to run (`hub_state` rows, [`note_reindex`] and
+//! [`note_scrub`]); [`settle`] does the work and removes the records. A
+//! process killed in between leaves them, and the next request, operator
+//! command or server start settles them.
 
 use super::derive::{self, DerivedMemory, HeldUpload, UploadContributor};
 use crate::config::ReinConfig;
@@ -146,6 +151,281 @@ fn is_contention(error: &ReinError) -> bool {
     }
 }
 
+/// `hub_state` key prefix of a memory whose side indexes are still to be
+/// brought up to date ([`settle`]).
+pub const KEY_REINDEX_PREFIX: &str = "reindex:";
+/// `hub_state` key that says the scrub measures of a forget are still to
+/// run ([`settle`]).
+pub const KEY_SCRUB_PENDING: &str = "scrub_pending";
+
+/// When more memories than this wait for their index refresh, they are
+/// not gone through one by one any more: both indexes are marked dirty,
+/// which leaves them to a rebuild from the database, and the records are
+/// dropped. Only an index that could not be written for a long time gets
+/// there.
+pub const MAX_REINDEX_PENDING: usize = 20_000;
+
+/// How long the checkpoint of the scrub waits for another connection. It
+/// runs at the end of a request, before the answer; what it could not do
+/// is recorded and done by a later one.
+const SCRUB_CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// The busy timeout every rein connection has (`store/pool.rs`), put back
+/// after the checkpoint.
+const CONNECTION_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One at a time in this process: the work on the side indexes after a
+/// request or a command, and the scrub.
+static INDEX_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What [`settle`] left undone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// Memories whose side indexes are still to be brought up to date.
+    pub reindex_pending: usize,
+    /// The scrub measures of a forget are still to run, or to be finished.
+    pub scrub_pending: bool,
+}
+
+/// Records, in the transaction that changed it, that the side indexes are
+/// still to be brought up to date for a derived memory: a `hub_state` row
+/// under [`KEY_REINDEX_PREFIX`] and the memory's id. It is committed with
+/// the change, so a process that is killed before it reached Tantivy and
+/// HNSW leaves the row, and [`settle`] finds it.
+///
+/// The value is a token drawn for this change and whether the memory's
+/// vector may be gone (kept once it was set). [`settle`] removes the row
+/// only while it still holds the token it read, so a change committed
+/// while a refresh was running keeps its own record.
+pub(super) fn note_reindex(conn: &Connection, memory: &ChangedMemory) -> ReinResult<()> {
+    let key = format!("{KEY_REINDEX_PREFIX}{}", memory.memory_id);
+    let dropped = memory.vector_dropped
+        || crate::hub::state::get(conn, &key)?.is_some_and(|value| value.ends_with(":1"));
+    crate::hub::state::set(
+        conn,
+        &key,
+        &format!("{}:{}", ulid::Ulid::new(), u8::from(dropped)),
+    )
+}
+
+/// Records, in the transaction of a removal on request (a forget, an
+/// operator's forget or purge), that the scrub measures are still to run:
+/// the `hub_state` row [`KEY_SCRUB_PENDING`], with a token drawn for this
+/// removal. [`settle`] removes it once the scrub is done, and only while
+/// it still holds the token it read.
+pub(super) fn note_scrub(conn: &Connection) -> ReinResult<()> {
+    crate::hub::state::set(conn, KEY_SCRUB_PENDING, &ulid::Ulid::new().to_string())
+}
+
+/// The recorded index refreshes: `(key, value)` of every row.
+fn pending_reindex(conn: &Connection) -> ReinResult<Vec<(String, String)>> {
+    // A range over the primary key, not `LIKE`: the prefix ends in `:`,
+    // and `;` is the next byte.
+    let mut stmt = conn.prepare_cached(
+        "SELECT key, value FROM hub_state
+          WHERE key >= 'reindex:' AND key < 'reindex;' AND typeof(value) = 'text'",
+    )?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Removes a record [`settle`] acted on, unless it was written again.
+fn clear_pending(conn: &Connection, key: &str, value: &str) -> ReinResult<()> {
+    conn.execute(
+        "DELETE FROM hub_state WHERE key = ?1 AND value = ?2",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Does what is recorded as still to do: brings Tantivy and HNSW up to
+/// date for every memory under [`KEY_REINDEX_PREFIX`] (from what the
+/// database holds now, so doing it twice is harmless), and runs the scrub
+/// measures when [`KEY_SCRUB_PENDING`] is set. A record is removed once
+/// its work is done and stays otherwise, for the next call.
+///
+/// Called at the end of every request ([`receive`]), after every operator
+/// command that removes something, and when the server starts. So what a
+/// killed process left undone is done by whichever of these comes next,
+/// without waiting for a rebuild of the indexes.
+///
+/// Never fails. What it could not do is in the answer.
+pub fn settle(store: &SqliteStore) -> Settled {
+    let _gate = INDEX_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let reindex_pending = settle_indexes(store);
+    let scrub_pending = settle_scrub(store);
+    Settled {
+        reindex_pending,
+        scrub_pending,
+    }
+}
+
+/// [`settle`] when the server starts: what the last process left recorded
+/// when it was killed is done now, on the calling thread. Opens the store
+/// only to look; a database without such a record is left alone. Never
+/// fails.
+pub fn settle_at_start(config: &ReinConfig) {
+    let store = match config.open_store() {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::debug!(error = %error, "the store did not open to settle hub work");
+            return;
+        }
+    };
+    let conn = store.conn();
+    let recorded = pending_reindex(conn).is_ok_and(|pending| !pending.is_empty())
+        || !matches!(
+            crate::hub::state::read(conn, KEY_SCRUB_PENDING),
+            Ok(None) | Err(_)
+        );
+    if !recorded {
+        return;
+    }
+    let left = settle(&store);
+    tracing::info!(
+        reindex_pending = left.reindex_pending,
+        scrub_pending = left.scrub_pending,
+        "hub: finished the index and scrub work an earlier process left recorded"
+    );
+}
+
+/// One [`settle`] is waiting to start on its own thread.
+static SETTLE_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Has [`settle`] run on a thread of its own, so that the caller can
+/// answer first. At most one waits to start at a time; one that starts
+/// does everything recorded by then. A plain thread the server never
+/// joins, not a task of the runtime's blocking pool, which a shutdown
+/// would wait for: if the process ends first, the record in the database
+/// stays and the next request or start settles it.
+pub fn settle_later(config: &ReinConfig) {
+    use std::sync::atomic::Ordering;
+    if SETTLE_QUEUED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let config = config.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rein-hub-scrub".to_string())
+        .spawn(move || {
+            // Cleared before the work: a removal recorded while this runs
+            // gets a run of its own.
+            SETTLE_QUEUED.store(false, Ordering::SeqCst);
+            match config.open_store() {
+                Ok(store) => {
+                    settle(&store);
+                }
+                Err(error) => {
+                    tracing::debug!(error = %error, "the store did not open for a scrub");
+                }
+            }
+        });
+    if spawned.is_err() {
+        SETTLE_QUEUED.store(false, Ordering::SeqCst);
+        tracing::warn!("no thread for the scrub after a forget; the next request runs it");
+    }
+}
+
+/// [`settle`] without the scrub: for a caller that answers first and has
+/// the scrub run afterwards ([`receive_answering_first`]).
+pub fn settle_indexes_only(store: &SqliteStore) -> Settled {
+    let _gate = INDEX_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let reindex_pending = settle_indexes(store);
+    let scrub_pending = !matches!(
+        crate::hub::state::read(store.conn(), KEY_SCRUB_PENDING),
+        Ok(None)
+    );
+    Settled {
+        reindex_pending,
+        scrub_pending,
+    }
+}
+
+/// The index half of [`settle`]. Returns how many records are left.
+fn settle_indexes(store: &SqliteStore) -> usize {
+    let conn = store.conn();
+    let pending = match pending_reindex(conn) {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::debug!(error = %error, "pending index refreshes could not be read");
+            return 0;
+        }
+    };
+    if pending.is_empty() {
+        return 0;
+    }
+    let done = if pending.len() > MAX_REINDEX_PENDING {
+        tracing::warn!(
+            memories = pending.len(),
+            "too many memories wait for their index refresh; both indexes are marked dirty \
+             and left to a rebuild"
+        );
+        store.mark_side_indexes_dirty();
+        true
+    } else {
+        let changed: BTreeMap<String, bool> = pending
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key[KEY_REINDEX_PREFIX.len()..].to_string(),
+                    value.ends_with(":1"),
+                )
+            })
+            .collect();
+        store.refresh_derived_indexes(&changed)
+    };
+    if !done {
+        return pending.len();
+    }
+    let mut left = 0;
+    for (key, value) in &pending {
+        if let Err(error) = clear_pending(conn, key, value) {
+            tracing::debug!(error = %error, "a finished index refresh stays recorded");
+            left += 1;
+        }
+    }
+    left
+}
+
+/// The scrub half of [`settle`]. Returns whether it is still to do.
+fn settle_scrub(store: &SqliteStore) -> bool {
+    let conn = store.conn();
+    let token = match crate::hub::state::read(conn, KEY_SCRUB_PENDING) {
+        Ok(None) => return false,
+        Ok(Some(token)) => token,
+        Err(error) => {
+            tracing::debug!(error = %error, "the pending scrub could not be read");
+            return false;
+        }
+    };
+    if !scrub_after_forget(store) {
+        return true;
+    }
+    let cleared = match token {
+        Some(token) => clear_pending(conn, KEY_SCRUB_PENDING, &token),
+        // A value that is not text: no later removal wrote it.
+        None => crate::hub::state::remove(conn, KEY_SCRUB_PENDING),
+    };
+    if let Err(error) = cleared {
+        tracing::debug!(error = %error, "a finished scrub stays recorded");
+        return true;
+    }
+    // Removing the record wrote one page of `hub_state` to the log, which
+    // was empty: emptied again, so that it ends empty. That page holds no
+    // memory text, so a failure here leaves nothing to scrub.
+    if scrub_is_on() {
+        let _ = conn.busy_timeout(SCRUB_CHECKPOINT_WAIT);
+        let _: rusqlite::Result<i64> =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+        let _ = conn.busy_timeout(CONNECTION_BUSY_WAIT);
+    }
+    false
+}
+
 #[cfg(test)]
 type BeforeItem = Box<dyn FnMut(usize) + Send>;
 
@@ -183,27 +463,30 @@ fn not_a_hub() -> ReinError {
     ReinError::Config(NOT_A_HUB.into()).with_kind(OpsErrorKind::Conflict)
 }
 
-/// Applies a request for `device_id`, refreshes the side indexes for what
-/// it changed, and returns the response. The whole of the receive path
-/// below HTTP.
+/// Applies a request for `device_id`, brings the side indexes up to date
+/// and runs the scrub when one is due ([`settle`]), and returns the
+/// response. The whole of the receive path below HTTP.
 ///
-/// The scrub measures of a forget run when a forget of the request was
+/// The scrub measures of a forget are due when a forget of the request was
 /// applied to an upload that held text or had been withdrawn, and not for
 /// one that was stale or rejected, of an id the hub has no record of, or
-/// of an upload that was forgotten already. A request that stopped because the device is
-/// no longer active ([`Stopped::DeviceNotActive`]) fails with
-/// [`DEVICE_NOT_ACTIVE`] (kind `Unauthorized`), after the indexes were
-/// refreshed for the items applied before that; those stay applied.
+/// of an upload that was forgotten already; and when an earlier request or
+/// command left them recorded as still to do.
+///
+/// A request that stopped because the device is no longer active
+/// ([`Stopped::DeviceNotActive`]) fails with [`DEVICE_NOT_ACTIVE`] (kind
+/// `Unauthorized`), after the indexes were refreshed for the items applied
+/// before that; those stay applied.
 pub fn receive(
     store: &SqliteStore,
     config: &ReinConfig,
     device_id: &str,
     request: &PushRequest,
 ) -> ReinResult<PushResponse> {
-    receive_reporting(store, config, device_id, request).map(|received| received.response)
+    receive_with(store, config, device_id, request, true).map(|received| received.response)
 }
 
-/// What [`receive_reporting`] did.
+/// What [`receive_answering_first`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     pub response: PushResponse,
@@ -211,26 +494,58 @@ pub struct Received {
     /// another connection ([`Stopped::Busy`]): a write right after it
     /// would wait for the same lock.
     pub busy: bool,
+    /// The scrub measures are recorded as still to do: the caller has
+    /// [`settle`] run once the answer is on its way.
+    pub scrub_pending: bool,
 }
 
-/// [`receive`], also saying whether the request stopped at a busy item.
-pub fn receive_reporting(
+/// [`receive`] for a caller that answers before the scrub runs: the side
+/// indexes are brought up to date here, and the scrub, which rewrites
+/// index segments and can take seconds, is left recorded
+/// ([`KEY_SCRUB_PENDING`]) for a [`settle`] the caller starts after the
+/// answer. If that never runs, the next request's does it.
+pub fn receive_answering_first(
     store: &SqliteStore,
     config: &ReinConfig,
     device_id: &str,
     request: &PushRequest,
 ) -> ReinResult<Received> {
+    receive_with(store, config, device_id, request, false)
+}
+
+fn receive_with(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    device_id: &str,
+    request: &PushRequest,
+    scrub_now: bool,
+) -> ReinResult<Received> {
     let outcome = apply_request(store, config, device_id, request)?;
-    refresh_indexes(store, &outcome.changed);
-    if outcome.forgot_text {
-        scrub_after_forget(store);
-    }
+    let busy = outcome.stopped == Some(Stopped::Busy);
+    let settled = if busy {
+        // The records of what there is to do cannot be removed while the
+        // database is held by someone else: the indexes are refreshed for
+        // what this request changed, and the next request settles.
+        let _gate = INDEX_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        refresh_indexes(store, &outcome.changed);
+        Settled {
+            reindex_pending: outcome.changed.len(),
+            scrub_pending: false,
+        }
+    } else if scrub_now {
+        settle(store)
+    } else {
+        settle_indexes_only(store)
+    };
     if outcome.stopped == Some(Stopped::DeviceNotActive) {
         return Err(device_not_active());
     }
     Ok(Received {
         response: outcome.response,
-        busy: outcome.stopped == Some(Stopped::Busy),
+        busy,
+        scrub_pending: settled.scrub_pending,
     })
 }
 
@@ -307,37 +622,50 @@ pub(super) fn keep_no_deleted_text(conn: &Connection) {
 /// unoptimized build; `scrub_tests` measures it). It runs once per request,
 /// however many forgets the request holds.
 ///
-/// Never fails the answer: the forget is applied and committed. A
-/// checkpoint another connection keeps from finishing is done by the next
-/// one that can; SQLite checkpoints on its own as the log grows.
+/// Never fails the answer: the forget is applied and committed. Returns
+/// whether both were done. A checkpoint another connection keeps from
+/// finishing (it waits a quarter of a second for it) and a rewrite that
+/// could not get the index writer leave `false`, and [`settle`] keeps the
+/// scrub recorded and runs it again at the end of the next request.
 ///
 /// Not removed by this, and not by a forget at all: the vector's bytes in
 /// the HNSW file (the entry is gone; the file keeps the bytes until the
 /// index is rebuilt), `embed_cache` rows keyed by a hash of the text, what
 /// another device uploaded with the same text, and whatever the file
 /// system or a backup keeps of blocks that were overwritten or truncated.
-pub fn scrub_after_forget(store: &SqliteStore) {
+pub fn scrub_after_forget(store: &SqliteStore) -> bool {
     #[cfg(test)]
     SCRUBS.with(|count| count.set(count.get() + 1));
     if !scrub_is_on() {
-        return;
+        return true;
     }
+    let conn = store.conn();
+    // A short wait: this runs before the answer, and what is blocked now
+    // stays recorded for a later call.
+    let _ = conn.busy_timeout(SCRUB_CHECKPOINT_WAIT);
     let checkpoint: rusqlite::Result<i64> =
-        store
-            .conn()
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
-    match checkpoint {
-        Ok(0) => {}
-        Ok(_) => tracing::warn!(
-            "the write-ahead log could not be emptied after a forget: another connection is \
-             using it; a later checkpoint does it"
-        ),
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+    let _ = conn.busy_timeout(CONNECTION_BUSY_WAIT);
+    let emptied = match checkpoint {
+        Ok(0) => true,
+        Ok(_) => {
+            tracing::warn!(
+                "the write-ahead log could not be emptied after a forget: another connection \
+                 is using it; it is tried again at the end of the next request"
+            );
+            false
+        }
         Err(error) => {
             tracing::debug!(error = %error, "checkpoint after a forget failed");
-            tracing::warn!("the write-ahead log could not be emptied after a forget");
+            tracing::warn!(
+                "the write-ahead log could not be emptied after a forget; it is tried again \
+                 at the end of the next request"
+            );
+            false
         }
-    }
-    store.purge_tantivy_deletes();
+    };
+    let purged = store.purge_tantivy_deletes();
+    emptied && purged
 }
 
 /// Applies every item of `request` for `device_id`, in order, each in its
@@ -432,9 +760,11 @@ pub fn apply_request(
 
 /// Brings Tantivy and HNSW up to date for the memories a request changed.
 /// Never fails: what cannot be done marks the index dirty for the next
-/// rebuild (`SqliteStore::refresh_derived_indexes`).
-pub fn refresh_indexes(store: &SqliteStore, changed: &BTreeMap<String, bool>) {
-    store.refresh_derived_indexes(changed);
+/// rebuild (`SqliteStore::refresh_derived_indexes`). The records of what
+/// was still to do stay ([`settle`] removes them); returns whether both
+/// indexes agree with the database for these memories now.
+pub fn refresh_indexes(store: &SqliteStore, changed: &BTreeMap<String, bool>) -> bool {
+    store.refresh_derived_indexes(changed)
 }
 
 /// Applies one item for `device_id` and returns the answer for it.
@@ -618,6 +948,9 @@ pub fn apply_item(
                     forgot_text = existing
                         .as_ref()
                         .is_some_and(|row| row.state != STATE_FORGOTTEN);
+                    if forgot_text {
+                        note_scrub(conn)?;
+                    }
                 }
                 touched.extend(existing.and_then(|row| row.group_key));
                 result = answer(PushStatus::Removed);
@@ -1073,7 +1406,9 @@ pub(super) fn group_memory_id(conn: &Connection, group_key: &str) -> ReinResult<
 /// the caller's transaction: no upload left, the memory and the group row
 /// go; the stored row is what the group derives to, it is left alone;
 /// otherwise the row is replaced (or created, with an id drawn once for
-/// the group). Returns the memory that changed, if one did.
+/// the group). Returns the memory that changed, if one did, and records in
+/// the same transaction that its side indexes are still to be brought up
+/// to date ([`note_reindex`]).
 pub(super) fn rederive(
     store: &SqliteStore,
     config: &ReinConfig,
@@ -1091,10 +1426,12 @@ pub(super) fn rederive(
             "DELETE FROM hub_groups WHERE group_key = ?1",
             rusqlite::params![group_key],
         )?;
-        return Ok(Some(ChangedMemory {
+        let changed = ChangedMemory {
             memory_id,
             vector_dropped: true,
-        }));
+        };
+        note_reindex(conn, &changed)?;
+        return Ok(Some(changed));
     };
     let memory_id = match memory_id {
         Some(memory_id) => memory_id,
@@ -1115,10 +1452,12 @@ pub(super) fn rederive(
     }
     let decay_lambda = config.decay.base_lambda * derived.importance.decay_factor();
     let written = store.replace_derived_memory(&memory_id, &derived, decay_lambda, now)?;
-    Ok(Some(ChangedMemory {
+    let changed = ChangedMemory {
         memory_id,
         vector_dropped: matches!(written, DerivedWrite::Replaced { vector_kept: false }),
-    }))
+    };
+    note_reindex(conn, &changed)?;
+    Ok(Some(changed))
 }
 
 /// How a group's stored memory differs from what its uploads derive to.

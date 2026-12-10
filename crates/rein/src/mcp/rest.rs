@@ -773,6 +773,8 @@ pub(crate) fn push_unavailable() -> BoxedResponse {
 ///    answered the same way, with the results up to there. One whose
 ///    device was revoked or removed while it was applied is answered 401
 ///    like any request without a device; what was applied before stays.
+///    The side indexes are up to date when the answer leaves; the scrub
+///    after a forget runs after it (`ingest::receive_answering_first`).
 ///
 /// A failure inside the server is a 500 with a fixed text. Who is asking
 /// is settled before any answer that says what this database is. The
@@ -819,7 +821,7 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
             Ok(false) => return unavailable(),
             Err(error) => return failed("role", &error),
         }
-        let received = match ingest::receive_reporting(&store, config, &device_id, &request) {
+        let received = match ingest::receive_answering_first(&store, config, &device_id, &request) {
             Ok(received) => received,
             // The role went between the check and the first item.
             Err(error) if error.kind() == crate::types::OpsErrorKind::Conflict => {
@@ -836,6 +838,11 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
             if let Err(error) = devices::touch_last_push(conn, &device_id) {
                 tracing::debug!(error = %error, "last push time not written");
             }
+        }
+        if received.scrub_pending {
+            // The scrub of a forget rewrites index segments, which can
+            // take seconds: it runs once the answer is on its way.
+            ingest::settle_later(config);
         }
         match serde_json::to_value(&received.response) {
             Ok(body) => json_response_no_store(StatusCode::OK, body),

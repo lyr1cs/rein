@@ -2140,3 +2140,226 @@ fn only_a_forget_that_removed_text_runs_the_scrub() {
     push(&store, A, vec![forget("a2", 9)]);
     assert_eq!(scrubs(), before + 2);
 }
+
+// ── what a request leaves to do, and who does it ───────────────────────
+
+fn pending_keys(store: &SqliteStore) -> Vec<String> {
+    rows(
+        store,
+        "SELECT key FROM hub_state WHERE key LIKE 'reindex:%' OR key = 'scrub_pending'
+          ORDER BY key",
+    )
+}
+
+fn dirty_markers(dir: &tempfile::TempDir) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".dirty"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// A hub with one memory that is in Tantivy and in HNSW, and whose removal
+/// was committed by a request that was killed before it reached the side
+/// indexes: `apply_request` without what `receive` does after it.
+fn removal_without_index_refresh(
+    dir: &tempfile::TempDir,
+    removal: PushItem,
+) -> (SqliteStore, String) {
+    let store = file_hub(dir);
+    push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+    let id = only_memory(&store).id;
+    crate::store::vec::insert_embedding(store.conn(), &id, &vector(0.5)).unwrap();
+    store.update_hnsw_for_vec_dedup(&id, &vector(0.5));
+    apply_request(&store, &config(), A, &request(vec![removal])).unwrap();
+    assert!(memory_ids(&store).is_empty(), "the removal is committed");
+    assert_eq!(tantivy_hits(dir, "okapi"), [id.clone()], "and not indexed");
+    assert!(in_hnsw(dir, &id));
+    (store, id)
+}
+
+/// I6: the next request, of any device and about anything, finishes what
+/// a killed request left in the side indexes.
+#[test]
+fn the_next_request_finishes_an_index_refresh_that_never_ran() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = removal_without_index_refresh(&dir, withdraw("a1", 2));
+    drop(store);
+    let store = open(&dir);
+    push(&store, B, vec![upsert("b1", 1, "something else")]);
+    assert!(tantivy_hits(&dir, "okapi").is_empty(), "the text is gone");
+    assert!(!in_hnsw(&dir, &id));
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+}
+
+/// I6: so does a server start, and an operator command.
+#[test]
+fn a_start_or_an_operator_command_finishes_an_index_refresh_that_never_ran() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = removal_without_index_refresh(&dir, withdraw("a1", 2));
+    drop(store);
+    let mut at_start = config();
+    at_start.database.path = dir.path().join("hub.db").to_string_lossy().into_owned();
+    at_start.embedding.dimensions = 8;
+    at_start.embedding.provider = "none".into();
+    settle_at_start(&at_start);
+    let store = open(&dir);
+    assert!(tantivy_hits(&dir, "okapi").is_empty());
+    assert!(!in_hnsw(&dir, &id));
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+    assert_eq!(settle(&store), Settled::default());
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = removal_without_index_refresh(&dir, withdraw("a1", 2));
+    crate::hub::server::devices::revoke(&store, "name-1").unwrap();
+    crate::hub::server::operate::purge_device(&store, &config(), "name-1").unwrap();
+    assert!(tantivy_hits(&dir, "okapi").is_empty());
+    assert!(!in_hnsw(&dir, &id));
+}
+
+/// I6: a forget that was committed and never scrubbed is scrubbed by the
+/// next request, which holds no forget itself.
+#[test]
+fn the_next_request_runs_a_scrub_that_never_ran() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    assert!(pending_keys(&store).contains(&"scrub_pending".to_string()));
+    let scrubs = SCRUBS.with(|count| count.get());
+    push(&store, B, vec![upsert("b1", 1, "something else")]);
+    assert_eq!(SCRUBS.with(|count| count.get()), scrubs + 1);
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+    push(&store, B, vec![upsert("b2", 2, "and another thing")]);
+    assert_eq!(SCRUBS.with(|count| count.get()), scrubs + 1, "once");
+}
+
+fn wal_bytes(dir: &tempfile::TempDir) -> u64 {
+    std::fs::metadata(dir.path().join("hub.db-wal"))
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+/// I7: a reader on another connection keeps the checkpoint after a forget
+/// from emptying the write-ahead log. That is recorded, and the next
+/// request that ends without the reader empties it.
+#[test]
+fn a_checkpoint_that_was_blocked_is_done_at_the_end_of_a_later_request() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    store
+        .conn()
+        .busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+    let reader = rusqlite::Connection::open(dir.path().join("hub.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+
+    push(&store, A, vec![forget("a1", 2)]);
+    assert!(wal_bytes(&dir) > 0, "the reader kept the log");
+    assert_eq!(pending_keys(&store), ["scrub_pending"]);
+
+    // Still blocked: it stays recorded.
+    push(&store, B, vec![upsert("b1", 1, "something else")]);
+    assert_eq!(pending_keys(&store), ["scrub_pending"]);
+
+    reader.execute_batch("COMMIT").unwrap();
+    push(&store, B, vec![upsert("b2", 2, "and another thing")]);
+    assert_eq!(wal_bytes(&dir), 0, "the log is emptied");
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+}
+
+/// Another handle holds the Tantivy writer when a request ends, and lets
+/// go of it a moment later. The request waits: its document is indexed and
+/// the index is not marked dirty.
+#[test]
+fn a_request_waits_for_a_tantivy_writer_another_handle_holds() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(&store, A, vec![upsert("a1", 1, "the first fact")]);
+    let other =
+        crate::store::tantivy_fts::TantivyFts::open_existing(&dir.path().join("hub.tantivy"))
+            .unwrap();
+    let writer = other.hold_writer();
+    let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let holder = {
+        let held = held.clone();
+        std::thread::spawn(move || {
+            held.wait();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(writer);
+        })
+    };
+    held.wait();
+    let started = std::time::Instant::now();
+    push(&store, A, vec![upsert("a2", 2, "the okapi fact")]);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(300),
+        "the writer was held while the request ended"
+    );
+    holder.join().unwrap();
+    assert_eq!(tantivy_hits(&dir, "okapi").len(), 1, "the document is in");
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+}
+
+/// M11: the receive path of the HTTP handler brings the indexes up to
+/// date and leaves the scrub recorded, for a run after the answer.
+#[test]
+fn the_handlers_receive_leaves_the_scrub_for_after_the_answer() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+    let scrubs = SCRUBS.with(|count| count.get());
+    let received =
+        receive_answering_first(&store, &config(), A, &request(vec![forget("a1", 2)])).unwrap();
+    assert_eq!(statuses(&received.response).len(), 1);
+    assert!(received.scrub_pending);
+    assert!(!received.busy);
+    assert_eq!(
+        SCRUBS.with(|count| count.get()),
+        scrubs,
+        "not before the answer"
+    );
+    assert!(
+        tantivy_hits(&dir, "okapi").is_empty(),
+        "the index is up to date"
+    );
+    assert_eq!(pending_keys(&store), ["scrub_pending"]);
+
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(SCRUBS.with(|count| count.get()), scrubs + 1);
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+
+    // A request without a forget leaves nothing for later.
+    let received =
+        receive_answering_first(&store, &config(), A, &request(vec![upsert("a2", 3, "x y")]))
+            .unwrap();
+    assert!(!received.scrub_pending);
+}
+
+/// More recorded index refreshes than are gone through one by one: both
+/// indexes are marked dirty for a rebuild, and the records go.
+#[test]
+fn too_many_pending_index_refreshes_are_left_to_a_rebuild() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    store
+        .conn()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+             INSERT INTO hub_state (key, value) SELECT 'reindex:m' || i, 't:1' FROM n",
+            [i64::try_from(MAX_REINDEX_PENDING).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+    assert_eq!(
+        dirty_markers(&dir),
+        ["hub.tantivy.dirty", "hub.usearch.dirty"]
+    );
+}

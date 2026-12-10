@@ -1051,6 +1051,9 @@ fn spawn_background_warmup(config: &ReinConfig) {
                 rt.block_on(crate::search::warmup::warmup(&store, &warmup_config));
             }
         }
+        // After the warmup, whose rebuild would keep the indexes from being
+        // written: what a killed hub process left to do for them.
+        crate::hub::server::ingest::settle_at_start(&warmup_config);
     });
 }
 
@@ -1472,6 +1475,11 @@ where
 pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
     if should_spawn_background_warmup(&config, StartupSurface::Http) {
         spawn_background_warmup(&config);
+    } else {
+        // No warmup, which would do it when it is through: what a killed
+        // hub process left to do for the side indexes and the scrub.
+        let at_start = config.clone();
+        std::thread::spawn(move || crate::hub::server::ingest::settle_at_start(&at_start));
     }
 
     let bind = format!("{}:{}", config.server.sse_bind, config.server.sse_port);

@@ -300,17 +300,20 @@ impl SqliteStore {
     /// the same memory the one that writes the index last writes the row
     /// as it is then. An id whose vector may be gone and that has no vector
     /// row now is taken out of HNSW, all of them under one lock. Nothing
-    /// is returned and nothing fails the caller: what cannot be done marks
-    /// the index dirty, as every store write does, and the next rebuild
-    /// picks it up.
+    /// fails the caller: what cannot be done marks the index dirty, as
+    /// every store write does, and the next rebuild picks it up.
+    ///
+    /// Returns whether both indexes now agree with the database for every
+    /// id of `changed`; `false` when something was left to a rebuild.
     pub(crate) fn refresh_derived_indexes(
         &self,
         changed: &std::collections::BTreeMap<String, bool>,
-    ) {
+    ) -> bool {
         if changed.is_empty() {
-            return;
+            return true;
         }
-        self.write_many_to_tantivy(|| {
+        let read_all = std::cell::Cell::new(true);
+        let indexed = self.write_many_to_tantivy(|| {
             let mut docs = Vec::new();
             let mut gone = Vec::new();
             let mut unreadable = false;
@@ -345,6 +348,7 @@ impl SqliteStore {
             }
             if unreadable {
                 self.mark_tantivy_dirty();
+                read_all.set(false);
             }
             (docs, gone)
         });
@@ -361,6 +365,7 @@ impl SqliteStore {
                 }
             }
         }
-        self.remove_many_from_hnsw(&unvectored);
+        let unvectored_gone = self.remove_many_from_hnsw(&unvectored);
+        indexed && read_all.get() && unvectored_gone
     }
 }

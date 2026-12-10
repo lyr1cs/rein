@@ -848,3 +848,36 @@ fn the_operators_commands_leave_a_database_that_is_not_a_hub_as_it_was() {
     );
     assert_eq!(fts_mode(&store), before, "disable --purge");
 }
+
+/// M5: a command that refuses on a hub leaves the full-text index's
+/// delete mode as it was; one that removes something sets it.
+#[test]
+fn a_refused_command_does_not_store_the_delete_mode() {
+    let hub = hub();
+    let mode = |hub: &Hub| hub.rows("SELECT v FROM memories_fts_config WHERE k = 'secure-delete'");
+    assert_eq!(mode(&hub), Vec::<String>::new(), "a fresh hub has none");
+    // Seeded without a push, which sets the mode itself.
+    hub.store
+        .conn()
+        .execute(
+            "INSERT INTO hub_uploads (device_id, origin_id, rev, state, received_at, removed_at)
+             VALUES (?1, 'gone', 3, 'forgotten', 't', 't')",
+            [&hub.laptop],
+        )
+        .unwrap();
+    refusal(forget_upload(&hub.store, &hub.config, "nobody", "o1"));
+    refusal(forget_upload(&hub.store, &hub.config, "laptop", "unknown"));
+    assert!(
+        forget_upload(&hub.store, &hub.config, "laptop", "gone")
+            .unwrap()
+            .already
+    );
+    refusal(purge_device(&hub.store, &hub.config, "nobody"));
+    refusal(purge_device(&hub.store, &hub.config, "laptop"));
+    refusal(crate::hub::server::disable(&hub.store, true));
+    assert_eq!(mode(&hub), Vec::<String>::new(), "nothing was removed");
+
+    devices::revoke(&hub.store, "laptop").unwrap();
+    purge_device(&hub.store, &hub.config, "laptop").unwrap();
+    assert_eq!(mode(&hub), ["1"]);
+}

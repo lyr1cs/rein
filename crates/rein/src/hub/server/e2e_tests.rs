@@ -1541,3 +1541,39 @@ fn s13_a_busy_hub_answers_what_it_applied_and_the_device_keeps_the_rest() {
     assert_hub_matches(&w, &w.a, &w.a_id);
     w.hub.assert_verified();
 }
+
+/// M11: the answer to a forget does not wait for the scrub. The scrub is
+/// recorded when the answer leaves and done shortly after, on its own.
+#[test]
+fn s14_a_forget_is_answered_before_its_scrub_which_then_runs_on_its_own() {
+    let w = world(AuthPolicy::BearerRequired);
+    let id = w.a.ltm("s14: a memory device a will forget");
+    assert_eq!(w.a.push().upserted, 1);
+    w.a.forget(&id);
+    let report = w.a.push();
+    assert_eq!(report.forgotten, 1, "{report:?}");
+    let pending = || {
+        w.hub.rows(
+            "SELECT COUNT(*) FROM hub_state WHERE key = 'scrub_pending'",
+            &[],
+        )[0][0]
+            .clone()
+    };
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while pending() != "0" {
+        assert!(
+            std::time::Instant::now() < give_up,
+            "the scrub never ran after the answer"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        w.hub.rows(
+            "SELECT COUNT(*) FROM hub_state WHERE key LIKE 'reindex:%'",
+            &[]
+        )[0][0],
+        "0",
+        "the indexes were up to date when the answer left"
+    );
+    w.hub.assert_verified();
+}

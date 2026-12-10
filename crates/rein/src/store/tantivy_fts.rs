@@ -457,17 +457,18 @@ impl TantivyFts {
     /// later change was indexed, and leave the index with the older text;
     /// read under the writer, the last write is of the newest rows. A
     /// writer that stays locked marks the index dirty and is not an error;
-    /// `read` is not called then.
+    /// `read` is not called then, and the answer is `false`: nothing was
+    /// written. `true` once the index holds what `read` returned.
     pub fn write_many(
         &self,
         read: impl FnOnce() -> (Vec<IndexedDoc>, Vec<String>),
-    ) -> Result<(), tantivy::TantivyError> {
+    ) -> Result<bool, tantivy::TantivyError> {
         let Some(mut writer) = self.writer_waited_for()? else {
-            return Ok(());
+            return Ok(false);
         };
         let (upserts, deletes) = read();
         if upserts.is_empty() && deletes.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         for id in &deletes {
             writer.delete_term(tantivy::Term::from_field_text(self.id_field, id));
@@ -484,7 +485,8 @@ impl TantivyFts {
             ))?;
         }
         writer.commit()?;
-        writer.wait_merging_threads()
+        writer.wait_merging_threads()?;
+        Ok(true)
     }
 
     /// Delete a document by memory ID.
@@ -516,8 +518,9 @@ impl TantivyFts {
     /// A writer another handle holds is waited for, as in
     /// [`Self::write_many`]; one that stays locked marks the index dirty
     /// and is not an error: the rebuild that follows writes a new index
-    /// from the database.
-    pub fn purge_deleted(&self) -> Result<usize, tantivy::TantivyError> {
+    /// from the database. The answer is `None` then: nothing was rewritten
+    /// and deleted documents may still be there.
+    pub fn purge_deleted(&self) -> Result<Option<usize>, tantivy::TantivyError> {
         let with_deletes: Vec<tantivy::SegmentId> = self
             .index
             .searchable_segment_metas()?
@@ -526,10 +529,10 @@ impl TantivyFts {
             .map(|segment| segment.id())
             .collect();
         if with_deletes.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let Some(mut writer) = self.writer_waited_for()? else {
-            return Ok(0);
+            return Ok(None);
         };
         // Another writer may have merged or removed them while this one
         // waited.
@@ -541,7 +544,7 @@ impl TantivyFts {
             .map(|segment| segment.id())
             .collect();
         if with_deletes.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         // The one merge in flight is this one (see `batch_with_threads`).
         writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
@@ -551,11 +554,20 @@ impl TantivyFts {
         self.reader.reload()?;
         writer.garbage_collect_files().wait()?;
         writer.wait_merging_threads()?;
-        Ok(with_deletes.len())
+        Ok(Some(with_deletes.len()))
     }
 
     fn mark_dirty(&self) {
         let _ = std::fs::write(&self.dirty_marker_path, b"dirty");
+    }
+
+    /// The index writer, for a test that holds it while another handle
+    /// wants it.
+    #[cfg(test)]
+    pub(crate) fn hold_writer(&self) -> IndexWriter {
+        self.index
+            .writer(SINGLE_WRITER_HEAP_BYTES)
+            .expect("the writer is free")
     }
 
     /// What the index holds on disk for one token, deleted documents

@@ -73,13 +73,12 @@ pub struct PurgeOutcome {
 }
 
 /// Sets the connection, and the database's full-text index, to leave no
-/// deleted text behind (`ingest::keep_no_deleted_text`), before anything is
-/// removed. Only on a hub: the setting of the full-text index is stored in
-/// the database, and a command that refuses must change nothing.
+/// deleted text behind (`ingest::keep_no_deleted_text`). Called inside the
+/// command's transaction, once every check that can refuse has passed and
+/// before anything is removed: the setting of the full-text index is
+/// stored in the database, and a command that refuses must change nothing.
 fn overwrite_deleted_text(conn: &Connection) {
-    if matches!(super::is_hub(conn), Ok(true)) {
-        ingest::keep_no_deleted_text(conn);
-    }
+    ingest::keep_no_deleted_text(conn);
 }
 
 /// A device's id and whether it is revoked, by its name.
@@ -91,17 +90,6 @@ fn device_by_name(conn: &Connection, name: &str) -> ReinResult<Option<(String, b
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
-}
-
-/// Brings the side indexes up to date for `changed` and runs the scrub
-/// measures of a forget. Never fails.
-fn after_removal(store: &SqliteStore, changed: Vec<ChangedMemory>) {
-    let mut by_id: BTreeMap<String, bool> = BTreeMap::new();
-    for memory in changed {
-        *by_id.entry(memory.memory_id).or_insert(false) |= memory.vector_dropped;
-    }
-    ingest::refresh_indexes(store, &by_id);
-    ingest::scrub_after_forget(store);
 }
 
 /// The operator's forget of one upload: the upload `origin_id` of the
@@ -131,8 +119,7 @@ pub fn forget_upload(
     origin_id: &str,
 ) -> ReinResult<ForgetOutcome> {
     let conn = store.conn();
-    overwrite_deleted_text(conn);
-    let (outcome, changed) = in_transaction(conn, || {
+    let outcome = in_transaction(conn, || {
         let Some((device_id, _revoked)) = device_by_name(conn, device)? else {
             return Err(refuse(NO_SUCH_DEVICE));
         };
@@ -144,8 +131,10 @@ pub fn forget_upload(
                 already: true,
                 memory: MemoryAfter::Untouched,
             };
-            return Ok((outcome, Vec::new()));
+            return Ok(outcome);
         }
+        overwrite_deleted_text(conn);
+        ingest::note_scrub(conn)?;
         let now = Utc::now();
         let now_text = now.to_rfc3339();
         ingest::remove_upload(
@@ -164,11 +153,10 @@ pub fn forget_upload(
             ingest::AUDIT_FORGET,
             row.rev,
         )?;
-        let mut changed = Vec::new();
         let memory = match &row.group_key {
             None => MemoryAfter::Untouched,
             Some(group_key) => {
-                changed.extend(ingest::rederive(store, config, group_key, now)?);
+                ingest::rederive(store, config, group_key, now)?;
                 match ingest::group_memory_id(conn, group_key)? {
                     Some(_) => MemoryAfter::HeldByOthers,
                     None => MemoryAfter::Removed,
@@ -179,11 +167,11 @@ pub fn forget_upload(
             already: false,
             memory,
         };
-        Ok((outcome, changed))
+        Ok(outcome)
     })?;
-    if !outcome.already {
-        after_removal(store, changed);
-    }
+    // Also when nothing was written: what an earlier request or command
+    // left to do for the indexes or the scrub is done now.
+    ingest::settle(store);
     Ok(outcome)
 }
 
@@ -228,7 +216,6 @@ pub fn purge_device(
     name: &str,
 ) -> ReinResult<PurgeOutcome> {
     let conn = store.conn();
-    overwrite_deleted_text(conn);
     let mut outcome = PurgeOutcome::default();
     // Per group the device had an upload in: whether its memory is still
     // there. A group can come up in more than one batch.
@@ -244,17 +231,15 @@ pub fn purge_device(
         outcome.removal_records += batch.removal_records;
         audited |= batch.uploads_held + batch.removal_records > 0;
         groups.extend(batch.groups);
-        let mut by_id: BTreeMap<String, bool> = BTreeMap::new();
-        for memory in batch.changed {
-            *by_id.entry(memory.memory_id).or_insert(false) |= memory.vector_dropped;
-        }
-        ingest::refresh_indexes(store, &by_id);
+        ingest::settle_indexes_only(store);
         if batch.last {
             break Ok(());
         }
     };
-    if audited {
-        ingest::scrub_after_forget(store);
+    // Also after a failure, for the batches before it; not after a
+    // refusal, which has changed nothing.
+    if audited || purged.is_ok() {
+        ingest::settle(store);
     }
     purged?;
     outcome.memories_kept = groups.values().filter(|kept| **kept).count();
@@ -268,7 +253,6 @@ struct PurgeBatch {
     removal_records: usize,
     /// The groups whose memory was derived again, with whether it stays.
     groups: Vec<(String, bool)>,
-    changed: Vec<ChangedMemory>,
     /// Nothing of the device is left.
     last: bool,
 }
@@ -286,6 +270,7 @@ fn purge_batch(
         Some((_, false)) => return Err(refuse(NOT_REVOKED)),
         Some((device_id, true)) => device_id,
     };
+    overwrite_deleted_text(conn);
     let held: Vec<(String, Option<String>)> = conn
         .prepare(
             "SELECT origin_id, group_key FROM hub_uploads
@@ -327,11 +312,13 @@ fn purge_batch(
             rusqlite::params![now.to_rfc3339(), device_id, AUDIT_PURGE],
         )?;
     }
+    if held.len() + removal_records > 0 {
+        ingest::note_scrub(conn)?;
+    }
     let group_keys: BTreeSet<&String> = held.iter().filter_map(|(_, key)| key.as_ref()).collect();
     let mut groups = Vec::with_capacity(group_keys.len());
-    let mut changed = Vec::new();
     for group_key in group_keys {
-        changed.extend(ingest::rederive(store, config, group_key, now)?);
+        ingest::rederive(store, config, group_key, now)?;
         let kept = ingest::group_memory_id(conn, group_key)?.is_some();
         groups.push((group_key.clone(), kept));
     }
@@ -339,7 +326,6 @@ fn purge_batch(
         uploads_held: held.len(),
         removal_records,
         groups,
-        changed,
         last,
     })
 }
@@ -347,12 +333,10 @@ fn purge_batch(
 /// `rein hub server disable --purge`: see [`super::disable`].
 pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
     let conn = store.conn();
-    overwrite_deleted_text(conn);
-    let (purged, removed) = in_transaction(conn, || {
+    let (purged, was_hub) = in_transaction(conn, || {
         let mut purged = super::HubPurge::default();
-        let mut removed: Vec<String> = Vec::new();
         if !super::is_hub(conn)? {
-            return Ok((purged, removed));
+            return Ok((purged, false));
         }
         // A table that is missing holds nothing to remove.
         let missing = super::missing_tables(conn)?;
@@ -367,16 +351,25 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
                 return Err(refuse(super::DEVICES_ACTIVE));
             }
         }
+        overwrite_deleted_text(conn);
         if has("hub_groups") {
-            removed = conn
+            let removed: Vec<String> = conn
                 .prepare("SELECT memory_id FROM hub_groups ORDER BY memory_id")?
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
-            for memory_id in &removed {
-                if store.remove_derived_memory(memory_id)? {
+            for memory_id in removed {
+                if store.remove_derived_memory(&memory_id)? {
                     purged.memories_removed += 1;
                 }
+                ingest::note_reindex(
+                    conn,
+                    &ChangedMemory {
+                        memory_id,
+                        vector_dropped: true,
+                    },
+                )?;
             }
+            ingest::note_scrub(conn)?;
             conn.execute("DELETE FROM hub_groups", [])?;
         }
         if has("hub_uploads") {
@@ -391,6 +384,9 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
             purged.uploads_held =
                 conn.execute("DELETE FROM hub_uploads WHERE state = 'held'", [])?;
             purged.removal_records = conn.execute("DELETE FROM hub_uploads", [])?;
+            if purged.uploads_held + purged.removal_records > 0 {
+                ingest::note_scrub(conn)?;
+            }
         }
         if has("hub_upload_contributors") {
             conn.execute("DELETE FROM hub_upload_contributors", [])?;
@@ -401,12 +397,10 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
         crate::hub::state::remove(conn, crate::hub::state::KEY_ROLE)?;
         let left: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;
         purged.memories_left = usize::try_from(left).unwrap_or(0);
-        Ok((purged, removed))
+        Ok((purged, true))
     })?;
-    if !removed.is_empty() || purged.uploads_held + purged.removal_records > 0 {
-        let by_id: BTreeMap<String, bool> = removed.into_iter().map(|id| (id, true)).collect();
-        ingest::refresh_indexes(store, &by_id);
-        ingest::scrub_after_forget(store);
+    if was_hub {
+        ingest::settle(store);
     }
     Ok(purged)
 }

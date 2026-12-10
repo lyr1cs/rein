@@ -2802,6 +2802,16 @@ impl SqliteStore {
         }
     }
 
+    /// Marks Tantivy and HNSW dirty, which leaves both to the next rebuild
+    /// from the database. Nothing for a database in memory.
+    pub(crate) fn mark_side_indexes_dirty(&self) {
+        if self.db_path.to_str() == Some(":memory:") {
+            return;
+        }
+        self.mark_tantivy_dirty();
+        crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
+    }
+
     pub(super) fn mark_tantivy_dirty(&self) {
         if self.db_path.to_str() == Some(":memory:") {
             return;
@@ -3125,24 +3135,34 @@ impl SqliteStore {
     /// the documents to index and the ids to take out, and is called once
     /// the writer is held (`TantivyFts::write_many` says why). A failure
     /// marks the index dirty; the log line carries no id.
+    ///
+    /// Returns whether the index now holds what `read` returned (always
+    /// for a database in memory, which has no index); `false` whenever the
+    /// index was marked dirty instead.
     pub(super) fn write_many_to_tantivy(
         &self,
         read: impl FnOnce() -> (Vec<super::tantivy_fts::IndexedDoc>, Vec<String>),
-    ) {
+    ) -> bool {
+        if self.db_path.to_str() == Some(":memory:") {
+            return true;
+        }
         if matches!(
             crate::search::warmup::tantivy_rebuild_state(&self.db_path),
             crate::search::warmup::TantivyRebuildState::Running
         ) {
             self.mark_tantivy_dirty();
-            return;
+            return false;
         }
-        self.with_tantivy(|t| {
-            if let Err(error) = t.write_many(read) {
+        let mut written = false;
+        self.with_tantivy(|t| match t.write_many(read) {
+            Ok(done) => written = done,
+            Err(error) => {
                 tracing::debug!(error = %error, "tantivy batch write failed");
                 tracing::warn!("tantivy batch write failed; index marked dirty");
                 self.mark_tantivy_dirty();
             }
         });
+        written
     }
 
     /// Takes what deleted documents left behind out of the Tantivy index
@@ -3150,34 +3170,46 @@ impl SqliteStore {
     /// caller: while a rebuild runs, or when the purge fails, the index is
     /// marked dirty and the rebuild writes a new one from the database,
     /// which no longer holds the text.
-    pub(crate) fn purge_tantivy_deletes(&self) {
+    ///
+    /// Returns whether the index is known to hold no deleted document now
+    /// (always for a database in memory); `false` whenever it was marked
+    /// dirty instead.
+    pub(crate) fn purge_tantivy_deletes(&self) -> bool {
+        if self.db_path.to_str() == Some(":memory:") {
+            return true;
+        }
         if matches!(
             crate::search::warmup::tantivy_rebuild_state(&self.db_path),
             crate::search::warmup::TantivyRebuildState::Running
         ) {
             self.mark_tantivy_dirty();
-            return;
+            return false;
         }
-        self.with_tantivy(|t| {
-            if let Err(error) = t.purge_deleted() {
+        let mut purged = false;
+        self.with_tantivy(|t| match t.purge_deleted() {
+            Ok(done) => purged = done.is_some(),
+            Err(error) => {
                 tracing::debug!(error = %error, "tantivy purge of deleted documents failed");
                 tracing::warn!("tantivy purge of deleted documents failed; index marked dirty");
                 self.mark_tantivy_dirty();
             }
         });
+        purged
     }
 
     /// [`Self::remove_from_hnsw`] for several ids under one lock: the index
-    /// is opened and saved once. Does nothing for an empty list.
-    pub(super) fn remove_many_from_hnsw(&self, ids: &[&str]) {
+    /// is opened and saved once. Does nothing for an empty list. Returns
+    /// whether the ids are out of the index (always for an empty list and
+    /// for a database in memory); `false` when it was marked dirty instead.
+    pub(super) fn remove_many_from_hnsw(&self, ids: &[&str]) -> bool {
         if ids.is_empty() {
-            return;
+            return true;
         }
         let removed = self.with_hnsw_lock(self.dims, |index| {
             ids.iter().try_for_each(|id| index.delete(id))
         });
         match removed {
-            Some(Ok(())) => {}
+            Some(Ok(())) => true,
             Some(Err(error)) => {
                 tracing::debug!(error = %error, "HNSW batch delete failed");
                 tracing::warn!(
@@ -3185,15 +3217,18 @@ impl SqliteStore {
                     "HNSW batch delete failed; index marked dirty"
                 );
                 crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
+                false
             }
             None => {
-                if self.db_path.to_str() != Some(":memory:") {
-                    tracing::warn!(
-                        ids = ids.len(),
-                        "HNSW batch delete skipped (index unavailable); marking dirty"
-                    );
-                    crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
+                if self.db_path.to_str() == Some(":memory:") {
+                    return true;
                 }
+                tracing::warn!(
+                    ids = ids.len(),
+                    "HNSW batch delete skipped (index unavailable); marking dirty"
+                );
+                crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
+                false
             }
         }
     }
