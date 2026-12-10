@@ -50,9 +50,10 @@ pub struct Pending {
     pub seq: i64,
     pub forgotten: bool,
     pub supersedes: Vec<String>,
-    /// The stored `supersedes` is not a JSON array of strings. `supersedes`
-    /// is empty then, and [`resolve`] refuses to build an upsert from it:
-    /// an upsert that silently replaced nothing could leave ids at the hub.
+    /// The stored `supersedes` is not a JSON array. `supersedes` is empty
+    /// then, and no upsert is built from the row ([`resolve_to_send`]): an
+    /// upsert that silently replaced nothing could leave ids at the hub.
+    /// An array is always readable: its string elements are the list.
     pub supersedes_unreadable: bool,
 }
 
@@ -96,6 +97,24 @@ pub struct Mark {
 pub struct Drawn {
     pub resolution: Resolution,
     pub marks: Vec<Mark>,
+    /// The draw had to repair the `rev` counter ([`state::next_rev_at`]).
+    pub repaired: bool,
+}
+
+/// What the draws of one resolution left behind, apart from the `rev`.
+#[derive(Default)]
+struct Draws {
+    marks: Vec<Mark>,
+    repaired: bool,
+}
+
+impl Draws {
+    /// The next `rev`, noting a repair of the counter.
+    fn next_rev(&mut self, conn: &Connection) -> ReinResult<u64> {
+        let (rev, repaired) = state::next_rev_noting_repair(conn)?;
+        self.repaired |= repaired;
+        Ok(rev)
+    }
 }
 
 /// What `hub_sent` says about one id. `Held` carries the hash of the last
@@ -147,9 +166,42 @@ fn parse_ids(json: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(json).unwrap_or_default()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many statements this thread ran to mark ids dirty: those of
+    /// [`mark_dirty`] and of [`mark_held_as_maybe`].
+    pub(crate) static MARK_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The ids a stored `supersedes` value lists: the string elements of a
+/// JSON array, in order. Elements that are not strings are ignored, as the
+/// SQL that works out which ids live rows list ignores them
+/// ([`listed_by_live_rows`]). `None` when the value is not a JSON array at
+/// all (not text, not JSON, or JSON of another type). The one place Rust
+/// reads the column.
+fn read_supersedes(stored: &rusqlite::types::Value) -> Option<Vec<String>> {
+    let rusqlite::types::Value::Text(json) = stored else {
+        return None;
+    };
+    match serde_json::from_str::<serde_json::Value>(json).ok()? {
+        serde_json::Value::Array(elements) => Some(
+            elements
+                .into_iter()
+                .filter_map(|element| match element {
+                    serde_json::Value::String(id) => Some(id),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 /// Mark dirty: insert the row when missing, then give it a fresh `seq`.
 /// Never clears `forgotten` or `supersedes`.
 fn mark_dirty(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    MARK_STATEMENTS.with(|count| count.set(count.get() + 2));
     conn.execute(
         "INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
          SELECT ?1, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -172,22 +224,40 @@ fn mark_dirty(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
 /// counter calls for ([`state::next_rev_at`]): each id is sent again, and
 /// the hub's `stale` answers show where it is ahead. Runs on the caller's
 /// connection; the caller wraps it in a transaction.
+///
+/// Four statements, however many ids there are. The outbox comes first:
+/// once `hub_sent` is changed, the ids of this sweep can no longer be told
+/// from those that were maybe held before. All of them get the same `seq`,
+/// one above the largest there was. Nothing needs two rows to differ in
+/// `seq`: the walk orders and pages by `(seq, memory_id)`, and settling,
+/// moving to the tail and the last look compare one row's `seq` with what
+/// was read for that row.
 pub(crate) fn mark_held_as_maybe(conn: &Connection) -> rusqlite::Result<usize> {
-    let ids: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "UPDATE hub_sent SET content_hash = ?1
-              WHERE content_hash NOT IN ('', ?1)
-             RETURNING memory_id",
-        )?;
-        let rows = stmt
-            .query_map(rusqlite::params![MAYBE_HASH], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        rows
-    };
-    for id in &ids {
-        mark_dirty(conn, id)?;
-    }
-    Ok(ids.len())
+    #[cfg(test)]
+    MARK_STATEMENTS.with(|count| count.set(count.get() + 4));
+    let next: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM hub_outbox",
+        [],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+         SELECT s.memory_id, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           FROM hub_sent s
+          WHERE s.content_hash NOT IN ('', ?1)
+            AND NOT EXISTS (SELECT 1 FROM hub_outbox o WHERE o.memory_id = s.memory_id)",
+        rusqlite::params![MAYBE_HASH, next],
+    )?;
+    conn.execute(
+        "UPDATE hub_outbox SET seq = ?2
+          WHERE memory_id IN (SELECT memory_id FROM hub_sent
+                               WHERE content_hash NOT IN ('', ?1))",
+        rusqlite::params![MAYBE_HASH, next],
+    )?;
+    conn.execute(
+        "UPDATE hub_sent SET content_hash = ?1 WHERE content_hash NOT IN ('', ?1)",
+        rusqlite::params![MAYBE_HASH],
+    )
 }
 
 fn sent_state(conn: &Connection, memory_id: &str) -> rusqlite::Result<Sent> {
@@ -206,10 +276,11 @@ fn sent_state(conn: &Connection, memory_id: &str) -> rusqlite::Result<Sent> {
 }
 
 /// The `supersedes` list on `memory_id`'s own outbox row; empty without one.
-/// Read as whatever is stored, like [`read_pending`]: a value that is not
-/// text, or not a JSON array of strings, is an empty list, so that a note
-/// on such a row is still recorded ([`append_supersedes`] then replaces
-/// the value with a valid array).
+/// Read like [`read_pending`] reads it ([`read_supersedes`]): the string
+/// elements of a JSON array, and an empty list for a value that is no JSON
+/// array, so that a note on such a row is still recorded
+/// ([`append_supersedes`] then replaces the value with a valid array that
+/// keeps the ids that could be read).
 fn listed_on(conn: &Connection, memory_id: &str) -> rusqlite::Result<Vec<String>> {
     let stored: Option<rusqlite::types::Value> = conn
         .query_row(
@@ -218,10 +289,10 @@ fn listed_on(conn: &Connection, memory_id: &str) -> rusqlite::Result<Vec<String>
             |row| row.get(0),
         )
         .optional()?;
-    Ok(match stored {
-        Some(rusqlite::types::Value::Text(json)) => parse_ids(&json),
-        _ => Vec::new(),
-    })
+    Ok(stored
+        .as_ref()
+        .and_then(read_supersedes)
+        .unwrap_or_default())
 }
 
 /// Carries(id): the hub holds it, or its outbox row says it replaces
@@ -547,10 +618,7 @@ pub fn pending(store: &SqliteStore, limit: usize) -> ReinResult<Vec<Pending>> {
 fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pending> {
     // Read as whatever is stored: one damaged value must not make the
     // whole page unreadable.
-    let listed = match row.get::<_, rusqlite::types::Value>(3)? {
-        rusqlite::types::Value::Text(json) => serde_json::from_str::<Vec<String>>(&json).ok(),
-        _ => None,
-    };
+    let listed = read_supersedes(&row.get::<_, rusqlite::types::Value>(3)?);
     Ok(Pending {
         memory_id: row.get(0)?,
         seq: row.get(1)?,
@@ -691,7 +759,9 @@ impl Listed {
 /// other value (not text, not JSON, not an array) is replaced by an empty
 /// array in a `CASE`, which, unlike the terms of an `AND`, is evaluated in
 /// the order written. Elements that are not strings are skipped.
-fn listed_by_live_rows(conn: &Connection) -> rusqlite::Result<std::collections::HashSet<String>> {
+pub(crate) fn listed_by_live_rows(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
     #[cfg(test)]
     LISTINGS.with(|count| count.set(count.get() + 1));
     let mut stmt = conn.prepare(
@@ -741,9 +811,9 @@ fn flagged_forgotten(conn: &Connection, memory_id: &str) -> rusqlite::Result<boo
     )
 }
 
-fn draw(conn: &Connection, draw_rev: bool) -> ReinResult<u64> {
+fn draw(conn: &Connection, draw_rev: bool, draws: &mut Draws) -> ReinResult<u64> {
     if draw_rev {
-        state::next_rev(conn)
+        draws.next_rev(conn)
     } else {
         Ok(0)
     }
@@ -805,21 +875,22 @@ fn draw_for_upsert(
     memory_id: &str,
     replaced: &[String],
     draw_rev: bool,
-    marks: &mut Vec<Mark>,
+    draws: &mut Draws,
 ) -> ReinResult<u64> {
     if !draw_rev {
         return Ok(0);
     }
-    let mut made = Vec::new();
+    let mut made = Draws::default();
     let rev = in_transaction(conn, || {
-        let rev = state::next_rev(conn)?;
-        mark_maybe(conn, memory_id, true, &mut made)?;
+        let rev = made.next_rev(conn)?;
+        mark_maybe(conn, memory_id, true, &mut made.marks)?;
         for old in replaced {
-            mark_maybe(conn, old, false, &mut made)?;
+            mark_maybe(conn, old, false, &mut made.marks)?;
         }
         Ok(rev)
     })?;
-    marks.extend(made);
+    draws.marks.extend(made.marks);
+    draws.repaired |= made.repaired;
     Ok(rev)
 }
 
@@ -830,18 +901,19 @@ fn draw_for_withdraw_of_row(
     conn: &Connection,
     memory_id: &str,
     draw_rev: bool,
-    marks: &mut Vec<Mark>,
+    draws: &mut Draws,
 ) -> ReinResult<u64> {
     if !draw_rev {
         return Ok(0);
     }
-    let mut made = Vec::new();
+    let mut made = Draws::default();
     let rev = in_transaction(conn, || {
-        let rev = state::next_rev(conn)?;
-        mark_maybe(conn, memory_id, false, &mut made)?;
+        let rev = made.next_rev(conn)?;
+        mark_maybe(conn, memory_id, false, &mut made.marks)?;
         Ok(rev)
     })?;
-    marks.extend(made);
+    draws.marks.extend(made.marks);
+    draws.repaired |= made.repaired;
     Ok(rev)
 }
 
@@ -851,16 +923,38 @@ fn draw_for_withdraw_of_row(
 /// `keep`, which an item that is being sent touches too. Runs on the
 /// caller's connection; the caller wraps it in a transaction. A draw's
 /// `rev` is not given back: the counter only goes up.
+///
+/// With `repaired` the `rev` counter was repaired since the push began
+/// ([`state::next_rev_at`]): a real hash is then not put back. The repair
+/// set every id recorded with a real hash to [`MAYBE_HASH`] and could not
+/// see that this one had had one; putting it back would exempt the id from
+/// the repair. It keeps [`MAYBE_HASH`] (saying too much is the safe side)
+/// and is marked dirty, so that a later push looks at it again as it does
+/// at the ids the repair marked. A tombstone and a missing row are put
+/// back as always: the repair leaves those alone too.
 pub fn restore_marks(
     conn: &Connection,
     marks: &[Mark],
     keep: &std::collections::HashSet<&str>,
+    repaired: bool,
 ) -> ReinResult<()> {
     for mark in marks {
         if keep.contains(mark.memory_id.as_str()) {
             continue;
         }
         match &mark.previous {
+            Some(hash) if repaired && !hash.is_empty() => {
+                let maybe: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM hub_sent
+                                     WHERE memory_id = ?1 AND content_hash = ?2)",
+                    rusqlite::params![mark.memory_id, MAYBE_HASH],
+                    |row| row.get(0),
+                )?;
+                if maybe {
+                    mark_dirty(conn, &mark.memory_id)?;
+                }
+                0
+            }
             Some(hash) => conn.execute(
                 "UPDATE hub_sent SET content_hash = ?2 WHERE memory_id = ?1 AND content_hash = ?3",
                 rusqlite::params![mark.memory_id, hash, MAYBE_HASH],
@@ -920,7 +1014,7 @@ pub fn resolve_listed(
     draw_rev: bool,
     listed: &Listed,
 ) -> ReinResult<Resolution> {
-    resolve_marking(store, p, draw_rev, listed, &mut Vec::new())
+    resolve_marking(store, p, draw_rev, listed, &mut Draws::default())
 }
 
 /// [`resolve_listed`] for an item that is to be sent: draws its `rev`, and
@@ -928,9 +1022,13 @@ pub fn resolve_listed(
 /// it can be taken back if the item is not sent after all
 /// ([`restore_marks`]).
 pub fn resolve_to_send(store: &SqliteStore, p: &Pending, listed: &Listed) -> ReinResult<Drawn> {
-    let mut marks = Vec::new();
-    let resolution = resolve_marking(store, p, true, listed, &mut marks)?;
-    Ok(Drawn { resolution, marks })
+    let mut draws = Draws::default();
+    let resolution = resolve_marking(store, p, true, listed, &mut draws)?;
+    Ok(Drawn {
+        resolution,
+        marks: draws.marks,
+        repaired: draws.repaired,
+    })
 }
 
 fn resolve_marking(
@@ -938,7 +1036,7 @@ fn resolve_marking(
     p: &Pending,
     draw_rev: bool,
     listed: &Listed,
-    marks: &mut Vec<Mark>,
+    draws: &mut Draws,
 ) -> ReinResult<Resolution> {
     let conn = store.conn();
     let id = p.memory_id.as_str();
@@ -965,10 +1063,10 @@ fn resolve_marking(
     let Some(row) = row else {
         return Ok(match (&sent, p.forgotten) {
             (Sent::Held(_) | Sent::Tombstone, true) => Resolution::Forget {
-                rev: draw(conn, draw_rev)?,
+                rev: draw(conn, draw_rev, draws)?,
             },
             (Sent::Held(_), false) => Resolution::Withdraw {
-                rev: draw(conn, draw_rev)?,
+                rev: draw(conn, draw_rev, draws)?,
             },
             _ => Resolution::Nothing,
         });
@@ -976,7 +1074,7 @@ fn resolve_marking(
     if !live {
         return Ok(if sent.is_held() {
             Resolution::Withdraw {
-                rev: draw_for_withdraw_of_row(conn, id, draw_rev, marks)?,
+                rev: draw_for_withdraw_of_row(conn, id, draw_rev, draws)?,
             }
         } else {
             Resolution::Nothing
@@ -1036,7 +1134,7 @@ fn resolve_marking(
 
     let item = PushItem::Upsert {
         origin_id: p.memory_id.clone(),
-        rev: draw_for_upsert(conn, id, &replaced, draw_rev, marks)?,
+        rev: draw_for_upsert(conn, id, &replaced, draw_rev, draws)?,
         content_hash: hash.clone(),
         supersedes: replaced.clone(),
         topic: row.topic,
@@ -1379,6 +1477,120 @@ mod tests {
             note_resurrected(conn, &victim, &survivor);
             assert_eq!(entry(&store, &survivor).supersedes, [victim], "{damaged:?}");
         }
+    }
+
+    // ── one reading of `supersedes` ─────────────────────────────────────
+
+    /// A note on a row whose list holds something that is not a string
+    /// keeps the ids that are there.
+    #[test]
+    fn a_note_on_a_mixed_array_keeps_the_ids_it_holds() {
+        let store = enabled_store();
+        let conn = store.conn();
+        let old = ltm(&store, "old");
+        set_sent(&store, &old, "h");
+        let survivor = stm(&store, "new");
+        mark_dirty(conn, &survivor).unwrap();
+        conn.execute(
+            "UPDATE hub_outbox SET supersedes = '[\"a\", 7, null, {\"b\": 1}]' WHERE memory_id = ?1",
+            rusqlite::params![survivor],
+        )
+        .unwrap();
+        note_superseded(conn, &old, &survivor);
+        let row = entry(&store, &survivor);
+        assert!(!row.supersedes_unreadable);
+        assert_eq!(row.supersedes, ["a".to_string(), old]);
+    }
+
+    #[test]
+    fn supersedes_is_read_element_by_element() {
+        use rusqlite::types::Value as Stored;
+        let text = |json: &str| Stored::Text(json.to_string());
+        let ids = |list: &[&str]| Some(list.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+        assert_eq!(read_supersedes(&text("[]")), ids(&[]));
+        assert_eq!(read_supersedes(&text("[\"a\", \"b\"]")), ids(&["a", "b"]));
+        assert_eq!(read_supersedes(&text("[\"a\", 7]")), ids(&["a"]));
+        assert_eq!(
+            read_supersedes(&text(
+                "[null, \"a\", [\"n\"], {\"k\": \"v\"}, \"b\", 1.5, true]"
+            )),
+            ids(&["a", "b"])
+        );
+        assert_eq!(read_supersedes(&text("[1, 2]")), ids(&[]));
+        for no_array in ["\"x\"", "null", "7", "{\"a\": 1}", "not json", "", "[\"a\""] {
+            assert_eq!(read_supersedes(&text(no_array)), None, "{no_array:?}");
+        }
+        assert_eq!(read_supersedes(&Stored::Blob(b"[\"a\"]".to_vec())), None);
+        assert_eq!(read_supersedes(&Stored::Integer(7)), None);
+        assert_eq!(read_supersedes(&Stored::Real(1.5)), None);
+        assert_eq!(read_supersedes(&Stored::Null), None);
+    }
+
+    // ── the repair sweep ────────────────────────────────────────────────
+
+    /// Seeds `rows` held ids, every other one with an outbox row, sweeps,
+    /// and returns how many statements the marking ran.
+    fn statements_of_a_sweep(rows: usize) -> usize {
+        let store = enabled_store();
+        let conn = store.conn();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+             INSERT INTO hub_sent (memory_id, content_hash, sent_at)
+             SELECT printf('held-%05d', i), 'h', 't' FROM n",
+            rusqlite::params![rows as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hub_outbox (memory_id, seq, forgotten, enqueued_at)
+             SELECT memory_id, rowid, 1, 't' FROM hub_sent WHERE rowid % 2 = 0",
+            [],
+        )
+        .unwrap();
+        set_sent(&store, "maybe", MAYBE_HASH);
+        set_sent(&store, "tombstone", "");
+        let top = max_seq(&store).unwrap();
+
+        let before = MARK_STATEMENTS.with(std::cell::Cell::get);
+        let swept = in_transaction(conn, || Ok(mark_held_as_maybe(conn)?)).unwrap();
+        let statements = MARK_STATEMENTS.with(std::cell::Cell::get) - before;
+
+        assert_eq!(swept, rows);
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM hub_sent WHERE content_hash = '?'"),
+            rows as i64 + 1,
+            "every held id, and the one that was maybe held already"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM hub_sent WHERE content_hash = ''"),
+            1
+        );
+        assert_eq!(outbox_len(&store), rows as i64, "the swept ids, no other");
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM hub_outbox o JOIN hub_sent s USING (memory_id)
+                  WHERE s.memory_id LIKE 'held-%'"
+            ),
+            rows as i64
+        );
+        let lowest: i64 = conn
+            .query_row("SELECT MIN(seq) FROM hub_outbox", [], |row| row.get(0))
+            .unwrap();
+        assert!(lowest > top, "every swept id is above what was there");
+        assert_eq!(
+            count("SELECT COUNT(*) FROM hub_outbox WHERE forgotten = 1"),
+            rows as i64 / 2,
+            "a row that was there keeps what it said"
+        );
+        statements
+    }
+
+    #[test]
+    fn the_repair_sweep_runs_a_fixed_number_of_statements() {
+        let few = statements_of_a_sweep(20);
+        let many = statements_of_a_sweep(5_000);
+        assert_eq!(few, many, "not proportional to the ids held");
+        assert!(many <= 4, "{many}");
     }
 
     /// Whatever other rows hold in `supersedes`, the question whether a

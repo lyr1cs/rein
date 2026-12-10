@@ -133,6 +133,13 @@ pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
     next_rev_at(conn, now_ms())
 }
 
+/// [`next_rev`], and whether this draw had to repair the counter. A push
+/// needs to know: after a repair it must not put back a real hash it had
+/// replaced by `?` earlier ([`crate::hub::outbox::restore_marks`]).
+pub(crate) fn next_rev_noting_repair(conn: &Connection) -> ReinResult<(u64, bool)> {
+    draw_rev_at(conn, now_ms())
+}
+
 /// The next value of the `rev` counter: the larger of the stored value plus
 /// one and `now_ms`. The stored value plus one keeps it strictly increasing
 /// whatever the clock does. The clock keeps a database restored from a
@@ -166,8 +173,12 @@ pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
 /// [`raise_rev`] takes the counter to. Those answers are the only thing
 /// that tells the device how far ahead the hub is; without the items
 /// nothing would ask. The marks get a fresh `seq`, so a push that is
-/// walking the outbox sends them in the next push, and drops the items it
-/// had queued for those ids at its last look. Only a repair does this. If
+/// walking the outbox leaves those ids to the next push: an item it had
+/// queued for one of them is dropped at its last look. An id that a queued
+/// item had already switched to `?` is not among them and keeps its `seq`;
+/// its item still goes out, and if it is dropped for another reason the
+/// push does not put the id's real hash back
+/// ([`crate::hub::outbox::restore_marks`]). Only a repair does this. If
 /// the marking fails, the repair stands, the marking is rolled back, and a
 /// second WARN line (no value, no error text) says so: the draw itself
 /// never fails for it.
@@ -179,6 +190,13 @@ pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
 /// can put it at) returns the ceiling again; the hub answers a repeated
 /// `rev` with `stale`, so that end is visible, not silent.
 pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
+    draw_rev_at(conn, now_ms).map(|(rev, _)| rev)
+}
+
+/// [`next_rev_at`] with the second value saying whether the counter was
+/// repaired by this draw. Inside a caller's transaction that is rolled
+/// back later the repair is undone with it, and the value still says true.
+fn draw_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<(u64, bool)> {
     let now = bounded(now_ms.max(1), RAISE_LIMIT);
     // Twice at most: between the two statements another connection can
     // repair the counter, and then the first one succeeds.
@@ -198,7 +216,7 @@ pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
             )
             .optional()?;
         if let Some(rev) = next.and_then(|value| value.parse::<u64>().ok()) {
-            return Ok(rev);
+            return Ok((rev, false));
         }
         // The row exists and cannot be read: as if it held 0. The repair
         // and what follows from it are one transaction (a savepoint in the
@@ -236,7 +254,7 @@ pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
         })?;
         if let Some(rev) = repaired {
             tracing::warn!("hub rev counter could not be read and was set from the clock");
-            return Ok(rev);
+            return Ok((rev, true));
         }
     }
     Err(ReinError::Config("hub rev counter is not a number".into()))
@@ -588,6 +606,40 @@ mod tests {
         assert!(!log.contains(WARNING), "captured: {log}");
     }
 
+    /// The two warnings name different situations: which one was logged
+    /// says whether the write was committed.
+    #[test]
+    fn the_two_pragma_warnings_say_whether_the_write_was_committed() {
+        const AFTER_COMMIT: &str = "setting back after a commit";
+        const AFTER_FAILURE: &str = "setting back after a failed write";
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_RESTORE.with(|fail| fail.set(false));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::new(&dir.path().join("memories.db"), "test-model", 3072).unwrap();
+        let conn = store.conn();
+        let _reset = Reset;
+        FAIL_RESTORE.with(|fail| fail.set(true));
+
+        let (succeeded, log) = logged(|| with_full_sync(conn, || next_rev(conn)));
+        assert!(succeeded.is_ok());
+        assert_eq!(log.matches(AFTER_COMMIT).count(), 1, "captured: {log}");
+        assert!(!log.contains(AFTER_FAILURE), "captured: {log}");
+
+        let (failed, log) = logged(|| {
+            with_full_sync(conn, || -> ReinResult<()> {
+                next_rev(conn)?;
+                Err(ReinError::Config("the body refused".into()))
+            })
+        });
+        assert!(failed.is_err());
+        assert_eq!(log.matches(AFTER_FAILURE).count(), 1, "captured: {log}");
+        assert!(!log.contains(AFTER_COMMIT), "captured: {log}");
+    }
+
     fn held_hashes(conn: &Connection) -> Vec<(String, String)> {
         conn.prepare("SELECT memory_id, content_hash FROM hub_sent ORDER BY memory_id")
             .unwrap()
@@ -679,8 +731,7 @@ mod tests {
         let store = SqliteStore::in_memory().unwrap();
         let conn = store.conn();
         seed_sent(conn);
-        // The marking writes to the outbox; without the table it fails
-        // after it has changed `hub_sent`.
+        // The marking writes to the outbox; without the table it fails.
         conn.execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_gone")
             .unwrap();
         set(conn, KEY_REV, "abc").unwrap();

@@ -492,6 +492,10 @@ struct Pusher<'a> {
     /// Which ids live rows list, for the walk that is running: worked out
     /// when an entry first needs it and replaced before the second look.
     listed: outbox::Listed,
+    /// Set once a draw of this push repaired the `rev` counter. From then
+    /// on no real hash is put back for an item that is not sent
+    /// ([`outbox::restore_marks`]).
+    repaired: std::cell::Cell<bool>,
 }
 
 impl<'a> Pusher<'a> {
@@ -514,6 +518,7 @@ impl<'a> Pusher<'a> {
             batch: Vec::new(),
             batch_bytes: 0,
             listed: outbox::Listed::new(),
+            repaired: std::cell::Cell::new(false),
         }
     }
 
@@ -638,13 +643,20 @@ impl<'a> Pusher<'a> {
     fn look(&mut self, pending: Pending) -> ReinResult<Option<Pending>> {
         loop {
             let drawn = outbox::resolve_to_send(self.store, &pending, &self.listed);
-            let Drawn { resolution, marks } = match drawn {
+            let Drawn {
+                resolution,
+                marks,
+                repaired,
+            } = match drawn {
                 Ok(drawn) => drawn,
                 Err(_) => {
                     self.skip(&pending)?;
                     return Ok(None);
                 }
             };
+            if repaired {
+                self.repaired.set(true);
+            }
             let item = match &resolution {
                 Resolution::Defer => return Ok(Some(pending)),
                 Resolution::Nothing => {
@@ -663,8 +675,9 @@ impl<'a> Pusher<'a> {
             };
             if !self.batch.is_empty() && self.batch_bytes + 1 + item.len() > MAX_REQUEST_BYTES {
                 let conn = self.store.conn();
+                let repaired = self.repaired.get();
                 outbox::in_transaction(conn, || {
-                    outbox::restore_marks(conn, &marks, &std::collections::HashSet::new())
+                    outbox::restore_marks(conn, &marks, &std::collections::HashSet::new(), repaired)
                 })?;
                 drop(item);
                 self.flush()?;
@@ -715,6 +728,15 @@ impl<'a> Pusher<'a> {
     /// forget of that memory would send nothing. One sync per request. The
     /// transaction draws a `rev` it does not use, so that it always writes.
     ///
+    /// A withdraw is checked once more against the rows that list ids
+    /// ([`outbox::listed_by_live_rows`], worked out here once per request
+    /// that carries a withdraw: one read of the outbox). The walk's record
+    /// is as old as the walk, and an id a live row has come to list since
+    /// (superseded by another connection, which after `rein hub disable`
+    /// does not even move its `seq`) must wait for that row's upsert. Such
+    /// a withdraw is dropped like any other item that may no longer be
+    /// sent. A `forget` is never held back by this.
+    ///
     /// With `sent_before` the items already went out once in this push (in
     /// a request the hub refused as a whole): one that is dropped now keeps
     /// its mark, because the hub may hold it.
@@ -723,7 +745,11 @@ impl<'a> Pusher<'a> {
     fn last_look(&self, batch: &[Queued], sent_before: bool) -> ReinResult<Vec<bool>> {
         let conn = self.store.conn();
         state::with_full_sync(conn, || {
-            state::next_rev(conn)?;
+            // If the transaction is rolled back the repair is undone with
+            // it and the flag stays set: that only keeps a `?` too many.
+            if state::next_rev_noting_repair(conn)?.1 {
+                self.repaired.set(true);
+            }
             let mut current = Vec::with_capacity(batch.len());
             for queued in batch {
                 current.push(outbox::still_current(
@@ -731,6 +757,24 @@ impl<'a> Pusher<'a> {
                     &queued.pending,
                     queued.needs_live(),
                 )?);
+            }
+            // A withdraw was resolved from the walk's record of which ids
+            // live rows list. That record is as old as the walk: here it
+            // is worked out again, once for the request and only when the
+            // request carries a withdraw.
+            let is_withdraw =
+                |queued: &Queued| matches!(queued.resolution, Resolution::Withdraw { .. });
+            if batch
+                .iter()
+                .zip(&current)
+                .any(|(queued, current)| *current && is_withdraw(queued))
+            {
+                let listed = outbox::listed_by_live_rows(conn)?;
+                for (queued, current) in batch.iter().zip(current.iter_mut()) {
+                    if is_withdraw(queued) && listed.contains(&queued.pending.memory_id) {
+                        *current = false;
+                    }
+                }
             }
             let keep: std::collections::HashSet<&str> = batch
                 .iter()
@@ -740,7 +784,7 @@ impl<'a> Pusher<'a> {
                 .collect();
             for (queued, current) in batch.iter().zip(&current) {
                 if !current && !sent_before {
-                    outbox::restore_marks(conn, &queued.marks, &keep)?;
+                    outbox::restore_marks(conn, &queued.marks, &keep, self.repaired.get())?;
                 }
             }
             Ok(current)
@@ -759,7 +803,7 @@ impl<'a> Pusher<'a> {
         let keep = std::collections::HashSet::new();
         outbox::in_transaction(conn, || {
             for queued in unsent {
-                outbox::restore_marks(conn, &queued.marks, &keep)?;
+                outbox::restore_marks(conn, &queued.marks, &keep, self.repaired.get())?;
             }
             Ok(())
         })
@@ -4108,7 +4152,14 @@ mod tests {
 
     #[test]
     fn an_entry_that_cannot_be_resolved_is_skipped_and_the_push_is_partial() {
-        for unreadable in ["'not json'", "'{\"a\":1}'", "'[1,2]'", "X'00FF'"] {
+        for unreadable in [
+            "'not json'",
+            "'{\"a\":1}'",
+            "'\"x\"'",
+            "'null'",
+            "7",
+            "X'00FF'",
+        ] {
             let stub = accepting_stub();
             let store = hub_store(&stub.url);
             let broken = ltm(&store, "its entry is damaged");
@@ -4186,7 +4237,9 @@ mod tests {
             .conn()
             .execute(
                 "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
-                rusqlite::params![new, format!("[\"{old}\", 1]")],
+                // An array for SQLite, which lists its first element, and
+                // no JSON for the push: the number is out of range there.
+                rusqlite::params![new, format!("[\"{old}\", 1e999]")],
             )
             .unwrap();
         assert!(is_deferred(&store, &old), "the damaged list still names it");
@@ -4446,8 +4499,10 @@ mod tests {
     }
 
     /// Right after `rein hub enable` the outbox holds every id the hub was
-    /// ever sent. Which ids live rows list is worked out once for the walk
-    /// and once more for the second look, however many rows there are.
+    /// ever sent. Which ids live rows list is worked out once for the
+    /// walk, once for each request that carries a withdraw (here one) and
+    /// once more for a second look that needs it, however many rows there
+    /// are.
     #[test]
     fn the_listed_ids_are_computed_a_constant_number_of_times_per_push() {
         let (few, _) = listings_of_a_push(20, false);
@@ -4495,6 +4550,482 @@ mod tests {
             assert_eq!(report.result, "unauthorized", "{token:?}");
         }
         assert!(stub.requests().is_empty());
+    }
+
+    // ── a withdraw is checked against live listers before it leaves ─────
+
+    /// The walk works out once which ids live rows list. An id that comes
+    /// to be listed afterwards (superseded on another connection after
+    /// `rein hub disable`, when no trigger moves its `seq`) resolves to a
+    /// withdraw from the walk's view; the last look must not let it go:
+    /// the hub would hold neither the old text nor the new one.
+    #[test]
+    fn a_withdraw_does_not_leave_once_a_live_row_lists_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let target = Arc::new(Mutex::new(String::new()));
+        let target_in_stub = Arc::clone(&target);
+        let successor = Arc::new(Mutex::new(String::new()));
+        let successor_in_stub = Arc::clone(&successor);
+        let stub = StubServer::start_with(move |req| {
+            let x = target_in_stub.lock().unwrap().clone();
+            let mut s = successor_in_stub.lock().unwrap();
+            if !x.is_empty() && s.is_empty() {
+                let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+                state::set(other.conn(), state::KEY_ENABLED, "0").unwrap();
+                *s = other
+                    .store(memory("t", "the successor", MemoryLayer::STM))
+                    .unwrap();
+                other.mark_superseded(&x, &s).unwrap();
+            }
+            accept(req)
+        });
+        let store = file_store(&dir, &stub.url);
+        let x = ltm(&store, "x");
+        let gone = ltm(&store, "gone");
+        assert_eq!(push(&store).upserted, 2);
+        let x_hash = sent(&store, &x).unwrap();
+        // At the head of the walk: held and gone, so the walk asks which
+        // ids are listed before the first request leaves.
+        store.delete(&gone).unwrap();
+        ltm(&store, &"f".repeat(300 * 1024));
+        // Too large to share a request with the one before it.
+        set_content(&store, &x, &"x".repeat(300 * 1024));
+        let seq_before = seq_of(&store, &x).unwrap();
+        *target.lock().unwrap() = x.clone();
+        let before = stub.requests().len();
+
+        let report = push(&store);
+        let s = successor.lock().unwrap().clone();
+        assert!(!s.is_empty(), "the stub acted");
+        assert_eq!((report.upserted, report.withdrawn), (1, 1));
+        let later: Vec<Value> = items_after(&stub, before);
+        assert!(
+            later
+                .iter()
+                .all(|item| item["origin_id"] != x.as_str() || item["op"] != "withdraw"),
+            "a withdraw for an id a live row lists went out"
+        );
+        assert!(later.iter().all(|item| item["origin_id"] != x.as_str()));
+        assert_eq!(sent(&store, &x), Some(x_hash), "still held, mark put back");
+        assert_eq!(
+            seq_of(&store, &x),
+            Some(seq_before),
+            "left for a later push"
+        );
+
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        let before = stub.requests().len();
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        let later = items_after(&stub, before);
+        let upsert = later
+            .iter()
+            .find(|item| item["origin_id"] == s.as_str())
+            .expect("the successor's upsert");
+        assert_eq!(upsert["op"], "upsert");
+        assert_eq!(upsert["supersedes"], json!([x]));
+        assert!(later.iter().all(|item| item["op"] != "withdraw"));
+        assert_eq!(sent(&store, &x).as_deref(), Some(""), "removed by it");
+        assert!(held(&store, &s));
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// A forget is never held back by that check, whoever lists the id.
+    #[test]
+    fn a_forget_leaves_although_a_live_row_lists_its_id() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (old, new, _extra) = superseded_setup(&store);
+        store.delete_forgetting(&old).unwrap();
+        assert!(store.get(&new).is_ok());
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                rusqlite::params![new, json!([old]).to_string()],
+            )
+            .unwrap();
+        let report = push(&store);
+        assert_eq!(report.forgotten, 1);
+        assert_eq!(sent(&store, &old), None);
+    }
+
+    // ── a repair of the counter while a push runs ───────────────────────
+
+    /// A repair sweeps every id recorded with a real hash to `?`. An id a
+    /// queued item had already switched to `?` is not among them, so
+    /// putting that item's mark back would undo the sweep for it: the id
+    /// would say held with a hash although nothing tells the device that
+    /// its `rev`s are still above the hub's.
+    #[test]
+    fn a_mark_is_not_put_back_after_the_counter_was_repaired() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir, &stub.url);
+        let edited = ltm(&store, "edited");
+        let old = ltm(&store, "old");
+        let bystander = ltm(&store, "bystander");
+        assert_eq!(push(&store).upserted, 3);
+        set_content(&store, &edited, "edited, again");
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+        // The replaced id has no entry of its own.
+        store
+            .conn()
+            .execute(
+                "DELETE FROM hub_outbox WHERE memory_id = ?1",
+                rusqlite::params![old],
+            )
+            .unwrap();
+        let before = stub.requests().len();
+
+        with_pusher(&store, |pusher| {
+            queue_everything(pusher);
+            assert!(maybe(&store, &edited) && maybe(&store, &old));
+            assert!(held(&store, &bystander));
+            // On another connection: the counter is damaged, and both
+            // queued rows are marked again.
+            let other =
+                SqliteStore::new(&dir.path().join("memories.db"), "test-model", 3072).unwrap();
+            state::set(other.conn(), state::KEY_REV, "not a number").unwrap();
+            other
+                .conn()
+                .execute(
+                    "UPDATE hub_outbox SET seq = seq + 100 WHERE memory_id IN (?1, ?2)",
+                    rusqlite::params![edited, new],
+                )
+                .unwrap();
+            pusher.flush().unwrap();
+        });
+
+        assert_eq!(stub.requests().len(), before, "both items were dropped");
+        assert!(maybe(&store, &bystander), "swept by the repair");
+        assert!(maybe(&store, &edited), "not put back to its old hash");
+        assert!(maybe(&store, &old), "nor the id its successor names");
+        assert_eq!(sent(&store, &new), None, "never sent: no record");
+        let mut pending = outbox_ids(&store);
+        pending.sort();
+        let mut expected = vec![edited, old, bystander, new];
+        expected.sort();
+        assert_eq!(pending, expected, "all of them are looked at again");
+    }
+
+    /// The counter is unreadable when the push starts, so its first draw
+    /// repairs it. Nothing ends up held with a hash, everything the hub
+    /// held is pending, and the following pushes bring the counter above
+    /// the hub's and every id back to held.
+    #[test]
+    fn a_repair_in_the_first_draw_of_a_push_converges_over_the_next_pushes() {
+        let accepting = Arc::new(Mutex::new(true));
+        let accepting_in_stub = Arc::clone(&accepting);
+        let stub = StubServer::start_with(move |req| {
+            if *accepting_in_stub.lock().unwrap() {
+                return accept(req);
+            }
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| json!({"origin_id": item["origin_id"], "status": "stale", "rev": hub_rev()}))
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        let mut ids = vec![ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
+        ids.sort();
+        assert_eq!(push(&store).upserted, 3);
+        set_content(&store, &ids[0], "one, edited");
+        state::set(store.conn(), state::KEY_REV, "not a number").unwrap();
+        let before = stub.requests().len();
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(stub.requests().len(), before, "what was queued was dropped");
+        assert_eq!(held_rows(&store), 0, "nothing is held with a hash");
+        assert!(ids.iter().all(|id| maybe(&store, id)));
+        let mut pending = outbox_ids(&store);
+        pending.sort();
+        assert_eq!(pending, ids, "every id the hub held is pending");
+        assert_eq!(report.remaining, 3);
+
+        // The hub is ahead: it says so, and the counter follows.
+        *accepting.lock().unwrap() = false;
+        let report = push(&store);
+        assert_eq!((report.result, report.stale), ("not_accepted", 3));
+        assert!(ids.iter().all(|id| maybe(&store, id)));
+        let counter: u64 = state::get(store.conn(), state::KEY_REV)
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(counter >= hub_rev());
+
+        *accepting.lock().unwrap() = true;
+        let report = push(&store);
+        assert_eq!((report.result, report.upserted), ("ok", 3));
+        assert!(all_items(&stub)
+            .iter()
+            .rev()
+            .take(3)
+            .all(|item| rev_of(item) > hub_rev()));
+        assert!(ids.iter().all(|id| held(&store, id)), "all held again");
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    // ── one reading of `supersedes` ─────────────────────────────────────
+
+    /// A list that holds something besides ids is read for the ids it
+    /// holds, by the push as by the question which ids are listed.
+    #[test]
+    fn a_mixed_supersedes_array_resolves_and_lists_its_string_ids() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (old, new, extra) = superseded_setup(&store);
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                rusqlite::params![new, format!("[\"{old}\", 7, \"never-held\", null]")],
+            )
+            .unwrap();
+        assert!(is_deferred(&store, &old));
+        let dry_run = dry(&store);
+        assert_eq!(
+            (dry_run.errors, dry_run.upserted, dry_run.deferred),
+            (0, 2, 1)
+        );
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.errors, report.remaining),
+            (2, 0, 0)
+        );
+        let upsert = all_items(&stub)
+            .into_iter()
+            .find(|item| item["origin_id"] == new.as_str())
+            .expect("the successor went out");
+        assert_eq!(upsert["supersedes"], json!([old]), "the held one");
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        assert!(held(&store, &new) && held(&store, &extra));
+    }
+
+    // ── `not_removed`, the cases around it ──────────────────────────────
+
+    /// The replaced id is forgotten while its successor's upsert is in
+    /// flight, and the hub says it did not remove it: the id is kept as
+    /// maybe held, and the next push sends `forget` for it.
+    #[test]
+    fn a_not_removed_id_forgotten_while_the_upsert_was_in_flight_is_forgotten_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let mut acted = false;
+        let stub = StubServer::start_with(move |req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    if item["op"] != "upsert" {
+                        return json!({"origin_id": item["origin_id"], "status": "removed"});
+                    }
+                    if let Some(old) = item["supersedes"][0].as_str() {
+                        if !acted {
+                            acted = true;
+                            let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+                            other.delete_forgetting(old).unwrap();
+                        }
+                    }
+                    json!({"origin_id": item["origin_id"], "status": "stored",
+                           "not_removed": item["supersedes"]})
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = file_store(&dir, &stub.url);
+        let old = ltm(&store, "old");
+        assert_eq!(push(&store).upserted, 1);
+        let new = stm(&store, "new");
+        store.mark_superseded(&old, &new).unwrap();
+
+        let report = push(&store);
+        assert_eq!((report.upserted, report.forgotten), (1, 0));
+        assert!(store.get(&old).is_err(), "forgotten meanwhile");
+        assert!(maybe(&store, &old), "not a tombstone: the hub kept it");
+        assert!(outbox_ids(&store).contains(&old));
+
+        let before = stub.requests().len();
+        let report = push(&store);
+        assert_eq!((report.result, report.forgotten), ("ok", 1));
+        let later = items_after(&stub, before);
+        assert!(later
+            .iter()
+            .any(|item| item["op"] == "forget" && item["origin_id"] == old.as_str()));
+        assert!(later.iter().all(|item| item["op"] != "withdraw"));
+        assert_eq!(sent(&store, &old), None);
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// A survivor whose row lists `source`, an id the hub holds and whose
+    /// memory is gone, with no entry of its own.
+    fn survivor_listing_a_source(store: &SqliteStore, text: &str, source: &str) -> String {
+        let survivor = ltm(store, text);
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES (?1, 'h', 't')
+                 ON CONFLICT(memory_id) DO NOTHING",
+                rusqlite::params![source],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                rusqlite::params![survivor, json!([source]).to_string()],
+            )
+            .unwrap();
+        survivor
+    }
+
+    /// `not_removed` counts only on an answer that settles the upsert. On
+    /// `stale`, on `rejected` and on an answer for another `rev` it does
+    /// nothing: the listed id gets no entry, and the upsert stays pending.
+    fn not_removed_has_no_effect_on(shape: &'static str) {
+        let stub = StubServer::start_with(move |req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    let (status, rev) = match shape {
+                        "stale" => ("stale", json!(1)),
+                        "rejected" => ("rejected", item["rev"].clone()),
+                        _ => ("stored", json!(rev_of(item) + 1)),
+                    };
+                    json!({"origin_id": item["origin_id"], "status": status, "rev": rev,
+                           "not_removed": item["supersedes"]})
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        let source = "source-of-a-consolidation";
+        let survivor = survivor_listing_a_source(&store, "the merged text", source);
+
+        let report = push(&store);
+        assert_eq!(report.result, "not_accepted", "{shape}");
+        assert_eq!(report.upserted + report.unchanged, 0, "{shape}");
+        assert_eq!(
+            outbox_ids(&store),
+            [survivor.clone()],
+            "{shape}: no entry for it"
+        );
+        assert!(maybe(&store, &survivor), "{shape}: not settled");
+        assert!(maybe(&store, source), "{shape}: as the draw left it");
+    }
+
+    #[test]
+    fn not_removed_on_a_stale_answer_has_no_effect() {
+        not_removed_has_no_effect_on("stale");
+    }
+
+    #[test]
+    fn not_removed_on_a_rejected_answer_has_no_effect() {
+        not_removed_has_no_effect_on("rejected");
+    }
+
+    #[test]
+    fn not_removed_on_an_answer_for_another_rev_has_no_effect() {
+        not_removed_has_no_effect_on("another rev");
+    }
+
+    /// Two answers for one id: the one for another `rev` names the listed
+    /// id in `not_removed`, the one for this `rev` does not. Only the
+    /// second counts, so the id was removed.
+    #[test]
+    fn not_removed_on_an_answer_for_another_rev_is_not_added_to_the_one_that_counts() {
+        let stub = StubServer::start_with(|req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .flat_map(|item| {
+                    [
+                        json!({"origin_id": item["origin_id"], "status": "stored",
+                               "rev": rev_of(item) + 1, "not_removed": item["supersedes"]}),
+                        json!({"origin_id": item["origin_id"], "status": "stored",
+                               "rev": item["rev"]}),
+                    ]
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        let source = "source-of-a-consolidation";
+        let survivor = survivor_listing_a_source(&store, "the merged text", source);
+        let report = push(&store);
+        assert_eq!((report.result, report.upserted), ("ok", 1));
+        assert!(held(&store, &survivor));
+        assert_eq!(sent(&store, source), None, "removed");
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// The hub did not remove an id that a second live row lists as well:
+    /// the id is kept as maybe held and waits for that row, and sends its
+    /// own withdraw only once that row's upsert was accepted.
+    #[test]
+    fn a_not_removed_id_that_another_live_row_lists_stays_deferred_behind_it() {
+        let accepting = Arc::new(Mutex::new(false));
+        let accepting_in_stub = Arc::clone(&accepting);
+        let second = Arc::new(Mutex::new(String::new()));
+        let second_in_stub = Arc::clone(&second);
+        let stub = StubServer::start_with(move |req| {
+            if *accepting_in_stub.lock().unwrap() {
+                return accept(req);
+            }
+            let second = second_in_stub.lock().unwrap().clone();
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    if item["origin_id"] == second.as_str() {
+                        json!({"origin_id": item["origin_id"], "status": "rejected"})
+                    } else {
+                        json!({"origin_id": item["origin_id"], "status": "stored",
+                               "not_removed": item["supersedes"]})
+                    }
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        });
+        let store = hub_store(&stub.url);
+        let source = "source-of-a-consolidation";
+        let first = survivor_listing_a_source(&store, "the first survivor", source);
+        let other = survivor_listing_a_source(&store, "the second survivor", source);
+        *second.lock().unwrap() = other.clone();
+
+        let report = push(&store);
+        assert_eq!((report.upserted, report.rejected), (1, 1));
+        assert!(held(&store, &first));
+        assert!(maybe(&store, source), "the hub kept it");
+        let mut pending = outbox_ids(&store);
+        pending.sort();
+        let mut expected = vec![source.to_string(), other.clone()];
+        expected.sort();
+        assert_eq!(pending, expected);
+        assert!(is_deferred(&store, source), "behind the second survivor");
+
+        let report = push(&store);
+        assert_eq!(
+            (report.rejected, report.withdrawn, report.deferred),
+            (1, 0, 1)
+        );
+        assert!(withdrawals(&stub).is_empty());
+        assert!(maybe(&store, source));
+
+        // Once the second survivor is accepted the id sends its own item.
+        *accepting.lock().unwrap() = true;
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.withdrawn), (1, 1));
+        let sent_withdraws = withdrawals(&stub);
+        assert_eq!(sent_withdraws.len(), 1);
+        assert_eq!(sent_withdraws[0]["origin_id"], source);
+        assert_eq!(sent(&store, source), None);
+        assert!(outbox_ids(&store).is_empty());
     }
 
     // ── logs ────────────────────────────────────────────────────────────
