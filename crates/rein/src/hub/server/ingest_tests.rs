@@ -1998,13 +1998,115 @@ fn two_connections_pushing_the_same_texts_leave_every_group_derived() {
     );
 }
 
-/// While a group holds an upload, a reader on another connection never
-/// finds its memory missing, however often the row is replaced.
+/// What a reader on another connection finds wrong between the upload
+/// records and the memories derived from them, in ONE statement, so in one
+/// snapshot: held uploads whose group has no memory, memories no held
+/// upload stands behind, and contributors of held uploads that differ from
+/// the memory's provenance, in either direction. All four are 0 in every
+/// state the hub commits, and are not when the upload records and the
+/// derived row are committed apart.
+const OUT_OF_STEP_SQL: &str = "
+    WITH held AS (
+        SELECT g.memory_id, c.agent, c.project, c.origin
+          FROM hub_uploads u
+          JOIN hub_groups g ON g.group_key = u.group_key
+          JOIN hub_upload_contributors c
+            ON c.device_id = u.device_id AND c.origin_id = u.origin_id
+         WHERE u.state = 'held'),
+    derived AS (SELECT memory_id, agent, project, origin FROM memory_provenance)
+    SELECT
+      (SELECT COUNT(*) FROM hub_uploads u
+        WHERE u.state = 'held'
+          AND NOT EXISTS (SELECT 1 FROM hub_groups g JOIN memories m ON m.id = g.memory_id
+                           WHERE g.group_key = u.group_key)),
+      (SELECT COUNT(*) FROM memories m
+        WHERE NOT EXISTS (SELECT 1 FROM hub_groups g
+                            JOIN hub_uploads u
+                              ON u.group_key = g.group_key AND u.state = 'held'
+                           WHERE g.memory_id = m.id)),
+      (SELECT COUNT(*) FROM (SELECT * FROM held EXCEPT SELECT * FROM derived)),
+      (SELECT COUNT(*) FROM (SELECT * FROM derived EXCEPT SELECT * FROM held))";
+
+/// Runs [`OUT_OF_STEP_SQL`] on a connection of its own after every commit
+/// of the writing connection: SQLite's WAL hook is called once the commit
+/// is in the log and the write lock is released, so the reader sees
+/// exactly the state that was just committed. Every committed state is
+/// looked at, not the ones a second thread happens to catch.
+struct CommitWatch<'a> {
+    writer: &'a rusqlite::Connection,
+    seen: Box<CommitsSeen>,
+}
+
+struct CommitsSeen {
+    reader: rusqlite::Connection,
+    commits: std::cell::Cell<usize>,
+    out_of_step: std::cell::RefCell<Vec<(usize, [i64; 4])>>,
+}
+
+impl<'a> CommitWatch<'a> {
+    fn start(writer: &'a rusqlite::Connection, db: &std::path::Path) -> Self {
+        unsafe extern "C" fn committed(
+            seen: *mut std::ffi::c_void,
+            _db: *mut rusqlite::ffi::sqlite3,
+            _name: *const std::ffi::c_char,
+            _pages: std::ffi::c_int,
+        ) -> std::ffi::c_int {
+            // SAFETY: `seen` is the boxed `CommitsSeen` of the watch that
+            // installed this hook and removes it when dropped; the hook
+            // runs on the thread that commits, which is the test's.
+            let seen = unsafe { &*(seen as *const CommitsSeen) };
+            let commit = seen.commits.get() + 1;
+            seen.commits.set(commit);
+            let counts = seen.reader.query_row(OUT_OF_STEP_SQL, [], |row| {
+                Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+            });
+            match counts {
+                Ok([0, 0, 0, 0]) => {}
+                Ok(counts) => seen.out_of_step.borrow_mut().push((commit, counts)),
+                Err(_) => seen.out_of_step.borrow_mut().push((commit, [-1; 4])),
+            }
+            rusqlite::ffi::SQLITE_OK
+        }
+        let reader =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let seen = Box::new(CommitsSeen {
+            reader,
+            commits: std::cell::Cell::new(0),
+            out_of_step: std::cell::RefCell::new(Vec::new()),
+        });
+        // SAFETY: the handle is the writer's, used on this thread; `seen`
+        // outlives the hook, which `drop` removes.
+        unsafe {
+            rusqlite::ffi::sqlite3_wal_hook(
+                writer.handle(),
+                Some(committed),
+                &*seen as *const CommitsSeen as *mut std::ffi::c_void,
+            );
+        }
+        Self { writer, seen }
+    }
+}
+
+impl Drop for CommitWatch<'_> {
+    fn drop(&mut self) {
+        // SAFETY: as in `start`; this takes the hook off again.
+        unsafe {
+            rusqlite::ffi::sqlite3_wal_hook(self.writer.handle(), None, std::ptr::null_mut());
+        }
+    }
+}
+
+/// In every state the hub commits, a reader on another connection finds
+/// each group's memory attributed to exactly the contributors of the
+/// uploads the group holds: for groups one device holds throughout while
+/// another joins and leaves, and for groups one device alone creates and
+/// removes. The upload records and the derived row are one commit.
 #[test]
-fn a_reader_never_sees_a_group_without_its_memory() {
+fn every_committed_state_has_each_memory_in_step_with_its_uploads() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = file_hub(&dir);
-    for n in 0..5u64 {
+    for n in 0..3u64 {
         expect(
             &store,
             A,
@@ -2012,53 +2114,50 @@ fn a_reader_never_sees_a_group_without_its_memory() {
             PushStatus::Stored,
         );
     }
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let reader = {
-        let stop = stop.clone();
-        let path = dir.path().join("hub.db");
-        std::thread::spawn(move || {
-            let conn = rusqlite::Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            let mut looks = 0u64;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let (groups, orphaned, unattributed): (i64, i64, i64) = conn
-                    .query_row(
-                        "SELECT COUNT(*),
-                                SUM(NOT EXISTS (SELECT 1 FROM memories m
-                                                 WHERE m.id = g.memory_id)),
-                                SUM(NOT EXISTS (SELECT 1 FROM memory_provenance p
-                                                 WHERE p.memory_id = g.memory_id))
-                           FROM hub_groups g",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .unwrap();
-                assert_eq!(groups, 5);
-                assert_eq!(orphaned, 0, "a group's memory was missing");
-                assert_eq!(unattributed, 0, "a memory had no provenance");
-                looks += 1;
-            }
-            looks
-        })
-    };
-    // B joins and leaves every group, over and over: each is a replacement.
-    for round in 0..40u64 {
-        for n in 0..5u64 {
-            let origin = format!("b{n}");
-            let rev = round * 10 + 1;
-            let joins = with(upsert(&origin, rev, &format!("fact {n}")), |f| {
+    let watch = CommitWatch::start(store.conn(), &dir.path().join("hub.db"));
+    for round in 0..4u64 {
+        let rev = round * 10 + 1;
+        let mut items = Vec::new();
+        for n in 0..3u64 {
+            // B joins a group A holds, and leaves it: two replacements.
+            let joins = with(upsert(&format!("b{n}"), rev, &format!("fact {n}")), |f| {
                 *f.contributors = vec![contributor("claude-code", "site")];
                 *f.keywords = vec![format!("round-{round}")];
             });
-            expect(&store, B, &joins, PushStatus::Stored);
-            expect(&store, B, &withdraw(&origin, rev + 1), PushStatus::Removed);
+            items.push(joins);
+            // B alone creates a group, edits it into another, removes it.
+            let own = format!("own{n}");
+            let alone = |rev: u64, text: &str| {
+                with(upsert(&own, rev, text), |f| {
+                    *f.contributors = vec![contributor("claude-code", "site")];
+                })
+            };
+            items.push(alone(rev, &format!("only b has {n}, round {round}")));
+            items.push(alone(rev + 1, &format!("only b has {n}, edited {round}")));
+            items.push(withdraw(&format!("b{n}"), rev + 1));
+            items.push(if round % 2 == 0 {
+                withdraw(&own, rev + 2)
+            } else {
+                forget(&own, rev + 2)
+            });
         }
+        let count = items.len();
+        assert_eq!(push(&store, B, items).results.len(), count);
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(reader.join().unwrap() > 0);
+    let commits = watch.seen.commits.get();
+    let out_of_step = watch.seen.out_of_step.borrow().clone();
+    drop(watch);
+    assert!(
+        commits >= 4 * 15,
+        "every item's commit was looked at: {commits}"
+    );
+    assert_eq!(
+        out_of_step,
+        Vec::new(),
+        "(commit, [held without memory, memory without held, contributors not in the \
+         provenance, provenance without contributor])"
+    );
+    assert_eq!(memory_ids(&store).len(), 3);
     clean(&store);
 }
 
