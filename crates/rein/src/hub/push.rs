@@ -11,7 +11,7 @@
 //! not go out with it. So no resolved item waits behind a request it is not
 //! part of ([`Pusher::look`]), and immediately before a request leaves,
 //! every item in it is checked against the database once more
-//! ([`Pusher::recheck`]). What remains is a request already on the wire.
+//! ([`Pusher::last_look`]). What remains is a request already on the wire.
 
 use crate::config::ReinConfig;
 use crate::hub::client::{self, HubClient, PushError, Transport};

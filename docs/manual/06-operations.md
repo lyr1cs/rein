@@ -601,8 +601,9 @@ change what `rein gc` reports or its exit code, and whatever was not sent stays
 pending. It logs one warning, `hub push after gc did not complete`, with the
 result word; when the hub or the network stopped the push there is a second
 warning from the push itself, `hub push stopped`, with the same word. A request
-the hub refused and that is resent item by item, and an entry skipped because
-it could not be read locally, each log a warning of their own. None of them
+the hub refused and that is resent item by item, an entry skipped because
+it could not be read locally, and a revision counter that had to be repaired
+each log a warning of their own. None of them
 contains the URL, the token, a memory id or memory text. `rein doctor` has a `hub_sync`
 check.
 
@@ -615,6 +616,10 @@ when an enabled hub is missing its token. `rein hub push --dry-run` checks the
 setup without sending anything. The token is never sent through a proxy when
 the hub is on this machine: `localhost`, an address in `127.0.0.0/8`, `::1`, or
 an IPv4-mapped form such as `::ffff:127.0.0.1` (one trailing dot is ignored).
+Other spellings of those addresses (`127.1`, `0x7f.0.0.1`, `2130706433`) count
+as the address they are; `foo.localhost` and `localhost.evil.example` are
+other machines' names. A hub given as `localhost` is always connected to at
+`127.0.0.1` or `::1`, whatever the system's name resolution says.
 The same test decides where plain `http://` is accepted without
 `--allow-http`; `0.0.0.0` is not a loopback address.
 
@@ -674,15 +679,36 @@ hub disable`, a push that is still running notices deletions but not edits, so
 it can still send a memory with the text it had just before such an edit.
 
 **A replaced memory and its successor.** A memory that was replaced is removed
-at the hub by the upload of its successor, which names it. If the hub does not
-take that upload (it is rejected or unanswered, or it was taken out of its
-request), the replaced memory is withdrawn by an item of its own in the same
-push, so a successor the hub never accepts cannot keep it at the hub. Three
-cases leave it waiting for a later push instead: the push was stopped (by the
-hub, the network or the token); the push reached its item limit first
-(`--limit`, or the 500 items after `rein gc`); or the hub answered the
-successor's upload with `stale`, in which case that upload is sent again with
-a higher `rev`.
+at the hub by the upload of its successor, which names it: the old text goes
+and the new one arrives in one step. So the replaced memory waits for as long
+as its successor is still waiting to be uploaded. (A memory you forgot never
+waits: its forget is sent.) A push stops that wait, and
+withdraws the replaced memory with an item of its own in the same push, in
+exactly two cases:
+
+- the successor's upload was sent in this push and the hub rejected it or did
+  not answer for it — a successor the hub never accepts must not keep the old
+  memory at the hub;
+- the successor's entry in the queue could not be read locally (it is counted
+  in `errors`) — it cannot be uploaded, so nothing would ever remove the old
+  memory. The memories it names are withdrawn as far as its list can be read.
+
+In both cases the hub can then hold neither text until the successor is accepted
+(in the second case, until its entry is readable again). If the push was
+stopped or reached its item limit (`--limit`, or the 500 items after `rein
+gc`) before it got to the withdrawal, the next push decides again by the same
+rule.
+
+In every other case the replaced memory keeps waiting, because its successor
+is still pending and a later push uploads it: the successor was not sent in
+this push (it was taken out of its request by the check before sending, for
+example because it was edited or got a new contributor; or the push stopped or
+reached its item limit first), or the hub answered its upload with `stale`, in
+which case that upload is sent again with a higher `rev`. Taking a successor
+out of its request does not withdraw the memory it replaces: that would leave
+the hub with neither text. A successor that the hub answers with `stale` on
+every push, or that changes before every push can send it, keeps the old
+memory at the hub for that long.
 
 **Forgetting.** `rein forget` (and `rein_forget`, `DELETE /api/memories/{id}`)
 records the forget and deletes the memory in one database transaction, so a
@@ -696,7 +722,12 @@ memory is already gone still reports "not found", and the hub is still told to
 forget it under the same condition.
 
 **Revisions.** Every item carries a `rev`: the larger of the last one plus one
-and the current time in milliseconds. It never goes down and never restarts. If
+and the current time in milliseconds. It never goes down and never restarts.
+A stored counter that cannot be read (damaged by hand or by a faulty disk)
+repairs itself: the next item takes the current time as its `rev`, the counter
+continues from there, and a warning `hub rev counter could not be read and was
+set from the clock` is logged; should the hub already have a higher `rev`, its
+`stale` answer raises the counter as described below. If
 you restore the database from a backup, the restored copy keeps drawing above
 what was used after the backup was taken, but only as long as the counter had
 been following the clock. It does not hold when the original's counter was
@@ -725,7 +756,7 @@ is running) and `dry_run`. Every other result exits with 1:
 |---|---|
 | `ok` | The push ran to its end, and either the hub accepted at least one item or there was nothing to send. Items may still be pending: see the counts. |
 | `not_accepted` | The push ran to its end and sent at least one item, and the hub accepted none of them: it answered with an empty result list, or every item was `stale`, `rejected` or unanswered. Everything stays pending. |
-| `partial` | It ran to its end, but some entries could not be read locally and were skipped (`errors`). (If nothing that was sent was accepted either, the result is `not_accepted`.) |
+| `partial` | It ran to its end, but some entries could not be read locally and were skipped (`errors`). Memories such an entry replaces are withdrawn (see "A replaced memory and its successor"). (If nothing that was sent was accepted either, the result is `not_accepted`.) |
 | `unauthorized` | The token is missing, cannot be sent as a header, or the hub answered 401 / 403. The push stopped. |
 | `unreachable` | No connection, a timeout, or the hub answered 408, 429 or 5xx. The push stopped. |
 | `protocol` | The URL does not behave like a hub's push endpoint: a redirect, 404 or 405; a success answer that is not a push answer; or a request and its first item alone refused with the same status. The push stopped. |
