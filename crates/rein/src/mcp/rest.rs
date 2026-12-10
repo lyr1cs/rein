@@ -744,6 +744,17 @@ fn require_push_device<B>(req: &Request<B>) -> Result<String, BoxedResponse> {
     Ok(device_id.clone())
 }
 
+/// The one 503 of the device push: this server cannot receive it now. The
+/// same answer for a database that is not a hub, one that lacks a hub
+/// table, and (from the server, before dispatch) a token that could not be
+/// looked up. A device reports it as `unreachable` and tries again.
+pub(crate) fn push_unavailable() -> BoxedResponse {
+    json_response_no_store(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "error": "this server cannot receive a push now" }),
+    )
+}
+
 /// `POST /api/sync/push`: a device of this hub uploads (`hub/server/`).
 ///
 /// In this order:
@@ -773,12 +784,7 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
     if request.protocol != HUB_PROTOCOL_VERSION {
         return error_response(StatusCode::BAD_REQUEST, ingest::UNSUPPORTED_PROTOCOL);
     }
-    let unavailable = || {
-        json_response_no_store(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "error": "this server cannot receive a push now" }),
-        )
-    };
+    let unavailable = push_unavailable;
     // Error texts can name paths and stored values: the kind is logged,
     // the text at debug.
     let failed = |step: &'static str, error: &crate::types::error::ReinError| {

@@ -162,7 +162,8 @@ async fn answer(response: BoxedResponse) -> Served {
 }
 
 /// The steps of `run_http` these tests are about, in its order: the `/v1`
-/// rewrite, [`pre_dispatch`], the policy's denial, the device handed on,
+/// rewrite, [`pre_dispatch`], the 503 of a failed lookup, the policy's
+/// denial, the device handed on,
 /// the `public` block, the REST layer.
 async fn serve(
     policy: AuthPolicy,
@@ -187,6 +188,7 @@ async fn serve(
     );
     pre.attach(&mut req);
     let served = match pre.decision {
+        _ if pre.device_lookup_failed => answer(crate::mcp::rest::push_unavailable()).await,
         AuthDecision::Deny(status) => Served::Denied(status),
         _ if !path.starts_with("/api/") => Served::PassedOn,
         _ if pre.public_mutation_blocked => Served::PublicBlocked,
@@ -301,7 +303,7 @@ async fn the_gate_reads_the_token_from_the_authorization_header_of_a_push_only()
         ),
         DevicePush::Device(hub.device_id.clone())
     );
-    // A database that cannot be opened refuses; it does not fail.
+    // A database that cannot be opened: the token was not looked at.
     let mut broken = hub.config.clone();
     broken.database.path = hub
         ._dir
@@ -312,7 +314,7 @@ async fn the_gate_reads_the_token_from_the_authorization_header_of_a_push_only()
     let req = request(Method::POST, "/api/sync/push", &[bearer(token)], Vec::new());
     assert_eq!(
         device_push_gate(&broken, req.method(), req.uri().path(), req.headers()),
-        DevicePush::Refused
+        DevicePush::Unavailable
     );
 }
 
@@ -946,7 +948,8 @@ async fn a_database_that_cannot_receive_answers_503_to_a_device_and_401_to_anyon
         );
         assert_eq!(last_push_at(&hub), None, "{table}");
     }
-    // Without `hub_devices` no token is a device's: 401 for everyone.
+    // Without `hub_devices` no token can be looked up: 503 for every
+    // token of the form (`a_lookup_that_fails_answers_the_same_503…`).
     let hub = hub();
     hub.config
         .open_store()
@@ -962,8 +965,12 @@ async fn a_database_that_cannot_receive_answers_503_to_a_device_and_401_to_anyon
             post(&[marker(), bearer(&hub.token)]),
         )
         .await;
-        assert_eq!(served.status(), StatusCode::UNAUTHORIZED, "{policy:?}");
-        assert!(pre.device_push_refused);
+        assert_eq!(
+            served.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{policy:?}"
+        );
+        assert!(pre.device_lookup_failed && !pre.device_push_refused);
     }
 }
 
@@ -1182,6 +1189,235 @@ async fn nothing_on_the_push_path_logs_a_token_a_name_or_the_request() {
         "203.0.113",
         "SENTINEL",
         hub.device_id.as_str(),
+    ] {
+        assert!(!text.contains(secret), "{secret:?} in: {text}");
+    }
+}
+
+// ── a token that cannot be checked ─────────────────────────────────────
+
+const UNAVAILABLE_BODY: &str = r#"{"error":"this server cannot receive a push now"}"#;
+
+fn unavailable() -> Served {
+    Served::Rest(
+        StatusCode::SERVICE_UNAVAILABLE,
+        UNAVAILABLE_BODY.to_string(),
+        Some("no-store".to_string()),
+    )
+}
+
+fn post_push(headers: Headers<'_>) -> Request<Full<Bytes>> {
+    request(
+        Method::POST,
+        "/api/sync/push",
+        headers,
+        push_body(vec![upsert("o1", 1, "a fact")]),
+    )
+}
+
+/// A database that cannot be opened cannot say whose a token is: a push
+/// that carries something of a device token's form is answered 503, so the
+/// device retries instead of reporting a token that may be fine. A push
+/// without such a token is refused as ever, and the database is not asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_cannot_be_opened_answers_503_to_a_token_and_401_without_one() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut config = config_at(&dir);
+    // A directory is no database file.
+    config.database.path = dir.path().to_string_lossy().into_owned();
+    assert!(config.open_store().is_err());
+
+    for policy in POLICIES {
+        for loopback in [true, false] {
+            let case = format!("{policy:?} loopback={loopback}");
+            let (served, pre) = serve(
+                policy,
+                &config,
+                loopback,
+                post_push(&[marker(), bearer(&unknown_token())]),
+            )
+            .await;
+            assert_eq!(served, unavailable(), "{case}");
+            assert!(pre.device_lookup_failed, "{case}");
+            assert!(!pre.device_push_refused, "{case}");
+            assert_eq!(pre.device, None, "{case}");
+            // The marker is not asked for first: nothing about the request
+            // changes the answer.
+            let (served, _) = serve(
+                policy,
+                &config,
+                loopback,
+                post_push(&[bearer(&unknown_token())]),
+            )
+            .await;
+            assert_eq!(served, unavailable(), "{case}");
+
+            for headers in [
+                vec![marker()],
+                vec![marker(), bearer("not-a-device-token")],
+                vec![marker(), bearer(OWNER)],
+                vec![
+                    marker(),
+                    ("cookie", format!("rein_token={}", unknown_token())),
+                ],
+                vec![marker(), ("x-rein-token", unknown_token())],
+            ] {
+                let (served, pre) = serve(policy, &config, loopback, post_push(&headers)).await;
+                assert!(!pre.device_lookup_failed, "{case} {headers:?}");
+                assert_ne!(
+                    served.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{case} {headers:?}"
+                );
+                assert_eq!(pre.device, None, "{case}");
+            }
+            // Anything but the push is not looked at by the gate.
+            let (_, pre) = serve(
+                policy,
+                &config,
+                loopback,
+                request(
+                    Method::POST,
+                    "/api/sync/other",
+                    &[marker(), bearer(&unknown_token())],
+                    Vec::new(),
+                ),
+            )
+            .await;
+            assert!(
+                !pre.device_lookup_failed && !pre.device_push_refused,
+                "{case}"
+            );
+        }
+    }
+    // Without a token of the form: 401, as on every database.
+    let (served, pre) = serve(
+        AuthPolicy::LoopbackOnly,
+        &config,
+        true,
+        post_push(&[marker()]),
+    )
+    .await;
+    assert_eq!(served.status(), StatusCode::UNAUTHORIZED);
+    assert!(pre.device_push_refused);
+}
+
+/// A lookup that fails says nothing about the token, so it is 503 for a
+/// device's token, a revoked one and one no device has alike, on a hub and
+/// on a database that is none: the answer tells a caller nothing about the
+/// role.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lookup_that_fails_answers_the_same_503_whatever_the_token_and_the_role() {
+    let hub = hub();
+    let plain_dir = tempfile::TempDir::new().unwrap();
+    let plain = config_at(&plain_dir);
+    drop(plain.open_store().unwrap());
+    for config in [&hub.config, &plain] {
+        config
+            .open_store()
+            .unwrap()
+            .conn()
+            .execute_batch("DROP TABLE hub_devices")
+            .unwrap();
+    }
+    for policy in POLICIES {
+        for config in [&hub.config, &plain] {
+            for token in [&hub.token, &hub.revoked_token, &unknown_token()] {
+                let (served, pre) =
+                    serve(policy, config, false, post_push(&[marker(), bearer(token)])).await;
+                assert_eq!(served, unavailable(), "{policy:?}");
+                assert!(pre.device_lookup_failed && !pre.device_push_refused);
+            }
+            let (served, pre) = serve(policy, config, true, post_push(&[marker()])).await;
+            assert_eq!(served.status(), StatusCode::UNAUTHORIZED, "{policy:?}");
+            assert!(pre.device_push_refused && !pre.device_lookup_failed);
+        }
+    }
+    assert!(uploads(&plain).is_empty());
+}
+
+/// A hub database another connection holds locked: the device's push is
+/// answered 503 while the lock is held and received once it is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_database_answers_503_and_the_same_push_is_received_afterwards() {
+    let hub = hub();
+    let locker = rusqlite::Connection::open(&hub.config.database.path).unwrap();
+    locker
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let (served, pre) = serve(
+        AuthPolicy::BearerRequired,
+        &hub.config,
+        false,
+        post_push(&[marker(), bearer(&hub.token)]),
+    )
+    .await;
+    assert_eq!(served, unavailable());
+    assert!(pre.device_lookup_failed && !pre.device_push_refused);
+    locker.execute_batch("ROLLBACK").unwrap();
+    drop(locker);
+    assert!(uploads(&hub.config).is_empty());
+
+    let (served, pre) = serve(
+        AuthPolicy::BearerRequired,
+        &hub.config,
+        false,
+        post_push(&[marker(), bearer(&hub.token)]),
+    )
+    .await;
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(pre.device.as_deref(), Some(hub.device_id.as_str()));
+    assert_eq!(uploads(&hub.config).len(), 1);
+}
+
+/// The gate itself writes no INFO or WARN line for a lookup that fails
+/// (the error's text can name the database's path); the server writes one
+/// line per peer and window, with a count and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_lookup_is_reported_once_per_peer_and_window_without_a_path_or_token() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut config = config_at(&dir);
+    config.database.path = dir.path().to_string_lossy().into_owned();
+    let token = unknown_token();
+    let captured = crate::hub::tests::Captured::default();
+    let capture = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish(),
+    );
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    {
+        let _guard = tracing::dispatcher::set_default(&capture);
+        let failures = FailureLog::default();
+        let start = Instant::now();
+        for n in 0..50u64 {
+            let (served, pre) = serve(
+                AuthPolicy::LoopbackOnly,
+                &config,
+                false,
+                post_push(&[marker(), bearer(&token)]),
+            )
+            .await;
+            assert_eq!(served, unavailable());
+            assert!(pre.device_lookup_failed);
+            failures.note_unchecked("203.0.113.7", start + Duration::from_millis(n));
+        }
+        failures.note_unchecked("203.0.113.7", start + FAILURE_WINDOW);
+    }
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines.iter().all(|line| line.contains("WARN")), "{text}");
+    assert!(lines[0].contains("failures=1"), "{text}");
+    assert!(lines[1].contains("failures=50"), "{text}");
+    assert!(!text.contains("without a valid device token"), "{text}");
+    for secret in [
+        token.as_str(),
+        "Bearer",
+        "203.0.113",
+        dir.path().to_str().unwrap(),
     ] {
         assert!(!text.contains(secret), "{secret:?} in: {text}");
     }

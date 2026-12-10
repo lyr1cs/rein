@@ -1455,6 +1455,15 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
                         std::time::Instant::now(),
                     );
                 }
+                if pre.device_lookup_failed {
+                    // Before the policy's decision: nobody looked at the
+                    // token, so it is neither accepted nor refused.
+                    crate::mcp::device_push::PUSH_LOOKUP_FAILURES.note_unchecked(
+                        &registration_rate_limit_key(peer_addr.ip(), req.headers()),
+                        std::time::Instant::now(),
+                    );
+                    return Ok::<_, std::convert::Infallible>(crate::mcp::rest::push_unavailable());
+                }
                 pre.attach(&mut req);
                 match pre.decision {
                     crate::auth::AuthDecision::Allow | crate::auth::AuthDecision::OAuthEndpoint => {

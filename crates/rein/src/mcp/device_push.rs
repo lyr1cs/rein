@@ -11,6 +11,12 @@
 //! bearer, a loopback peer and the `public` policy do not open the
 //! endpoint, and a device token opens nothing else.
 //!
+//! A token that could not be looked up (the database does not open or
+//! cannot be read) is neither: the server answers 503 before the auth
+//! policy's decision is acted on, the same for every such push, so a device
+//! retries instead of reporting a token that is fine, and the answer says
+//! nothing about what this database is.
+//!
 //! Nothing here locks a caller out: a token is 256 random bits. Refused
 //! pushes are only counted, to write one WARN line per peer and ten
 //! minutes ([`FailureLog`]).
@@ -29,6 +35,10 @@ pub(crate) enum DevicePush {
     NotPush,
     /// A device push without the token of a device of this hub.
     Refused,
+    /// A device push with something of a device token's form that could
+    /// not be looked up: the database could not be opened or read. Nothing
+    /// is known about the token.
+    Unavailable,
     /// A device push by this device.
     Device(String),
 }
@@ -50,8 +60,13 @@ fn bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
 /// For anything but `POST /api/sync/push` the answer is `NotPush` and no
 /// header is read. For a push the token comes from `Authorization: Bearer`
 /// alone; what does not have a device token's form is refused without the
-/// database being opened, and so is a token no active device has, or a
-/// lookup that fails (`devices::resolve`). Nothing is cached.
+/// database being opened, and so is a token no active device has. A lookup
+/// that cannot be made (the database does not open, is locked, or lacks
+/// the table) is `Unavailable`, whatever the token: a device must not be
+/// told that a token is wrong when nobody looked. Nothing is cached, and
+/// nothing is logged above debug here (the error's text can name the
+/// database's path); the server counts the failures
+/// ([`PUSH_LOOKUP_FAILURES`]).
 pub(crate) fn device_push_gate(
     config: &ReinConfig,
     method: &hyper::Method,
@@ -68,18 +83,17 @@ pub(crate) fn device_push_gate(
     let store = match config.open_store() {
         Ok(store) => store,
         Err(error) => {
-            // The text can name the database's path.
             tracing::debug!(error = %error, "device push: the store could not be opened");
-            tracing::warn!(
-                kind = %crate::hub::admin::failure_kind(&error),
-                "device push: the store could not be opened"
-            );
-            return DevicePush::Refused;
+            return DevicePush::Unavailable;
         }
     };
-    match devices::resolve(store.conn(), token) {
-        Some(device_id) => DevicePush::Device(device_id),
-        None => DevicePush::Refused,
+    match devices::resolve_checked(store.conn(), token) {
+        Ok(Some(device_id)) => DevicePush::Device(device_id),
+        Ok(None) => DevicePush::Refused,
+        Err(error) => {
+            tracing::debug!(error = %error, "device push: the device lookup failed");
+            DevicePush::Unavailable
+        }
     }
 }
 
@@ -102,6 +116,10 @@ pub(crate) struct PreDispatch {
     pub device: Option<String>,
     /// A device push that carried no usable device token.
     pub device_push_refused: bool,
+    /// A device push whose token could not be looked up: the database could
+    /// not be opened or read. The server answers it 503 whatever the policy
+    /// decided ([`crate::mcp::rest::push_unavailable`]).
+    pub device_lookup_failed: bool,
     /// What the auth policy says.
     pub decision: AuthDecision,
     /// The request is a REST mutation the `public` policy does not take
@@ -140,6 +158,7 @@ pub(crate) fn pre_dispatch(
     PreDispatch {
         device,
         device_push_refused: device_push == DevicePush::Refused,
+        device_lookup_failed: device_push == DevicePush::Unavailable,
         decision,
         public_mutation_blocked: policy == AuthPolicy::Public
             && incoming.path.starts_with("/api/")
@@ -235,6 +254,18 @@ impl FailureLog {
         }
     }
 
+    /// [`Self::record`], and the WARN line when one is due, for a push
+    /// whose token could not be looked up. Count only, like [`Self::note`].
+    pub(crate) fn note_unchecked(&self, key: &str, now: Instant) {
+        if let Some(failures) = self.record(key, now) {
+            tracing::warn!(
+                failures,
+                "device pushes were answered 503: the database could not be asked whose \
+                 the token is (one line per peer and ten minutes)"
+            );
+        }
+    }
+
     #[cfg(test)]
     fn tracked(&self) -> usize {
         self.peers.lock().map(|peers| peers.len()).unwrap_or(0)
@@ -243,6 +274,8 @@ impl FailureLog {
 
 /// The refused device pushes of this process.
 pub(crate) static PUSH_AUTH_FAILURES: LazyLock<FailureLog> = LazyLock::new(FailureLog::default);
+/// The device pushes of this process whose token could not be looked up.
+pub(crate) static PUSH_LOOKUP_FAILURES: LazyLock<FailureLog> = LazyLock::new(FailureLog::default);
 
 #[cfg(test)]
 #[path = "device_push_tests.rs"]
