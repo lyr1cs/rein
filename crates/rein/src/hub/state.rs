@@ -121,12 +121,17 @@ pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
 /// ahead of the clock. The counter never resets and does not depend on the
 /// outbox.
 ///
-/// One statement, so it is atomic on its own in autocommit mode and simply
-/// part of the caller's transaction or savepoint otherwise. It does not
-/// assume the row exists. A stored value that is not a plain decimal number
-/// of at most 18 digits is left as it is and reported as an error:
-/// restarting from the clock could fall below what the hub has already
-/// applied.
+/// Each statement is atomic on its own in autocommit mode and simply part
+/// of the caller's transaction or savepoint otherwise. It does not assume
+/// the row exists.
+///
+/// A stored value that is not a plain decimal number of at most 18 digits
+/// (empty, not decimal, too long) repairs itself: the draw treats it as 0,
+/// so the result is `now_ms`, and stores that. Nothing else could repair
+/// it, and every draw of every push would fail until then. The repaired
+/// counter can be below what the hub has already applied; the hub's `stale`
+/// answer raises it then, as for a restored backup. One WARN line, without
+/// the value, says that it happened.
 ///
 /// The value never gets a nineteenth digit, so a draw cannot fail for the
 /// length of what an earlier draw or raise stored: the clock counts up to
@@ -136,21 +141,44 @@ pub fn next_rev(conn: &Connection) -> ReinResult<u64> {
 /// `rev` with `stale`, so that end is visible, not silent.
 pub fn next_rev_at(conn: &Connection, now_ms: u64) -> ReinResult<u64> {
     let now = bounded(now_ms.max(1), RAISE_LIMIT);
-    let next: Option<String> = conn
-        .query_row(
-            "INSERT INTO hub_state (key, value) VALUES (?1, CAST(?2 AS TEXT))
-             ON CONFLICT(key) DO UPDATE
-                SET value = CAST(MIN(MAX(CAST(hub_state.value AS INTEGER) + 1, ?2), ?3) AS TEXT)
-              WHERE hub_state.value <> ''
-                AND hub_state.value NOT GLOB '*[^0-9]*'
-                AND length(hub_state.value) <= 18
-             RETURNING value",
-            rusqlite::params![KEY_REV, now, bounded(REV_CEILING, REV_CEILING)],
-            |row| row.get(0),
-        )
-        .optional()?;
-    next.and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| ReinError::Config("hub rev counter is not a number".into()))
+    // Twice at most: between the two statements another connection can
+    // repair the counter, and then the first one succeeds.
+    for _ in 0..2 {
+        let next: Option<String> = conn
+            .query_row(
+                "INSERT INTO hub_state (key, value) VALUES (?1, CAST(?2 AS TEXT))
+                 ON CONFLICT(key) DO UPDATE
+                    SET value = CAST(MIN(MAX(CAST(hub_state.value AS INTEGER) + 1, ?2), ?3) AS TEXT)
+                  WHERE hub_state.value <> ''
+                    AND hub_state.value NOT GLOB '*[^0-9]*'
+                    AND length(hub_state.value) <= 18
+                 RETURNING value",
+                rusqlite::params![KEY_REV, now, bounded(REV_CEILING, REV_CEILING)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(rev) = next.and_then(|value| value.parse::<u64>().ok()) {
+            return Ok(rev);
+        }
+        // The row exists and cannot be read: as if it held 0.
+        let repaired: Option<String> = conn
+            .query_row(
+                "UPDATE hub_state SET value = CAST(?2 AS TEXT)
+                  WHERE key = ?1
+                    AND NOT (CAST(value AS TEXT) <> ''
+                             AND CAST(value AS TEXT) NOT GLOB '*[^0-9]*'
+                             AND length(CAST(value AS TEXT)) <= 18)
+                 RETURNING value",
+                rusqlite::params![KEY_REV, now],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(rev) = repaired.and_then(|value| value.parse::<u64>().ok()) {
+            tracing::warn!("hub rev counter could not be read and was set from the clock");
+            return Ok(rev);
+        }
+    }
+    Err(ReinError::Config("hub rev counter is not a number".into()))
 }
 
 /// Raises the `rev` counter towards `at_least` (the `rev` a hub said it
@@ -168,7 +196,8 @@ pub fn raise_rev(conn: &Connection, at_least: u64) -> ReinResult<()> {
 /// raises the counter to that bound and no further, so one answer cannot
 /// use the counter up; a hub whose `rev` for an id really is further ahead
 /// is reached by the following pushes, one bounded step each. A counter
-/// that cannot be read is left alone; the next draw reports it.
+/// that cannot be read is left alone; the next draw repairs it
+/// ([`next_rev_at`]).
 pub fn raise_rev_at(conn: &Connection, at_least: u64, now_ms: u64) -> ReinResult<()> {
     conn.execute(
         "INSERT INTO hub_state (key, value) VALUES (?1, CAST(MIN(?2, ?3 + ?4, ?5) AS TEXT))
@@ -195,6 +224,37 @@ pub fn raise_rev_at(conn: &Connection, at_least: u64, now_ms: u64) -> ReinResult
 thread_local! {
     /// How many synced transactions this thread has committed.
     pub(crate) static SYNCED_COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// When a test sets it: one entry per synced transaction this thread
+    /// committed, holding what `PRAGMA synchronous` read on the connection
+    /// once the earlier value was put back. Shared, so that another thread
+    /// (a stub answering the request that follows) can see how many syncs
+    /// were complete when it was called.
+    pub(crate) static SYNC_LOG: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<i64>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Puts `PRAGMA synchronous` back to what it was: when asked to, or when
+/// dropped while still armed (the body panicked).
+struct RestoreSynchronous<'a> {
+    conn: &'a Connection,
+    before: i64,
+    armed: bool,
+}
+
+impl RestoreSynchronous<'_> {
+    fn restore(&mut self) -> rusqlite::Result<()> {
+        self.armed = false;
+        self.conn
+            .execute_batch(&format!("PRAGMA synchronous={}", self.before))
+    }
+}
+
+impl Drop for RestoreSynchronous<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.restore();
+        }
+    }
 }
 
 /// Runs `body` as one write transaction whose commit is synced, so that it
@@ -207,9 +267,18 @@ thread_local! {
 /// Under `synchronous=FULL` a commit syncs the WAL, and the WAL holds every
 /// earlier commit that has not been checkpointed. So the pragma is set to
 /// FULL before `BEGIN`, `body` runs in a `BEGIN IMMEDIATE` transaction, and
-/// the pragma is put back to what it was, whether `body` succeeded or not.
+/// the pragma is put back to what it was, whether `body` succeeded, failed
+/// or panicked (the transaction is rolled back first in the last two
+/// cases, because the pragma cannot be changed inside one).
 /// `body` must write something: a transaction that changes nothing appends
 /// nothing and syncs nothing.
+///
+/// When `body` succeeded and its commit is done, that is what is returned,
+/// also if the pragma could then not be put back: the write happened and
+/// was synced, and reporting a failure would make the caller treat a
+/// committed transaction as one that did not happen. The connection then
+/// stays at `synchronous=FULL` (every later commit on it is synced, which
+/// is slower and loses nothing), and one WARN line says so.
 ///
 /// How far "on disk" goes is the operating system's business: SQLite calls
 /// `fsync`, which on macOS does not make the drive empty its own cache
@@ -227,14 +296,33 @@ pub(crate) fn with_full_sync<T>(
     }
     let before: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
     conn.execute_batch("PRAGMA synchronous=FULL")?;
+    // Declared before the transaction: on a panic the transaction's own
+    // guard rolls back first, and only then can the pragma be set.
+    let mut synchronous = RestoreSynchronous {
+        conn,
+        before,
+        armed: true,
+    };
     // On failure the transaction is rolled back in there, so the pragma
     // can be set again below in either case.
     let result = crate::hub::outbox::in_transaction(conn, body);
-    let restored = conn.execute_batch(&format!("PRAGMA synchronous={before}"));
+    let restored = synchronous.restore();
     let value = result?;
-    restored?;
+    if restored.is_err() {
+        tracing::warn!("hub push could not put the synchronous setting back after a commit");
+    }
     #[cfg(test)]
-    SYNCED_COMMITS.with(|count| count.set(count.get() + 1));
+    {
+        SYNCED_COMMITS.with(|count| count.set(count.get() + 1));
+        SYNC_LOG.with(|log| {
+            if let Some(log) = log.borrow().as_ref() {
+                let now = conn
+                    .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                    .unwrap_or(-1);
+                log.lock().unwrap().push(now);
+            }
+        });
+    }
     Ok(value)
 }
 
@@ -313,6 +401,39 @@ mod tests {
         conn.execute_batch("ROLLBACK").unwrap();
         assert_eq!(synchronous(conn), NORMAL);
         assert_eq!(SYNCED_COMMITS.with(std::cell::Cell::get), synced_before + 2);
+    }
+
+    /// A body that panics must leave neither its transaction nor
+    /// `synchronous=FULL` behind on the connection.
+    #[test]
+    fn a_synced_write_that_panics_leaves_the_connection_as_it_was() {
+        const NORMAL: i64 = 1;
+        const FULL: i64 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memories.db");
+        let store = SqliteStore::new(&path, "test-model", 3072).unwrap();
+        let conn = store.conn();
+        assert_eq!(synchronous(conn), NORMAL, "what the store sets");
+        let rev_before = get(conn, KEY_REV).unwrap();
+        let synced_before = SYNCED_COMMITS.with(std::cell::Cell::get);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_full_sync(conn, || -> ReinResult<()> {
+                next_rev(conn)?;
+                assert_eq!(synchronous(conn), FULL);
+                panic!("the body gives up");
+            })
+        }));
+        assert!(unwound.is_err(), "the panic passes through");
+        assert!(conn.is_autocommit(), "the transaction was rolled back");
+        assert_eq!(synchronous(conn), NORMAL, "restored");
+        assert_eq!(get(conn, KEY_REV).unwrap(), rev_before, "rolled back");
+        assert_eq!(SYNCED_COMMITS.with(std::cell::Cell::get), synced_before);
+
+        // The connection works as before.
+        with_full_sync(conn, || next_rev(conn)).unwrap();
+        assert_eq!(synchronous(conn), NORMAL);
+        assert_eq!(SYNCED_COMMITS.with(std::cell::Cell::get), synced_before + 1);
     }
 
     #[test]
@@ -436,21 +557,61 @@ mod tests {
         assert_eq!(next_rev_at(conn, 0).unwrap(), 4);
     }
 
+    /// A counter that cannot be read would make every draw fail on every
+    /// push, with nothing to repair it. A draw treats it as 0 and stores
+    /// the value it hands out.
     #[test]
-    fn next_rev_refuses_a_counter_it_cannot_read() {
+    fn next_rev_repairs_a_counter_it_cannot_read() {
         let store = SqliteStore::in_memory().unwrap();
         let conn = store.conn();
-        for bad in ["", "abc", "-3", "1.5", "99999999999999999999"] {
+        let thirty_digits = "9".repeat(30);
+        for bad in [
+            "",
+            "abc",
+            "-3",
+            "1.5",
+            "99999999999999999999",
+            thirty_digits.as_str(),
+        ] {
             set(conn, KEY_REV, bad).unwrap();
-            assert!(next_rev(conn).is_err(), "value {bad:?}");
-            assert_eq!(
-                get(conn, KEY_REV).unwrap().as_deref(),
-                Some(bad),
-                "a counter that cannot be read is left as it is"
+            let before = now_ms();
+            let drawn = next_rev(conn).expect("a draw repairs the counter");
+            assert!(drawn >= before, "value {bad:?}: {drawn} is below the clock");
+            assert!(drawn <= REV_CEILING, "value {bad:?}");
+            let stored = get(conn, KEY_REV).unwrap().unwrap();
+            assert!(
+                !stored.is_empty() && stored.bytes().all(|b| b.is_ascii_digit()),
+                "value {bad:?}: stored {stored:?} is not decimal"
             );
+            assert_eq!(stored, drawn.to_string(), "value {bad:?}");
+            assert!(next_rev(conn).unwrap() > drawn, "and goes on from there");
         }
+
+        // By a given clock: as if the counter had been 0.
+        for bad in ["", "abc", thirty_digits.as_str()] {
+            set(conn, KEY_REV, bad).unwrap();
+            assert_eq!(next_rev_at(conn, 7_000).unwrap(), 7_000, "value {bad:?}");
+            assert_eq!(get(conn, KEY_REV).unwrap().as_deref(), Some("7000"));
+            set(conn, KEY_REV, bad).unwrap();
+            assert_eq!(next_rev_at(conn, 0).unwrap(), 1, "value {bad:?}");
+        }
+
+        // Inside a caller's transaction the repair is part of it.
+        set(conn, KEY_REV, "abc").unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(next_rev_at(conn, 9_000).unwrap(), 9_000);
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(get(conn, KEY_REV).unwrap().as_deref(), Some("abc"));
+
+        // A readable counter is never taken for a broken one.
         set(conn, KEY_REV, "41").unwrap();
         assert_eq!(next_rev_at(conn, 0).unwrap(), 42);
+        set(conn, KEY_REV, &REV_CEILING.to_string()).unwrap();
+        assert_eq!(
+            next_rev_at(conn, 0).unwrap(),
+            REV_CEILING,
+            "the ceiling stays"
+        );
     }
 
     #[test]

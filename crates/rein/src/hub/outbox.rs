@@ -338,8 +338,27 @@ pub fn note_forgotten(conn: &Connection, memory_id: &str) {
     }
 }
 
+/// Rolls a transaction back when it is dropped while still armed, which is
+/// what happens when the body it was opened for panics.
+struct RollbackOnUnwind<'a> {
+    conn: &'a Connection,
+    rollback: &'static str,
+    armed: bool,
+}
+
+impl Drop for RollbackOnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.conn.execute_batch(self.rollback);
+        }
+    }
+}
+
 /// Runs `body` as one transaction: its own when the connection has none
-/// open, a savepoint inside the caller's otherwise.
+/// open, a savepoint inside the caller's otherwise. An error from `body`
+/// or from the commit rolls it back and is returned. A panic in `body`
+/// rolls it back too, on the way out: no transaction or savepoint of this
+/// function is left open on the connection.
 pub(crate) fn in_transaction<T>(
     conn: &Connection,
     body: impl FnOnce() -> ReinResult<T>,
@@ -354,7 +373,16 @@ pub(crate) fn in_transaction<T>(
         )
     };
     conn.execute_batch(begin)?;
-    let result = body().and_then(|value| {
+    let mut unwinding = RollbackOnUnwind {
+        conn,
+        rollback,
+        armed: true,
+    };
+    let returned = body();
+    // `body` returned: from here on it is the code below that ends the
+    // transaction, exactly once.
+    unwinding.armed = false;
+    let result = returned.and_then(|value| {
         conn.execute_batch(commit)?;
         Ok(value)
     });
@@ -578,6 +606,34 @@ fn listed_elsewhere(conn: &Connection, memory_id: &str) -> rusqlite::Result<bool
     )
 }
 
+/// The ids `memory_id`'s own outbox row lists, as far as they can be read:
+/// the text values of its `supersedes` array, which are exactly the ids
+/// [`listed_elsewhere`] finds there, also when the list as a whole is not
+/// one [`Pending`] accepts (an array with other values among the ids).
+/// Empty when there is no row, when the value is not a JSON array, and on
+/// any error: this is for an entry that already failed to resolve, and must
+/// not fail in its turn.
+pub fn listed_as_far_as_readable(conn: &Connection, memory_id: &str) -> Vec<String> {
+    // `CASE` decides before `json_each` sees the value: a value that is not
+    // JSON reaches it as NULL, which has no elements.
+    let read = (|| -> rusqlite::Result<Vec<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT j.value
+               FROM json_each((SELECT CASE WHEN json_valid(o.supersedes)
+                                           THEN CASE WHEN json_type(o.supersedes) = 'array'
+                                                     THEN o.supersedes END
+                                      END
+                                 FROM hub_outbox o WHERE o.memory_id = ?1)) j
+              WHERE j.type = 'text'",
+        )?;
+        let rows = stmt
+            .query_map(rusqlite::params![memory_id], |row| row.get(0))?
+            .collect();
+        rows
+    })();
+    read.unwrap_or_default()
+}
+
 /// The text the hub should hold. A row the cold strip cut down to its
 /// summary still stands for the full text kept in `cold_archive`.
 fn effective_content(conn: &Connection, memory_id: &str, row: &Row) -> rusqlite::Result<String> {
@@ -780,7 +836,9 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
 ///
 /// Without `defer` the entry is never left to a successor's upsert
 /// ([`Resolution::Defer`]): it resolves as if no other entry listed it. A
-/// push does that for an id whose successor's upsert did not get through.
+/// push does that for an id whose successor's upsert it sent and the hub
+/// did not take (rejected or unanswered), and for one whose successor's
+/// entry could not be resolved.
 pub fn resolve_to_send(store: &SqliteStore, p: &Pending, defer: bool) -> ReinResult<Drawn> {
     let mut marks = Vec::new();
     let resolution = resolve_marking(store, p, true, defer, &mut marks)?;
@@ -1088,6 +1146,58 @@ mod tests {
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
         state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
         store
+    }
+
+    /// A body that panics must not leave its transaction open on the
+    /// connection: the next statement would run inside it, and nothing
+    /// would ever commit.
+    #[test]
+    fn a_body_that_panics_leaves_no_transaction_behind() {
+        let store = enabled_store();
+        let conn = store.conn();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            in_transaction(conn, || -> ReinResult<()> {
+                state::set(conn, "panic_probe", "written")?;
+                panic!("the body gives up");
+            })
+        }));
+        assert!(unwound.is_err(), "the panic passes through");
+        assert!(conn.is_autocommit(), "the transaction was rolled back");
+        assert_eq!(state::get(conn, "panic_probe").unwrap(), None);
+
+        // As a savepoint in the caller's transaction: only the savepoint
+        // goes, the caller's transaction and its earlier writes stay.
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        state::set(conn, "outer_probe", "kept").unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            in_transaction(conn, || -> ReinResult<()> {
+                state::set(conn, "panic_probe", "written")?;
+                panic!("the body gives up");
+            })
+        }));
+        assert!(unwound.is_err());
+        assert!(!conn.is_autocommit(), "the caller's transaction stays open");
+        assert_eq!(state::get(conn, "panic_probe").unwrap(), None);
+        conn.execute_batch("COMMIT").expect("no savepoint is left");
+        assert_eq!(
+            state::get(conn, "outer_probe").unwrap().as_deref(),
+            Some("kept")
+        );
+
+        // An error still rolls back and is returned, as before.
+        let failed = in_transaction(conn, || -> ReinResult<()> {
+            state::set(conn, "panic_probe", "written")?;
+            Err(crate::types::error::ReinError::Config("refused".into()))
+        });
+        assert!(failed.is_err());
+        assert!(conn.is_autocommit());
+        assert_eq!(state::get(conn, "panic_probe").unwrap(), None);
+        // And the connection is usable.
+        in_transaction(conn, || state::set(conn, "panic_probe", "now")).unwrap();
+        assert_eq!(
+            state::get(conn, "panic_probe").unwrap().as_deref(),
+            Some("now")
+        );
     }
 
     fn ltm(store: &SqliteStore, text: &str) -> String {

@@ -50,6 +50,10 @@ pub struct Transport {
     /// environment would configure; tests must not change either.
     #[cfg(test)]
     pub(crate) test_proxy: Option<std::net::SocketAddr>,
+    /// Leaves out the one call that keeps a request to a loopback hub from
+    /// a proxy. Only for the test that shows what that call prevents.
+    #[cfg(test)]
+    pub(crate) without_the_loopback_rule: bool,
 }
 
 impl Default for Transport {
@@ -60,6 +64,8 @@ impl Default for Transport {
             use_proxy: true,
             #[cfg(test)]
             test_proxy: None,
+            #[cfg(test)]
+            without_the_loopback_rule: false,
         }
     }
 }
@@ -92,7 +98,11 @@ pub fn endpoint(hub_url: &str, allow_http: bool) -> Result<reqwest::Url, PushErr
 /// address in `127.0.0.0/8`, `::1`, or an IPv4-mapped IPv6 address of a
 /// loopback IPv4 address (`::ffff:127.0.0.1`). One trailing dot, the root
 /// of a fully qualified name, is ignored. Decides both the URL policy and
-/// whether a proxy may be used.
+/// whether a proxy may be used. An address literal cannot lead anywhere
+/// else; the name `localhost` is pinned to the loopback addresses by the
+/// client ([`loopback_pin`]). No other name is loopback: not
+/// `foo.localhost`, not `localhost.evil.example`, and not a name that only
+/// looks like it (an internationalized one arrives here as `xn--…`).
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     // The parsed host, never a prefix of the URL text: `127.0.0.1.evil.example`
     // and `localhost.evil.example` are domain names. An IPv6 host comes in
@@ -109,6 +119,28 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
         }
         Err(_) => host.eq_ignore_ascii_case("localhost"),
     }
+}
+
+/// The addresses a loopback host that is a name (`localhost`, with or
+/// without the trailing dot) is connected to: `127.0.0.1` and `::1`, with
+/// port 0 for "the URL's port". `None` for an address literal, which no
+/// resolver ever sees, and for a host that is not loopback.
+///
+/// [`is_loopback_host`] lets a request to such a name carry the token over
+/// plain `http://` and past every proxy, on the grounds that it stays on
+/// this machine. Where a name leads is the resolver's decision, though (a
+/// hosts file, a DNS answer), so the client does not ask it: the name is
+/// pinned to these addresses when the client is built.
+pub(crate) fn loopback_pin(host: &str) -> Option<[std::net::SocketAddr; 2]> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    if !is_loopback_host(host) || !bare.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    Some([
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+    ])
 }
 
 pub struct HubClient {
@@ -162,8 +194,17 @@ impl HubClient {
         // system or in the environment is somewhere else. `no_proxy()`
         // drops every proxy set so far and the automatic ones.
         let use_proxy = transport.use_proxy && !endpoint.host_str().is_some_and(is_loopback_host);
+        #[cfg(test)]
+        let use_proxy = use_proxy || transport.without_the_loopback_rule;
         if !use_proxy {
             builder = builder.no_proxy();
+        }
+        // A loopback hub that is named, not numbered, is connected to at
+        // the loopback addresses themselves, whatever a resolver would say.
+        if let Some(host) = endpoint.host_str() {
+            if let Some(pin) = loopback_pin(host) {
+                builder = builder.resolve_to_addrs(host, &pin);
+            }
         }
         let http = builder.build().map_err(|_| PushError::Config)?;
         Ok(Self {
@@ -248,6 +289,7 @@ impl Transport {
             timeout: Duration::from_secs(5),
             use_proxy: false,
             test_proxy: None,
+            without_the_loopback_rule: false,
         }
     }
 }
@@ -569,6 +611,109 @@ mod tests {
         let client = HubClient::with_transport(&hub.url, TOKEN, false, transport).unwrap();
         assert!(client.push(&request()).await.is_ok());
         assert!(proxy.requests().is_empty());
+
+        // The control: the same proxy, the same hub, the same settings, and
+        // only the `no_proxy()` call left out. Now the stand-in proxy gets
+        // the request, token and all, and the hub gets nothing. So the
+        // empty list above is the call's doing, not a proxy that was never
+        // in the way.
+        let before = hub.requests().len();
+        let transport = Transport {
+            use_proxy: true,
+            test_proxy: Some(proxy_addr),
+            without_the_loopback_rule: true,
+            ..Transport::for_test()
+        };
+        let client = HubClient::with_transport(&hub.url, TOKEN, false, transport).unwrap();
+        assert!(client.push(&request()).await.is_ok(), "the proxy answers");
+        let through_proxy = proxy.requests();
+        assert_eq!(through_proxy.len(), 1, "the proxy received the request");
+        assert!(
+            through_proxy[0].path.ends_with("/api/sync/push"),
+            "the push request itself"
+        );
+        assert_eq!(
+            through_proxy[0].header("authorization"),
+            Some(format!("Bearer {TOKEN}").as_str()),
+            "with the token: this is what the rule prevents"
+        );
+        assert_eq!(hub.requests().len(), before, "and the hub saw nothing");
+    }
+
+    /// What the URL parser makes of a host is what the policy, the proxy
+    /// rule and the connection see. Nothing here is resolved or connected
+    /// to.
+    #[test]
+    fn odd_spellings_of_a_host_through_the_url_parser() {
+        // (URL, the parsed host, loopback?)
+        let cases: [(&str, &str, bool); 16] = [
+            ("http://127.1", "127.0.0.1", true),
+            ("http://0x7f.0.0.1", "127.0.0.1", true),
+            ("http://0x7f.1", "127.0.0.1", true),
+            ("http://2130706433", "127.0.0.1", true),
+            ("http://017700000001", "127.0.0.1", true),
+            ("http://127.0.0.1.", "127.0.0.1", true),
+            ("http://\u{ff11}\u{ff12}\u{ff17}.0.0.1", "127.0.0.1", true),
+            ("http://LOCALHOST", "localhost", true),
+            ("http://localhost.", "localhost.", true),
+            // Fullwidth letters: IDNA maps them to ASCII.
+            (
+                "http://\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}",
+                "localhost",
+                true,
+            ),
+            ("http://[::1]", "[::1]", true),
+            ("http://[::ffff:7f00:1]", "[::ffff:7f00:1]", true),
+            ("http://[0:0:0:0:0:ffff:127.0.0.1]", "[::ffff:7f00:1]", true),
+            ("http://foo.localhost", "foo.localhost", false),
+            (
+                "http://localhost.evil.example",
+                "localhost.evil.example",
+                false,
+            ),
+            // Cyrillic `о` and `с`: another name, kept as punycode.
+            ("http://l\u{43e}\u{441}alhost", "xn--lalhost-9ig1a", false),
+        ];
+        for (url, host, loopback) in cases {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            let parsed_host = parsed.host_str().unwrap();
+            assert_eq!(parsed_host, host, "{url}");
+            assert_eq!(is_loopback_host(parsed_host), loopback, "{url}");
+            assert_eq!(endpoint(url, false).is_ok(), loopback, "{url}: plain http");
+            // A loopback host is either an address literal, which no
+            // resolver sees, or a name that is pinned to this machine.
+            let literal = parsed_host
+                .trim_matches(|c| c == '[' || c == ']')
+                .parse::<IpAddr>()
+                .is_ok();
+            assert_eq!(
+                loopback_pin(parsed_host).is_some(),
+                loopback && !literal,
+                "{url}: {parsed_host}"
+            );
+        }
+        for (name, pinned) in [
+            ("localhost", true),
+            ("localhost.", true),
+            ("LocalHost", true),
+        ] {
+            let pin = loopback_pin(name);
+            assert_eq!(pin.is_some(), pinned, "{name}");
+            for addr in pin.unwrap() {
+                assert!(addr.ip().is_loopback(), "{name}: {addr}");
+                assert_eq!(addr.port(), 0, "the port is the URL's");
+            }
+        }
+        for other in [
+            "hub.example",
+            "127.0.0.1",
+            "[::1]",
+            "0.0.0.0",
+            "localhost..",
+            "",
+        ] {
+            assert!(loopback_pin(other).is_none(), "{other}");
+        }
     }
 
     /// The guard in `push_body`: a unit test cannot send to another host

@@ -481,10 +481,20 @@ struct Pusher<'a> {
     sent_any: bool,
     /// Set when the push must stop: the result to report.
     stopped: Option<&'static str>,
-    /// Ids named in the `supersedes` of an upsert that did not get through
-    /// in this push (rejected, unanswered, or dropped before sending).
-    /// Their own entries are no longer deferred to that upsert: a survivor
-    /// the hub never takes must not keep them at the hub for good.
+    /// Ids whose own entries are no longer deferred to the survivor that
+    /// lists them. Two things put an id here: the survivor's upsert was
+    /// sent in this push and came back `rejected` or went unanswered
+    /// ([`Pusher::reject`], [`Pusher::unanswered`]), or the survivor's
+    /// entry could not be resolved locally ([`Pusher::skip`]). A survivor
+    /// the hub never takes, or one that can never be sent, must not keep
+    /// them at the hub for good.
+    ///
+    /// A survivor that was merely not sent (dropped by the last look, or
+    /// discarded because it did not fit and changed meanwhile) is not one
+    /// of them: its row is still pending with a newer `seq`, and a later
+    /// push sends its upsert, which removes the listed ids in one step.
+    /// Withdrawing them first would leave the hub with neither the old nor
+    /// the new text until then.
     let_down: std::collections::HashSet<String>,
     batch: Vec<Queued>,
     /// Size of the request body the batch makes.
@@ -554,9 +564,10 @@ impl<'a> Pusher<'a> {
         self.flush()?;
 
         // A second look at the deferred rows, once: a successor settled in
-        // this push may have freed them, and one that did not get through
-        // leaves them to send an item of their own. Without either nothing
-        // can have changed for them.
+        // this push may have freed them, and one whose upsert the hub did
+        // not take, or that could not be resolved, leaves them to send an
+        // item of their own (`let_down`). Without either nothing can have
+        // changed for them.
         if self.stopped.is_some() || (!self.settled_any && self.let_down.is_empty()) {
             self.report.deferred = deferred.len();
             return Ok(());
@@ -595,7 +606,17 @@ impl<'a> Pusher<'a> {
     /// the push, nor stay at the head of the queue. If moving it fails too,
     /// the database is at fault and that error ends the push. The error is
     /// not logged: its text can quote what is stored.
+    ///
+    /// Such an entry sends no upsert, now or perhaps ever, so the ids its
+    /// row lists must not go on waiting for one: whatever can be read of
+    /// the list is let down ([`Pusher::let_down`]), and a listed id the hub
+    /// holds sends a `withdraw` of its own in this push's second look.
     fn skip(&mut self, pending: &Pending) -> ReinResult<()> {
+        self.let_down.extend(pending.supersedes.iter().cloned());
+        self.let_down.extend(outbox::listed_as_far_as_readable(
+            self.store.conn(),
+            &pending.memory_id,
+        ));
         outbox::reseq(self.store, pending)?;
         self.report.errors += 1;
         tracing::warn!("hub push skipped an entry it could not resolve");
@@ -658,7 +679,6 @@ impl<'a> Pusher<'a> {
                 let unchanged = outbox::pending_entry(self.store, &pending.memory_id)?
                     .is_some_and(|now| now.seq == pending.seq);
                 if self.stopped.is_some() || !unchanged {
-                    self.let_down_by(&resolution);
                     return Ok(None);
                 }
                 // The request being filled is empty now: this ends.
@@ -771,14 +791,13 @@ impl<'a> Pusher<'a> {
                 return Err(error);
             }
         };
-        let (batch, dropped): (Vec<_>, Vec<_>) = batch
+        // What the last look dropped lets nothing down: see `let_down`.
+        let batch: Vec<Queued> = batch
             .into_iter()
             .zip(current)
-            .partition(|(_, current)| *current);
-        for (queued, _) in &dropped {
-            self.let_down_by(&queued.resolution);
-        }
-        let batch: Vec<Queued> = batch.into_iter().map(|(queued, _)| queued).collect();
+            .filter(|(_, current)| *current)
+            .map(|(queued, _)| queued)
+            .collect();
         if batch.is_empty() {
             return Ok(());
         }
@@ -800,7 +819,6 @@ impl<'a> Pusher<'a> {
                     // not go out again once it may no longer be sent.
                     // `hub_sent` keeps saying the hub may hold it.
                     if !self.last_look(std::slice::from_ref(*queued), true)?[0] {
-                        self.let_down_by(&queued.resolution);
                         continue;
                     }
                     let one = std::slice::from_ref(queued);
@@ -848,7 +866,8 @@ impl<'a> Pusher<'a> {
         self.stopped = Some(result);
     }
 
-    /// Notes that an upsert did not get through ([`Pusher::let_down`]).
+    /// Notes that an upsert was sent and not taken by the hub
+    /// ([`Pusher::let_down`]).
     fn let_down_by(&mut self, resolution: &Resolution) {
         if let Resolution::Upsert { replaced, .. } = resolution {
             self.let_down.extend(replaced.iter().cloned());
@@ -1992,8 +2011,12 @@ mod tests {
         assert_eq!(last["supersedes"], json!([]));
     }
 
+    /// A survivor that is dropped before it is sent (here: edited while the
+    /// request before its own is in flight) stays pending with a newer
+    /// `seq`. The id it replaces keeps waiting for it: withdrawing it now
+    /// would leave the hub with neither the old nor the new text.
     #[test]
-    fn a_replaced_id_whose_successor_was_dropped_before_sending_sends_its_own_withdraw() {
+    fn a_replaced_id_whose_successor_was_dropped_before_sending_keeps_waiting_for_it() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("memories.db");
         let target = Arc::new(Mutex::new(String::new()));
@@ -2012,6 +2035,7 @@ mod tests {
         let store = file_store(&dir, &stub.url);
         let old = ltm(&store, "old");
         assert_eq!(push(&store).upserted, 1);
+        let old_hash = sent(&store, &old).unwrap();
         let extra = ltm(&store, "extra");
         // Too large to share a request with `extra`.
         let new = stm(&store, &"n".repeat(520 * 1024));
@@ -2020,15 +2044,101 @@ mod tests {
         *target.lock().unwrap() = new.clone();
 
         let report = push(&store);
-        assert_eq!((report.upserted, report.withdrawn), (1, 1));
-        assert_eq!(report.deferred, 0);
-        let withdrawals: Vec<Value> = all_items(&stub)
-            .into_iter()
-            .filter(|item| item["op"] == "withdraw")
-            .collect();
-        assert_eq!(withdrawals.len(), 1);
-        assert_eq!(withdrawals[0]["origin_id"], old.as_str());
-        assert_eq!(outbox_ids(&store), [new]);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.withdrawn), (1, 0));
+        assert_eq!(report.deferred, 1, "the replaced id still waits");
+        assert!(
+            all_items(&stub).iter().all(|item| item["op"] != "withdraw"),
+            "no withdraw while the survivor is pending"
+        );
+        assert!(all_items(&stub)
+            .iter()
+            .all(|item| item["origin_id"] != new.as_str()));
+        assert_eq!(
+            sent(&store, &old),
+            Some(old_hash),
+            "still held, as before the survivor's draw"
+        );
+        assert_eq!(outbox_ids(&store), [old.clone(), new.clone()]);
+        let waiting = outbox::pending_entry(&store, &old).unwrap().unwrap();
+        assert!(matches!(
+            outbox::resolve(&store, &waiting, false).unwrap(),
+            Resolution::Defer
+        ));
+
+        // The next push sends the survivor, which takes the old id out.
+        let next = push(&store);
+        assert_eq!(next.result, "ok");
+        assert_eq!((next.upserted, next.withdrawn, next.deferred), (1, 0, 0));
+        let last = all_items(&stub).pop().unwrap();
+        assert_eq!(last["origin_id"], new.as_str());
+        assert_eq!(last["content"], "the survivor, edited");
+        assert_eq!(last["supersedes"], json!([old]));
+        assert!(all_items(&stub).iter().all(|item| item["op"] != "withdraw"));
+        assert_eq!(sent(&store, &old).as_deref(), Some(""), "a tombstone");
+        assert!(held(&store, &new));
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// The same for a survivor the last look takes out of its request, and
+    /// for one dropped before its single resend: neither lets the id it
+    /// replaces down.
+    #[test]
+    fn a_survivor_dropped_by_the_last_look_lets_nothing_down() {
+        for refuse_batches in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("memories.db");
+            let target = Arc::new(Mutex::new(String::new()));
+            let target_in_stub = Arc::clone(&target);
+            let stub = StubServer::start_with(move |req| {
+                if refuse_batches && items(req).len() > 1 {
+                    // Edited after the refused request, before the resend.
+                    let id = target_in_stub.lock().unwrap().clone();
+                    let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+                    set_content(&other, &id, "the survivor, edited");
+                    return (413, String::new());
+                }
+                accept(req)
+            });
+            let store = file_store(&dir, &stub.url);
+            let old = ltm(&store, "old");
+            assert_eq!(push(&store).upserted, 1);
+            let new = stm(&store, "new");
+            store.mark_superseded(&old, &new).unwrap();
+            let extra = ltm(&store, "extra");
+            *target.lock().unwrap() = new.clone();
+
+            with_pusher(&store, |pusher| {
+                for p in outbox::pending(&store, 10_000).unwrap() {
+                    pusher.look(p, true).unwrap();
+                }
+                assert_eq!(pusher.batch.len(), 2, "the survivor and one more");
+                if !refuse_batches {
+                    set_content(&store, &new, "the survivor, edited");
+                }
+                pusher.flush().unwrap();
+                assert!(
+                    pusher.let_down.is_empty(),
+                    "refused batch: {refuse_batches}"
+                );
+            });
+            assert!(held(&store, &extra));
+            assert!(outbox_ids(&store).contains(&new));
+            assert!(all_items(&stub).iter().all(|item| item["op"] != "withdraw"));
+            let report = push(&store);
+            // The survivor goes first and names the old id. After a refused
+            // request the old id is `?` (the request that named it was on
+            // the wire), so it also sends a withdraw of its own once the
+            // survivor is acknowledged.
+            let own_withdraw = usize::from(refuse_batches);
+            assert_eq!((report.upserted, report.withdrawn), (1, own_withdraw));
+            let sent_now: Vec<Value> = all_items(&stub).into_iter().rev().take(2).collect();
+            let upsert = &sent_now[own_withdraw];
+            assert_eq!(upsert["origin_id"], new.as_str());
+            assert_eq!(upsert["supersedes"], json!([old]));
+            assert_eq!(sent(&store, &old).as_deref(), Some(""));
+            assert!(outbox_ids(&store).is_empty());
+        }
     }
 
     // ── checks before anything is sent ──────────────────────────────────
@@ -2569,6 +2679,229 @@ mod tests {
         let before = synced_commits();
         push(&store);
         assert_eq!(synced_commits(), before);
+    }
+
+    /// The order: the marks are committed, that commit is synced and the
+    /// connection is back at its earlier `synchronous` setting, and only
+    /// then does the request leave. The stub is the hub's side of that
+    /// order: when a request arrives, another connection to the database
+    /// file must already see `?` for every id the request can change, and
+    /// exactly one sync per request so far must be complete.
+    #[test]
+    fn the_marks_are_committed_and_synced_before_each_request_arrives() {
+        const NORMAL: i64 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memories.db");
+        let syncs: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let syncs_in_stub = Arc::clone(&syncs);
+        // Per request: the syncs complete on arrival, and `hub_sent` as
+        // another connection reads it for each id the request touches.
+        type Seen = Vec<(Vec<i64>, Vec<(String, Option<String>)>)>;
+        let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_in_stub = Arc::clone(&seen);
+        let stub = StubServer::start_with(move |req| {
+            let other = SqliteStore::new(&db, "test-model", 3072).unwrap();
+            let mut touched = Vec::new();
+            for item in items(req) {
+                let mut ids = vec![item["origin_id"].as_str().unwrap().to_string()];
+                for replaced in item["supersedes"].as_array().into_iter().flatten() {
+                    ids.push(replaced.as_str().unwrap().to_string());
+                }
+                for id in ids {
+                    let state = sent(&other, &id);
+                    touched.push((id, state));
+                }
+            }
+            let complete = syncs_in_stub.lock().unwrap().clone();
+            seen_in_stub.lock().unwrap().push((complete, touched));
+            accept(req)
+        });
+        let store = file_store(&dir, &stub.url);
+        let edited = ltm(&store, "held, then edited");
+        let old = ltm(&store, "held, then replaced");
+        assert_eq!(push(&store).upserted, 2);
+        seen.lock().unwrap().clear();
+        set_content(&store, &edited, "edited");
+        let new = stm(&store, "replaces a held memory");
+        store.mark_superseded(&old, &new).unwrap();
+        // Two more, too large to share a request with anything.
+        let big = [
+            ltm(&store, &"f".repeat(300 * 1024)),
+            ltm(&store, &"s".repeat(300 * 1024)),
+        ];
+        let synchronous = || -> i64 {
+            store
+                .conn()
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(synchronous(), NORMAL, "what the store sets");
+
+        state::SYNC_LOG.with(|log| *log.borrow_mut() = Some(Arc::clone(&syncs)));
+        let report = push(&store);
+        state::SYNC_LOG.with(|log| *log.borrow_mut() = None);
+        assert_eq!((report.result, report.upserted), ("ok", 4));
+        assert_eq!(synchronous(), NORMAL);
+
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.len() >= 2, "several requests: {}", seen.len());
+        let mut touched_ids = Vec::new();
+        for (n, (complete, touched)) in seen.iter().enumerate() {
+            assert_eq!(
+                complete.len(),
+                n + 1,
+                "request {n}: one sync per request, complete before it arrives"
+            );
+            assert!(
+                complete.iter().all(|setting| *setting == NORMAL),
+                "request {n}: the connection was back at its earlier setting: {complete:?}"
+            );
+            assert!(!touched.is_empty());
+            for (id, state) in touched {
+                assert_eq!(
+                    state.as_deref(),
+                    Some(outbox::MAYBE_HASH),
+                    "request {n}: the mark is visible to another connection"
+                );
+                touched_ids.push(id.clone());
+            }
+        }
+        for id in [&edited, &old, &new, &big[0], &big[1]] {
+            assert!(touched_ids.contains(id), "every id was checked");
+        }
+        assert_eq!(
+            syncs.lock().unwrap().len(),
+            seen.len(),
+            "none after the last"
+        );
+    }
+
+    /// The `keep` rule of the last look. Two queued items touch one id, and
+    /// the one whose draw wrote that id's mark is dropped while the other
+    /// is sent: the mark must stay, because the request that leaves can
+    /// change the hub's copy of that id. The stub answers nothing, so the
+    /// mark is still there to be seen afterwards.
+    #[test]
+    fn a_mark_shared_with_an_item_that_is_sent_stays_when_its_own_item_is_dropped() {
+        for two_survivors in [false, true] {
+            let silent = Arc::new(Mutex::new(false));
+            let silent_in_stub = Arc::clone(&silent);
+            let stub = StubServer::start_with(move |req| {
+                if *silent_in_stub.lock().unwrap() {
+                    (200, r#"{"protocol":1,"results":[]}"#.to_string())
+                } else {
+                    accept(req)
+                }
+            });
+            let store = hub_store(&stub.url);
+            let old = ltm(&store, "old");
+            assert_eq!(push(&store).upserted, 1);
+            let old_hash = sent(&store, &old).unwrap();
+            let first = stm(&store, "the survivor that is dropped");
+            store.mark_superseded(&old, &first).unwrap();
+            // The other item that touches `old`: a second survivor that
+            // lists it too, or `old`'s own withdraw.
+            let other = if two_survivors {
+                let second = stm(&store, "another survivor of the same memory");
+                outbox::note_superseded(store.conn(), &old, &second);
+                second
+            } else {
+                old.clone()
+            };
+            *silent.lock().unwrap() = true;
+            let entry = |id: &str| outbox::pending_entry(&store, id).unwrap().unwrap();
+
+            with_pusher(&store, |pusher| {
+                // The dropped item is resolved first: its draw is the one
+                // that changes `old` from its hash to `?`.
+                assert!(pusher.look(entry(&first), true).unwrap().is_none());
+                assert_eq!(
+                    pusher.batch[0].marks,
+                    [
+                        Mark {
+                            memory_id: first.clone(),
+                            previous: None
+                        },
+                        Mark {
+                            memory_id: old.clone(),
+                            previous: Some(old_hash.clone())
+                        },
+                    ]
+                );
+                assert!(pusher.look(entry(&other), false).unwrap().is_none());
+                assert_eq!(pusher.batch.len(), 2);
+                assert!(
+                    pusher.batch[1].marks.iter().all(|m| m.memory_id != old),
+                    "the second draw found `old` marked already"
+                );
+                assert!(pusher.batch[1].touches().any(|id| id == old));
+
+                set_content(&store, &first, "edited: its item is dropped");
+                pusher.flush().unwrap();
+            });
+
+            let went_out = items(stub.requests().last().unwrap());
+            assert_eq!(went_out.len(), 1, "two survivors: {two_survivors}");
+            assert_eq!(went_out[0]["origin_id"], other.as_str());
+            assert_eq!(sent(&store, &first), None, "its own mark is taken back");
+            assert_eq!(
+                sent(&store, &old).as_deref(),
+                Some(outbox::MAYBE_HASH),
+                "two survivors: {two_survivors}: the request that left can remove it"
+            );
+        }
+    }
+
+    /// The other place a push gives up with items queued: the walk itself
+    /// fails (here: an entry that cannot be resolved cannot be moved to the
+    /// tail either). `run` takes the marks of what was queued back.
+    #[test]
+    fn a_walk_that_fails_with_items_queued_puts_their_marks_back() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let before = queued_over_every_state(&store);
+        let broken = ltm(&store, "its entry is damaged");
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = 'not json' WHERE memory_id = ?1",
+                rusqlite::params![broken],
+            )
+            .unwrap();
+        assert_eq!(outbox_ids(&store).last(), Some(&broken), "met last");
+        store
+            .conn()
+            .execute_batch(&format!(
+                "CREATE TRIGGER test_refuse_reseq BEFORE UPDATE OF seq ON hub_outbox
+                 WHEN old.memory_id = '{broken}'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            ))
+            .unwrap();
+        let requests = stub.requests().len();
+
+        // Seen from inside: items are queued and marked when the walk fails.
+        with_pusher(&store, |pusher| {
+            assert!(pusher.walk(PAGE_SIZE).is_err());
+            assert_eq!(pusher.batch.len(), 4, "queued when the walk failed");
+            for (id, _) in &before {
+                assert!(maybe(&store, id), "drawn: the hub may hold it");
+            }
+            let unsent = std::mem::take(&mut pusher.batch);
+            pusher.abandon(&unsent).unwrap();
+        });
+        for (id, state) in &before {
+            assert_eq!(&sent(&store, id), state, "as before the draw");
+        }
+
+        // And the push as a whole.
+        let failed = run_push_with(&store, &config(), PushOptions::default(), settings());
+        assert!(failed.is_err());
+        assert_eq!(stub.requests().len(), requests, "nothing was sent");
+        for (id, state) in &before {
+            assert_eq!(&sent(&store, id), state, "as before the draw");
+        }
+        assert_eq!(sent(&store, &broken), None);
+        assert_eq!(last_result(&store).as_deref(), Some("error"));
     }
 
     /// Ids in every state `hub_sent` can be in before a draw, each with an
@@ -3624,6 +3957,55 @@ mod tests {
                 (report.result, report.withdrawn, report.errors),
                 ("ok", 1, 0)
             );
+        }
+    }
+
+    /// A survivor whose entry cannot be resolved will not send the upsert
+    /// the ids it lists wait for. Whatever can be read of its list is let
+    /// down, so a held id among them is withdrawn by an item of its own.
+    #[test]
+    fn a_replaced_id_whose_successor_cannot_be_resolved_is_withdrawn_by_its_own_item() {
+        for damage in ["[\"{old}\", 1]", "[1, \"{old}\", {\"a\": 2}, \"{old}\"]"] {
+            let stub = accepting_stub();
+            let store = hub_store(&stub.url);
+            let (old, new, extra) = superseded_setup(&store);
+            let list = damage.replace("{old}", &old);
+            store
+                .conn()
+                .execute(
+                    "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                    rusqlite::params![new, list],
+                )
+                .unwrap();
+            let head = outbox::pending_entry(&store, &old).unwrap().unwrap();
+            assert!(
+                matches!(
+                    outbox::resolve(&store, &head, false).unwrap(),
+                    Resolution::Defer
+                ),
+                "{list}: the damaged list still defers the id it names"
+            );
+            let seq_before = seq_of(&store, &new).unwrap();
+
+            let report = push(&store);
+            assert_eq!(report.result, "partial", "{list}");
+            assert_eq!(
+                (report.upserted, report.withdrawn, report.errors),
+                (1, 1, 1),
+                "{list}"
+            );
+            assert_eq!((report.deferred, report.remaining), (0, 1), "{list}");
+            let withdrawals: Vec<Value> = all_items(&stub)
+                .into_iter()
+                .filter(|item| item["op"] == "withdraw")
+                .collect();
+            assert_eq!(withdrawals.len(), 1, "{list}");
+            assert_eq!(withdrawals[0]["origin_id"], old.as_str());
+            assert_eq!(sent(&store, &old).as_deref(), Some(""), "taken out");
+            assert!(held(&store, &extra));
+            assert_eq!(outbox_ids(&store), [new.clone()], "still pending");
+            assert!(seq_of(&store, &new).unwrap() > seq_before, "at the tail");
+            assert_eq!(sent(&store, &new), None, "never sent");
         }
     }
 
