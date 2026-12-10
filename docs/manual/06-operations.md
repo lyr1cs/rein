@@ -563,6 +563,23 @@ rein hub status
 rein hub push
 ```
 
+**Before you enable.**
+
+- The wire protocol is provisional, and rein does not yet ship the receiving
+  side. Enabling is only useful against a hub built from the matching version.
+- No command deletes this device's data from a hub. `rein hub disable` and
+  `rein hub enable --reset` both leave at the hub what was uploaded.
+- A hub that is not on this machine is reached through the system's or the
+  environment's proxy when one is configured. With `--allow-http` to such a
+  hub, that proxy sees the token and the memory text.
+- A scheduled `rein gc` uploads on every run by default (up to 500 items);
+  `--no-push-after-gc` turns that off.
+- The hub URL is stored in the database file, so it travels with every copy
+  of that file.
+- `rein hub enable --hub <url> --reset` is the remedy when the device's record
+  of what the hub holds is wrong: it drops the record and uploads everything
+  again (see `--reset` below for what the hub is then not told).
+
 - `rein hub enable --hub <url> [--allow-http] [--no-push-after-gc] [--moved | --reset]`
   switches it on for the current database, records the settings in the
   database (not in `config.toml`), marks what has to be looked at (see
@@ -590,19 +607,32 @@ rein hub push
   A push that is already running is not stopped: it finishes.
 - `rein hub status [--json]` shows the switch, the hub's host name, whether the
   token is set, how many items are pending, how many memories the hub holds or
-  may hold (`held`), how many were withdrawn, and the time and result of the
-  last push. It never prints the token or the rest of the URL.
+  may hold (`held`), `tombstones`, and the time and result of the last push.
+  `tombstones` counts the ids the device has on record as taken out of the
+  hub again: the hub acknowledged their withdrawal, or the upload of a
+  successor that named them. The record is kept while the memory still
+  exists locally (so that it is uploaded again if it becomes live again, and
+  forgotten at the hub if you forget it), or while a forget for it is
+  waiting. After the memory is deleted the record stays until a push has
+  dealt with that memory's queue entry (for a memory deleted while hub sync
+  was disabled, a push after the next `rein hub enable`). `rein hub enable
+  --reset` removes all of them. It never prints
+  the token or the rest of the URL.
 - `rein hub push [--dry-run] [--limit N]` sends what is pending and prints a
   report. See "Push results" below for the results and the exit code.
 
 Unless you pass `--no-push-after-gc`, every `rein gc` run from the command line
-is followed by a push of at most 500 items. A push that fails there does not
-change what `rein gc` reports or its exit code, and whatever was not sent stays
+is followed by a push of at most 500 items, and the output of that `rein gc`
+gains the push's result word: a line `Hub push: <result>` in its text, and
+the field `hub_push` in the JSON form of its result. A push that fails there does not change anything
+else `rein gc` reports, nor its exit code, and whatever was not sent stays
 pending. It logs one warning, `hub push after gc did not complete`, with the
 result word; when the hub or the network stopped the push there is a second
 warning from the push itself, `hub push stopped`, with the same word. A request
 the hub refused and that is resent item by item, an entry skipped because
-it could not be read locally, and a revision counter that had to be repaired
+it could not be read locally, a queue entry whose list of replaced memories
+could not be read (`hub outbox entry held an unreadable supersedes list; read
+as empty and reset`), and a revision counter that had to be repaired
 each log a warning of their own. A repair that could not mark what the hub
 holds for another upload logs one more, `hub rev counter was repaired, but
 what the hub holds could not be marked for another upload`, and that line
@@ -633,15 +663,23 @@ The same test decides where plain `http://` is accepted without
 
 **What is uploaded.** A memory is eligible for upload when it is live (not
 superseded, not deprecated) and at least one of these holds: it is long-term;
-the hub holds it or may hold it; it replaces other memories (its successor
-role was recorded when it superseded, merged or outlived them). An eligible
-memory is sent when the hub does not hold exactly its current content, or when
-it replaces a memory the hub holds or may hold. For each memory sent: the memory
+the device has a record of it at the hub (the hub holds it, may hold it, or
+held it until the device withdrew it); it replaces other memories (its
+successor role was recorded when it superseded, merged or outlived them). So
+a memory that was at the hub once, was taken out because it stopped being
+live, and is live again goes back, whatever its layer: a memory whose
+successor you deleted or forgot, or a deprecated memory made active again.
+This rests on the device's record of that memory, which `rein hub enable
+--reset` drops.
+An eligible memory is sent when the hub does not hold exactly its current
+content (a memory that was withdrawn is always sent), or when it replaces a
+memory the hub holds or may hold. For each memory sent: the memory
 text, topic, summary, keywords, importance, layer, source, and created/updated
 times; and for each contributor its agent label, its project identifier
 (derived from a git remote or a directory name), and its first-seen and
-last-seen times. Short-term memories that replace nothing and that the hub
-never held, vectors and the internal `agent:` keywords are not uploaded. When
+last-seen times. Short-term memories that replace nothing and of which the
+device has no record at the hub, vectors and the internal `agent:` keywords
+are not uploaded. When
 you delete a memory the hub holds or may hold, the next push withdraws it
 there, with one exception: a deleted memory that a live memory replaces (the
 sources of a consolidation, or a memory you deleted whose predecessor became
@@ -703,9 +741,11 @@ withdrawal is also taken out when, at that moment, a live memory names the
 withdrawn one as replaced: the old memory then waits for that successor's
 upload instead (see "A replaced memory and its successor"). A forget is never
 taken out for that reason. What
-remains is a request that is already on the wire: a forget or delete committed
-after that check does not stop that request. The hub then receives the upload,
-and the forget or withdrawal with the next push. One more case: after `rein
+remains is the time from the end of that check until the request has been
+sent: the request is put together and the connection to the hub is made after
+the check, and a forget or delete committed in that time, not only one made
+while the request is already on the wire, does not stop that request. The hub
+then receives the upload, and the forget or withdrawal with the next push. One more case: after `rein
 hub disable`, a push that is still running notices deletions but not edits, so
 it can still send a memory with the text it had just before such an edit.
 
@@ -719,12 +759,19 @@ or not reached before the push stopped or hit its item limit.
 
 A damaged queue entry of the successor: its list of replaced memories is read
 item by item, so a list that also holds things that are not memory ids is read
-for the ids it holds, and the upload goes on as usual. A value that is no list
-at all names nothing: the entry is skipped and counted in `errors`, the
-successor is not uploaded, and the old memory does not wait for it but is
-withdrawn by an item of its own. Only a list that the database can read and
-the push cannot (one that also holds a number out of range, for example) both
-keeps the old memory waiting and is counted in `errors`.
+for the ids it holds, and the upload goes on as usual. A value that cannot be
+read as a list (it is not text, not valid text, not a list, or a list the
+reader refuses as a whole, such as one holding a number out of range) is read
+as an empty list, everywhere: it is not an error and is not counted in
+`errors`, the push writes an empty list in its place and logs one warning,
+and the successor is handled like any memory that replaces nothing. A
+long-term successor is uploaded; a short-term one of which the device has no
+record at the hub is not. The old memory does not wait for it and is
+withdrawn by an item of its own. What still both keeps the old memory waiting
+and is counted in `errors` is a successor whose entry is intact and whose
+memory cannot be read from the database (a damaged row): it is skipped by
+every push, and the old memory waits until the row can be read or the
+successor stops being live.
 
 The reason is that the alternative is worse. Withdrawing the old memory while
 the new one has not been accepted would leave the hub with neither; an older
@@ -743,12 +790,23 @@ the old one. That happens in two ways. The successor's upload is settled:
 normally it is accepted, and the old memory is gone from the hub in the same
 step. Or the successor stops being live: a
 memory that is not live is never uploaded, so nothing waits for it. If you
-deleted or forgot the successor, the memory it had replaced is live again and
-stays at the hub in its own right. If the successor was deprecated or replaced
+deleted or forgot the successor, what happens to a memory it had replaced
+depends on what is left of that memory. When its row still exists and the
+successor was the live end of its chain, the memory is live again: it stays
+at the hub in its own right, or is uploaded again when the hub no longer
+holds it. The sources of a consolidation are gone, so nothing comes back, and
+those the hub holds are withdrawn. And when the deleted memory was in the
+middle of a chain, the memories before it are attached to the one after it
+and stay replaced. If the successor was deprecated or replaced
 in turn, the old memory is withdrawn by an item of its own, unless a newer
 live successor names it.
 In a chain of replacements the older memories wait for the live one at the
-end only. A memory you forgot never waits: its forget is sent at once.
+end only. A memory you forgot never waits: its forget is sent at once. The
+same holds for a queue entry that is marked as forgotten while its memory
+still exists and is not live (`rein forget` never leaves that behind; it
+deletes the memory in the same step): when the hub holds or may hold it, the
+hub is sent a withdrawal for it, not a forget, and that withdrawal is neither made to wait nor taken out of
+its request because a live memory names the old one.
 
 Which memories are named by a live successor is worked out at most once
 while a push walks the queue (the first time it matters) and once more when
@@ -759,7 +817,8 @@ still be left waiting by that push; it is picked up when the push looks at
 the waiting ones again, or by the next push. A memory that comes to be named
 after the push worked this out (it was replaced meanwhile) may already have a
 withdrawal prepared for it: the check before each request works out the named
-memories once more for every request that holds a withdrawal, and takes such
+memories once more for every request that holds a withdrawal it could take
+out (one whose queue entry is not marked as forgotten), and takes such
 a withdrawal out. A dry run sends nothing and has no such check; it can count
 a withdrawal that a real push would not send.
 
@@ -777,10 +836,15 @@ holds both versions.
 
 **Forgetting.** `rein forget` (and `rein_forget`, `DELETE /api/memories/{id}`)
 records the forget and deletes the memory in one database transaction, so a
-push running at the same moment sees both or neither. If an item for that
-memory is already on the wire at that moment (its upload, or the withdrawal of
-a memory that was no longer live), the hub receives that item first and the
-forget with the next push. Whenever the device has a record that the hub
+push running at the same moment sees both or neither. Once hub sync has been
+enabled on the database, a forget whose record cannot be written fails as a
+whole: the command reports the error, nothing is deleted, and you can run it
+again. (Deleting the memory without the record would tell the hub only to
+withdraw it.) On a database that never enabled hub sync there is no record to
+write and nothing of this can fail a forget. If an item for that
+memory has already passed the check before its request at that moment (its
+upload, or the withdrawal of a memory that was no longer live), the hub
+receives that item first and the forget with the next push. Whenever the device has a record that the hub
 holds, may hold or once held the memory, the forget is sent, and it is sent
 again by every push until the hub acknowledges it. Forgetting an id whose
 memory is already gone still reports "not found", and the hub is still told to
@@ -897,16 +961,31 @@ sources are gone and nothing records which memory replaced them, so a
 short-term result of such a consolidation is not uploaded until it becomes
 long-term.
 
-**A known limit.** A short-term memory is uploaded only because it replaces
-another one, and that role is recorded in its queue entry. If such a
-successor is deprecated, its entry is settled and the record of what it
-replaced goes with it; the memories it had replaced are withdrawn on their
-own. Should that successor later be made active again, it is live but not
-uploaded, and the hub holds no version of that fact, until the memory becomes
-long-term or `rein hub enable` is run again (which finds it when the memory it
-replaced was long-term and is still there). rein has no command that makes a
-deprecated memory active again; whether one of its internal rewrites can do
-so was not established.
+**Known limits.** A memory that the hub held and that is live again is
+uploaded again as long as the device still has its record of it (see "What is
+uploaded"; after `--reset` a withdrawn short-term memory has none). What is left are live short-term
+memories of which the device has no record at the hub and whose queue entry
+no longer says that they replace anything. The device then holds a live
+statement of a fact that was once at the hub, and the hub holds none:
+
+- A short-term successor that was deprecated before anything was sent for it.
+  Its entry is settled and the record of what it replaced goes with it; the
+  memories it had replaced are withdrawn on their own. Made active again, it
+  is live but not uploaded. (rein has no command that makes a deprecated
+  memory active again; whether one of its internal rewrites can do so was not
+  established.)
+- A short-term memory that was replaced before it was ever uploaded, by a
+  successor that was uploaded, then withdrawn (deprecated), then deleted or
+  forgotten. It is live again, but the deleted successor had nothing left to
+  hand on to it.
+- A short-term memory that replaces a withdrawn memory which had become live
+  again and had not been uploaded again yet.
+- A short-term successor whose list of replaced memories could not be read
+  (see "A replaced memory and its successor").
+
+Each lasts until the memory becomes long-term or `rein hub enable` is run
+again, which finds it when it is the live end of the chain of a replaced
+long-term memory that still exists.
 
 **If you never enable it.** Nothing is recorded for upload: the outbox stays
 empty, no key is listed and no file is created. Once `rein hub enable` has run,
