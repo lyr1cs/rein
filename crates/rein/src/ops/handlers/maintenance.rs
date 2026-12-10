@@ -228,6 +228,10 @@ pub struct GcOutput {
     /// `push_after_gc` on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hub_push: Option<String>,
+    /// On a hub, for a real run: what the vector backfill for derived
+    /// memories did (`hub::server::vectors`). Absent on any other database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_vectors: Option<String>,
 }
 
 impl GcOutput {
@@ -302,6 +306,9 @@ impl IntoCliText for GcOutput {
             if let Some(result) = &self.hub_push {
                 s.push_str(&format!("\nHub push: {result}"));
             }
+            if let Some(vectors) = &self.hub_vectors {
+                s.push_str(&format!("\nHub vectors: {vectors}"));
+            }
             s
         }
     }
@@ -333,8 +340,17 @@ impl OpsRuntime {
             // that does not complete is logged there and left for the next.
             let hub_push = crate::hub::admin::wants_push_after_gc(store, on_cli, dry_run)
                 .then(|| crate::hub::admin::push_after_gc(store, &config).to_string());
+            // On a hub the pipeline above does not run, and nothing else
+            // embeds what devices pushed since the last server start.
+            let hub_vectors = if dry_run {
+                None
+            } else {
+                crate::hub::server::vectors::backfill_after_gc(store, &config)
+                    .map(|report| crate::hub::server::vectors::render(&report))
+            };
             Ok(GcOutput {
                 hub_push,
+                hub_vectors,
                 decayed: outcome.decayed,
                 pruned: outcome.pruned,
                 concepts: outcome.concepts,

@@ -35,6 +35,7 @@ pub mod operate;
 pub mod origin;
 #[cfg(test)]
 mod scrub_tests;
+pub mod vectors;
 
 use crate::config::ReinConfig;
 use crate::hub::{outbox, state};

@@ -161,10 +161,26 @@ pub async fn warmup_with_embedder(
         "warmup complete"
     );
 
+    publish_hnsw_after_backfill(store, config, &report, should_rebuild_hnsw);
+
+    report
+}
+
+/// Brings HNSW in line with the vector table after
+/// [`backfill_missing_vec_rows`] returned `report`: rebuilt when rows were
+/// added or `rebuild_anyway` says so, left alone after a reindex (which
+/// rebuilt it), and left untouched but marked dirty when the model changed
+/// and the migration did not complete.
+pub(crate) fn publish_hnsw_after_backfill(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    report: &WarmupReport,
+    rebuild_anyway: bool,
+) {
     if report.vector_table_replaced {
         // The reindex path already rebuilt HNSW from the new vector table; a
         // second rebuild would only repeat that work. Tantivy was handled by
-        // the cold-start gate above and does not depend on the model.
+        // the warmup's cold-start gate and does not depend on the model.
     } else if report.model_changed {
         // Codex round-24 P1: the configured model differs and the migration
         // did NOT complete, so `vec_memories` still holds old-model vectors.
@@ -180,12 +196,10 @@ pub async fn warmup_with_embedder(
              untouched and marked dirty (run `rein warmup` with a working provider, or \
              `rein migrate --reindex`)"
         );
-    } else if should_rebuild_hnsw || report.rows_added() > 0 {
+    } else if rebuild_anyway || report.rows_added() > 0 {
         // One rebuild covers the cold-start gate and the rows added above.
         populate_hnsw(store, config);
     }
-
-    report
 }
 
 /// Write `embedding` as the vector row for `id`. When a row already exists
