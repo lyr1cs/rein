@@ -1403,29 +1403,53 @@ are one listener.
 | Next request head on an HTTP/1 connection that is kept alive | 100 seconds | The connection is closed. An idle HTTP/1 connection therefore lives 100 seconds at most. |
 | HTTP/2 connection from which nothing was received | a ping after 100 seconds, 30 seconds for its answer | Without the answer the connection is closed. A client that is still there answers pings by itself, so an idle HTTP/2 connection stays open for as long as the client keeps it. |
 | Request body (`/api/*` and `/mcp`) | 60 seconds, and 1 MiB unless `REIN_REST_MAX_BODY_BYTES` says otherwise | 408, or 413. `DELETE /api/session` reads no body. |
-| Connections open at a time | from the open-file limit, see below | Further clients wait in the listener's queue until a connection ends. |
+| Connections open at a time | from the open-file limit, see below | The next 128 clients wait in the listener's queue until a connection ends, and a warning says that the limit was reached; see below for a client beyond those. |
 
 A request whose head has arrived is not timed: a response may stream for as
 long as it takes, which the MCP event stream and `/api/recall_stream` rely on.
 
-**The connection limit.** The server takes the number of file descriptors the
-process may have open (the soft limit, `ulimit -n`; 256 by default for a
-process started by launchd on macOS, usually 1024 on Linux) and subtracts
-what the rest of the process needs: what is open when it starts to accept,
+**The connection limit.** A service is usually started with a soft open-file
+limit far below the hard one (256 for a process started by launchd on macOS,
+usually 1024 on Linux). When the HTTP server starts, it raises the soft limit
+of its process to the hard limit; on macOS, where the hard limit is usually
+"unlimited", to the kernel's number for one process (`kern.maxfilesperproc`)
+if that is lower. It never lowers the limit. If the system refuses, the limit
+stays what it was (a line at debug level says so). The processes rein starts
+afterwards (its memory worker, `ps`) start with the raised limit.
+
+The server then takes the number of file descriptors the process can have open
+(the soft limit, and on macOS no more than `kern.maxfilesperproc`) and
+subtracts what the rest of the process needs: what is open when it starts to accept,
 three per database connection that is not a request's own (at most 12 pooled
 ones and the 8 that look device tokens up), the 74 files of the full-text
 index that can be open at once while it is rebuilt, and two for the vector
 index. What is left is divided by four, because a connection is a socket
 and, while a request of it is handled, a database connection of three files:
-about 20 connections at a limit of 256, about 210 at 1024. It logs the number
-at start (`connections served at a time`). When the limit leaves nothing, it
+about 15,300 connections at a limit of 61440 (a usual `kern.maxfilesperproc`),
+about 980 at 4096; where the limit could not be raised, about 20 at 256 and
+about 210 at 1024. It logs the number at start (`connections served at a
+time`). When the limit leaves nothing, it
 serves one connection at a time and logs a warning with the numbers. An
 HTTP/2 connection with several requests in flight at once opens a database
 connection for each; the limit does not count those. Each open MCP event stream, each idle
 keep-alive connection and each idle HTTP/2 connection counts for as long as it
-is open. Raise the open-file limit of the service (`ulimit -n` in its start
-script, `LimitNOFILE=` in a systemd unit, `SoftResourceLimits` /
-`NumberOfFiles` in a launchd plist) to raise it.
+is open. What bounds it further is the hard open-file limit where that is
+a number (`ulimit -Hn` in the start script, `LimitNOFILE=` in a systemd unit,
+`HardResourceLimits` / `NumberOfFiles` in a launchd plist), and
+`kern.maxfilesperproc` on macOS where the hard limit is "unlimited", which
+is what launchd gives a service.
+
+When every connection is in use, the server accepts no further one until one
+ends. The system completes the connects of the clients that come meanwhile
+and keeps 128 of them in the listener's queue (fewer where the system's own
+bound is lower, `kern.ipc.somaxconn` on macOS, `net.core.somaxconn` on
+Linux); their requests are answered once a connection is free. A connect
+beyond that queue fails on macOS (measured on the loopback interface of
+macOS 27: 128 of 400 connects completed, the others were reset); on Linux,
+as it is configured by default, such a connect is left unanswered and the
+client tries again until there is room or it gives up. The server logs one
+warning per ten minutes with how often it found every connection in use and the limit
+(`every connection the server serves at a time is in use`), no addresses.
 
 When a connection cannot be accepted all the same (the process or the system
 is out of descriptors), the server waits before it asks again, 50

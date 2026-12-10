@@ -227,7 +227,13 @@ at `POST /api/sync/push`. See "Running A Hub" in
     connection off the serving threads, at most eight at once, and further
     pushes are answered 503 meanwhile;
   - the server has a bounded number of connections open at a time, taken from
-    the process's open-file limit, and further clients wait; a connection
+    the process's open-file limit after the server has raised the soft limit
+    to the hard one (on macOS to `kern.maxfilesperproc` at most). The first
+    128 further clients wait, connected, in the listener's queue (fewer
+    where the system's own bound is lower); a connect beyond that fails on
+    macOS (the connection is reset) and waits unanswered on Linux; the
+    server logs one warning per ten minutes with how often every connection
+    was in use; a connection
     that sends no complete request head within 30 seconds is closed, an idle
     HTTP/1 connection after 100 seconds, an HTTP/2 connection whose peer does
     not answer a ping within 30 seconds, and a body that does not arrive

@@ -194,50 +194,77 @@ pub async fn run_proxy(config: ReinConfig) -> anyhow::Result<()> {
         metrics: ProxyMetrics::new(),
     });
 
-    // Graceful shutdown: stop accept loop on Ctrl-C OR SIGTERM (Unix).
-    loop {
-        let accept = tokio::select! {
-            res = listener.accept() => res,
-            _ = crate::service::shutdown_signal() => {
-                tracing::info!("rein proxy: received shutdown signal, stopping accept loop");
-                eprintln!("rein proxy: shutting down gracefully");
-                crate::service::remove_pid("proxy");
-                break;
-            }
-        };
-
-        let (stream, addr) = match accept {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("proxy accept error: {e}");
-                continue;
-            }
-        };
-        tracing::debug!("proxy connection from {addr}");
-        let config = config.clone();
-        let client = upstream_client.clone();
-        let auth = auth_token.clone();
-        let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req| {
-                let config = config.clone();
-                let client = client.clone();
-                let auth = auth.clone();
-                let state = Arc::clone(&state);
-                async move { handle_request(req, config, client, auth.as_deref(), state).await }
-            });
-
-            if let Err(e) =
-                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service)
-                    .await
-            {
-                tracing::warn!("proxy connection error: {e}");
-            }
-        });
-    }
+    // The accept loop stops on Ctrl-C (and SIGTERM on Unix).
+    accept_proxy_connections(
+        &listener,
+        crate::service::shutdown_signal(),
+        config,
+        upstream_client,
+        auth_token,
+        state,
+    )
+    .await;
+    tracing::info!("rein proxy: received shutdown signal, stopping accept loop");
+    eprintln!("rein proxy: shutting down gracefully");
+    crate::service::remove_pid("proxy");
 
     Ok(())
+}
+
+/// The proxy does not bound its connections; this only counts.
+static PROXY_CONNECTIONS_ALL_IN_USE: crate::mcp::server::WindowCount =
+    crate::mcp::server::WindowCount::new();
+
+/// Accepts the proxy's connections from `listener` until `shutdown`
+/// completes and serves each on a task of its own. The number of
+/// connections is not bounded. After a connection could not be accepted
+/// the loop waits before it asks again, and the errors are counted into
+/// one WARN line per ten minutes ([`crate::mcp::server::accept_loop`]).
+async fn accept_proxy_connections<A>(
+    listener: &A,
+    shutdown: impl std::future::Future<Output = ()>,
+    config: ReinConfig,
+    upstream_client: reqwest::Client,
+    auth_token: Option<String>,
+    state: Arc<ProxyState>,
+) where
+    A: crate::mcp::server::Accepts,
+    A::Conn: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    crate::mcp::server::accept_loop(
+        listener,
+        Arc::new(tokio::sync::Semaphore::new(
+            tokio::sync::Semaphore::MAX_PERMITS,
+        )),
+        &PROXY_CONNECTIONS_ALL_IN_USE,
+        shutdown,
+        move |stream, addr| {
+            tracing::debug!("proxy connection from {addr}");
+            let config = config.clone();
+            let client = upstream_client.clone();
+            let auth = auth_token.clone();
+            let state = Arc::clone(&state);
+            async move {
+                let service = hyper::service::service_fn(move |req| {
+                    let config = config.clone();
+                    let client = client.clone();
+                    let auth = auth.clone();
+                    let state = Arc::clone(&state);
+                    async move { handle_request(req, config, client, auth.as_deref(), state).await }
+                });
+
+                if let Err(e) = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service)
+                .await
+                {
+                    tracing::warn!("proxy connection error: {e}");
+                }
+            }
+        },
+    )
+    .await;
 }
 
 /// v1.2 audit F23: the body error type is a boxed error (not `hyper::Error`,
@@ -2302,6 +2329,60 @@ mod tests {
         // process is short-lived and the OS reclaims the temp dir.
         std::mem::forget(dir);
         config
+    }
+
+    /// A listener that can accept nothing and counts how often it is
+    /// asked.
+    struct FailingListener {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::mcp::server::Accepts for FailingListener {
+        type Conn = tokio::io::DuplexStream;
+        async fn accept(&self) -> std::io::Result<(Self::Conn, std::net::SocketAddr)> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            // "Too many open files".
+            Err(std::io::Error::from_raw_os_error(24))
+        }
+    }
+
+    /// When the proxy cannot accept a connection it waits before it asks
+    /// again instead of asking at once, and it still ends when told to
+    /// stop.
+    #[tokio::test]
+    async fn the_proxy_waits_after_a_connection_could_not_be_accepted() {
+        let listener = Arc::new(FailingListener {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let accepting = tokio::spawn({
+            let listener = listener.clone();
+            async move {
+                accept_proxy_connections(
+                    &*listener,
+                    async {
+                        let _ = stopped.await;
+                    },
+                    test_config(),
+                    reqwest::Client::new(),
+                    None,
+                    Arc::new(ProxyState {
+                        metrics: ProxyMetrics::new(),
+                    }),
+                )
+                .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), accepting)
+            .await
+            .expect("the loop ends when told to stop")
+            .unwrap();
+        // Waits of 50, 100 and 200 milliseconds fit into 400.
+        let asked = listener.asked.load(Ordering::SeqCst);
+        assert!((2..=5).contains(&asked), "asked {asked} times");
     }
 
     fn find_header_end_for_test(buf: &[u8]) -> Option<usize> {

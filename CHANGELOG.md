@@ -60,11 +60,19 @@ Config schema unchanged.
   request body that has not arrived after 60 seconds is answered 408. A
   reverse proxy in front needs an upstream idle timeout below 100 seconds.
 - **The HTTP server has a connection limit**, taken from the process's
-  open-file limit (`ulimit -n`) less what the process itself needs; further
-  clients wait in the listener's queue. The number is logged at start:
-  about 20 connections at a limit of 256 (launchd's default), about 210 at
-  1024. A server with many long-lived MCP streams on a low limit needs the
-  limit raised.
+  open-file limit less what the process itself needs. At start the server
+  raises the soft open-file limit of its process to the hard limit (on
+  macOS to `kern.maxfilesperproc` at most) and never lowers it, so a
+  service started with 256 descriptors (launchd's default) serves about
+  15,300 connections at a `kern.maxfilesperproc` of 61440 instead of about
+  20; if the system refuses, the limit stays. The number is logged at
+  start. When every connection is in use, the next 128 clients wait,
+  connected, in the listener's queue, a connect beyond those fails (macOS)
+  or waits unanswered (Linux), and one warning per ten minutes says how
+  often every connection was in use.
+- `rein proxy` waits after a connection could not be accepted (50
+  milliseconds, doubling to one second) instead of asking again at once,
+  and logs one warning per ten minutes with the number of failures.
 - A connection that ends with an error is logged at DEBUG, not WARN, and
   REST failures inside the server log their error text at DEBUG with a fixed
   WARN line.

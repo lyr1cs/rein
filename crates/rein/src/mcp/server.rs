@@ -1589,6 +1589,7 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
         })
     };
 
+    raise_descriptor_limit();
     let most_connections = connection_cap_for();
     tracing::info!(
         connections = most_connections,
@@ -1601,6 +1602,7 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
     accept_loop(
         &listener,
         permits,
+        &CONNECTIONS_ALL_IN_USE,
         crate::service::shutdown_signal(),
         move |stream, addr| {
             tracing::debug!("connection from {addr}");
@@ -1691,13 +1693,22 @@ impl WindowCount {
 /// The connections of this process that could not be accepted.
 static ACCEPT_ERRORS: WindowCount = WindowCount::new();
 
+/// The times the HTTP server of this process had every connection it
+/// serves at a time in use.
+static CONNECTIONS_ALL_IN_USE: WindowCount = WindowCount::new();
+
 /// Accepts connections from `listener` until `shutdown` completes, and
 /// has each served by the future `serve` makes for it, on a task of its
 /// own.
 ///
 /// A permit of `permits` is taken before a connection is accepted and
 /// held until its task ends, so no more connections are open at a time
-/// than there are permits; further clients wait in the listener's queue.
+/// than there are permits. The system completes the connects of further
+/// clients and keeps them in the listener's queue (128, fewer where the
+/// system's own bound is lower) until a permit is free; a connect beyond
+/// that queue is reset on macOS and left unanswered on Linux. Each time the loop finds no permit free
+/// is counted into `all_in_use` and reported as one WARN line per ten
+/// minutes, with the count and the number of permits.
 ///
 /// When a connection cannot be accepted (the process is out of file
 /// descriptors, the kernel out of buffers), the listener stays readable
@@ -1712,6 +1723,7 @@ static ACCEPT_ERRORS: WindowCount = WindowCount::new();
 pub(crate) async fn accept_loop<A, F, Fut>(
     listener: &A,
     permits: Arc<tokio::sync::Semaphore>,
+    all_in_use: &WindowCount,
     shutdown: impl std::future::Future<Output = ()>,
     mut serve: F,
 ) where
@@ -1720,15 +1732,32 @@ pub(crate) async fn accept_loop<A, F, Fut>(
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     tokio::pin!(shutdown);
+    // All permits are free when the loop starts.
+    let connections = permits.available_permits();
     let mut wait = ACCEPT_RETRY_FIRST;
     loop {
-        let permit = tokio::select! {
-            permit = permits.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                // The semaphore was closed: nothing more is served.
-                Err(_) => return,
-            },
-            _ = &mut shutdown => return,
+        let permit = match permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            // The semaphore was closed: nothing more is served.
+            Err(tokio::sync::TryAcquireError::Closed) => return,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                if let Some(times) = all_in_use.record(std::time::Instant::now()) {
+                    tracing::warn!(
+                        times,
+                        connections,
+                        "every connection the server serves at a time is in use; further \
+                         clients wait in the listener's queue until one ends (one line \
+                         per ten minutes)"
+                    );
+                }
+                tokio::select! {
+                    permit = permits.clone().acquire_owned() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => return,
+                    },
+                    _ = &mut shutdown => return,
+                }
+            }
         };
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
@@ -1764,9 +1793,10 @@ pub(crate) async fn accept_loop<A, F, Fut>(
 }
 
 /// How many connections the server has open at a time, from the number
-/// of file descriptors the process may have open (`descriptor_limit`,
-/// the soft `RLIMIT_NOFILE`). What the rest of the process needs is taken
-/// off first:
+/// of file descriptors the process can have open (`descriptor_limit`:
+/// the soft `RLIMIT_NOFILE`, which the server has raised before
+/// ([`raise_descriptor_limit`]), and no more than the kernel lets one
+/// process have). What the rest of the process needs is taken off first:
 ///
 /// - `open_now`: what is open when the server starts to accept (standard
 ///   streams, the listener, the log, what the runtime holds);
@@ -1811,10 +1841,10 @@ pub(crate) fn connection_cap(
 /// requests in flight at once holds more; that is not counted.
 pub(crate) const DESCRIPTORS_PER_CONNECTION: u64 = 4;
 
-/// The soft limit on open file descriptors of this process; `None` when
-/// it cannot be read or there is none.
+/// The limits on open file descriptors of this process as the system
+/// gives them, soft and hard; `None` when they cannot be read.
 #[cfg(unix)]
-fn descriptor_limit() -> Option<u64> {
+fn descriptor_rlimit() -> Option<libc::rlimit> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -1822,10 +1852,122 @@ fn descriptor_limit() -> Option<u64> {
     // SAFETY: `getrlimit` writes one `rlimit` through the pointer, which
     // is to a live value of that type.
     let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    (read == 0).then_some(limit)
+}
+
+/// One limit of an `rlimit` as a number; `None` when it is "no limit".
+#[cfg(unix)]
+fn finite(limit: libc::rlim_t) -> Option<u64> {
     // `rlim_t` is not `u64` on every target.
     #[allow(clippy::unnecessary_cast)]
-    let soft = limit.rlim_cur as u64;
-    (read == 0 && limit.rlim_cur != libc::RLIM_INFINITY).then_some(soft)
+    let number = limit as u64;
+    (limit != libc::RLIM_INFINITY).then_some(number)
+}
+
+/// The most file descriptors the kernel lets one process have open,
+/// whatever its limits say (`kern.maxfilesperproc`); `None` where there is
+/// no such number or it cannot be read.
+#[cfg(target_vendor = "apple")]
+fn descriptors_per_process() -> Option<u64> {
+    let mut name = [libc::CTL_KERN, libc::KERN_MAXFILESPERPROC];
+    let mut most: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: `name` holds the two integers it is said to hold, `most` is
+    // a live `c_int` and `size` its size, which is what this value is
+    // read into; nothing is written to the system (no new value).
+    let read = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            2,
+            (&raw mut most).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    u64::try_from(most).ok().filter(|most| *most > 0)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(not(target_vendor = "apple"))]
+fn descriptors_per_process() -> Option<u64> {
+    None
+}
+
+/// What to raise the soft limit on open file descriptors to: the hard
+/// limit, and no more than the kernel lets one process have open
+/// (`per_process`), which is what bounds it where the hard limit is "no
+/// limit". `None` for a limit that is "no limit", and when there is
+/// nothing to ask for: the soft limit is that high already (it is never
+/// lowered), or nothing bounds it.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn descriptor_limit_to_ask_for(
+    soft: Option<u64>,
+    hard: Option<u64>,
+    per_process: Option<u64>,
+) -> Option<u64> {
+    let most = match (hard, per_process) {
+        (Some(hard), Some(per_process)) => hard.min(per_process),
+        (Some(most), None) | (None, Some(most)) => most,
+        (None, None) => return None,
+    };
+    (most > soft?).then_some(most)
+}
+
+/// How many file descriptors a process with this soft limit can have
+/// open: the limit, and no more than the kernel lets one process have
+/// (`per_process`). `None` when nothing bounds it.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn descriptors_usable(soft: Option<u64>, per_process: Option<u64>) -> Option<u64> {
+    match (soft, per_process) {
+        (Some(soft), Some(per_process)) => Some(soft.min(per_process)),
+        (limit, None) | (None, limit) => limit,
+    }
+}
+
+/// Raises the soft limit on open file descriptors of this process to what
+/// [`descriptor_limit_to_ask_for`] says. A service is often started with a
+/// soft limit far below the hard one (256 under launchd). The limit of a
+/// process is that of the processes it starts later, too. When the system
+/// refuses, the limit stays what it was.
+#[cfg(unix)]
+pub(crate) fn raise_descriptor_limit() {
+    let Some(mut limit) = descriptor_rlimit() else {
+        return;
+    };
+    let Some(ask) = descriptor_limit_to_ask_for(
+        finite(limit.rlim_cur),
+        finite(limit.rlim_max),
+        descriptors_per_process(),
+    ) else {
+        return;
+    };
+    // `rlim_t` is not `u64` on every target; what is asked for is no more
+    // than the hard limit, which is one.
+    #[allow(clippy::unnecessary_cast)]
+    {
+        limit.rlim_cur = ask as libc::rlim_t;
+    }
+    // SAFETY: `setrlimit` reads one `rlimit` through the pointer, which is
+    // to a live value of that type.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        tracing::debug!("the open-file limit of this process could not be raised; it stays");
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn raise_descriptor_limit() {}
+
+/// How many file descriptors this process can have open
+/// ([`descriptors_usable`] of its soft limit); `None` when that cannot be
+/// read or nothing bounds it.
+#[cfg(unix)]
+fn descriptor_limit() -> Option<u64> {
+    let limit = descriptor_rlimit()?;
+    descriptors_usable(finite(limit.rlim_cur), descriptors_per_process())
 }
 
 #[cfg(not(unix))]
@@ -1867,7 +2009,7 @@ fn connection_cap_for() -> usize {
             other_connections,
             index_files,
             "the open-file limit of this process leaves no descriptor for connections: one \
-             connection is served at a time. Raise the limit (`ulimit -n`)"
+             connection is served at a time. Raise the open-file limit of the service"
         );
         1
     })
@@ -3366,6 +3508,7 @@ rein_update: props[content,id,importance] req[content,id]";
             accept_loop(
                 &listener,
                 Arc::new(tokio::sync::Semaphore::new(2)),
+                &WindowCount::new(),
                 async {
                     let _ = stopped.await;
                 },
@@ -3443,6 +3586,7 @@ rein_update: props[content,id,importance] req[content,id]";
                 accept_loop(
                     &*listener,
                     Arc::new(tokio::sync::Semaphore::new(4)),
+                    &WindowCount::new(),
                     async {
                         let _ = stopped.await;
                     },
@@ -3488,6 +3632,7 @@ rein_update: props[content,id,importance] req[content,id]";
                 accept_loop(
                     &*listener,
                     Arc::new(tokio::sync::Semaphore::new(0)),
+                    &WindowCount::new(),
                     async {
                         let _ = stopped.await;
                     },
@@ -3580,9 +3725,10 @@ rein_update: props[content,id,importance] req[content,id]";
             connection_cap(u64::MAX, 0, 0, 0),
             Some(tokio::sync::Semaphore::MAX_PERMITS)
         );
-        // What this build reserves leaves a usable number at the lowest
-        // limit a service usually starts with (256, launchd's default),
-        // with as much open at start as a server has (a few dozen).
+        // What this build reserves leaves a usable number when the limit
+        // stays at the lowest a service usually starts with (256, what
+        // launchd gives one), with as much open at start as a server has
+        // (a few dozen).
         let other = crate::store::pool::default_pool_size()
             + crate::store::pool::default_feedback_queue_pool_size()
             + crate::mcp::device_push::MAX_DEVICE_LOOKUPS;
@@ -3594,11 +3740,232 @@ rein_update: props[content,id,importance] req[content,id]";
              {index_files} index files)"
         );
         // This process: a limit that can be read gives a cap within it.
-        if let Some(limit) = descriptor_limit() {
+        // The limit is read after the cap: another test may raise it, and
+        // none lowers it.
+        if descriptor_limit().is_some() {
             let cap = connection_cap_for();
+            let limit = descriptor_limit().expect("a limit that was there stays");
             assert!(cap >= 1 && cap as u64 <= limit.max(1), "{cap} of {limit}");
             assert!(open_descriptors().is_some_and(|open| open >= 3));
         }
+    }
+
+    #[test]
+    fn the_descriptor_limit_is_raised_to_the_hard_limit_or_what_the_kernel_allows() {
+        // (soft, hard, per process) -> what is asked for.
+        let rows = [
+            // A service under launchd: 256, no hard limit, the kernel's
+            // number bounds it.
+            (Some(256), None, Some(61_440), Some(61_440)),
+            // The usual Linux service: up to the hard limit.
+            (Some(1024), Some(524_288), None, Some(524_288)),
+            // Both bound it: the lower one.
+            (Some(256), Some(1_000_000), Some(61_440), Some(61_440)),
+            (Some(256), Some(1024), Some(61_440), Some(1024)),
+            // Never lowered: a soft limit above what would be asked for
+            // stays, and so does one that is at the hard limit.
+            (Some(1_048_576), None, Some(61_440), None),
+            (Some(4096), Some(4096), None, None),
+            (Some(61_440), None, Some(61_440), None),
+            // Nothing bounds it: nothing to ask for.
+            (Some(256), None, None, None),
+            // No soft limit: nothing to raise.
+            (None, None, Some(61_440), None),
+            (None, Some(4096), None, None),
+        ];
+        for (soft, hard, per_process, asked) in rows {
+            assert_eq!(
+                descriptor_limit_to_ask_for(soft, hard, per_process),
+                asked,
+                "soft {soft:?}, hard {hard:?}, per process {per_process:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_can_open_no_more_than_the_kernel_lets_one_process_have() {
+        assert_eq!(descriptors_usable(Some(256), Some(61_440)), Some(256));
+        assert_eq!(
+            descriptors_usable(Some(1_048_576), Some(61_440)),
+            Some(61_440)
+        );
+        assert_eq!(descriptors_usable(None, Some(61_440)), Some(61_440));
+        assert_eq!(descriptors_usable(Some(1024), None), Some(1024));
+        assert_eq!(descriptors_usable(None, None), None);
+    }
+
+    /// A server that is started with a soft limit of 256 descriptors (what
+    /// launchd gives a service) raises it and serves more connections than
+    /// 256 descriptors leave. The limit is lowered in a child process, a
+    /// second run of this test, so that the limit of the process the tests
+    /// run in is not touched.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_started_with_256_descriptors_raises_its_limit() {
+        use std::os::unix::process::CommandExt;
+        const CHILD: &str = "REIN_TEST_DESCRIPTOR_LIMIT_CHILD";
+        const NAME: &str =
+            "mcp::server::tests::a_server_started_with_256_descriptors_raises_its_limit";
+        if std::env::var_os(CHILD).is_some() {
+            let before = descriptor_limit();
+            let cap_before = connection_cap_for();
+            raise_descriptor_limit();
+            let after = descriptor_limit();
+            let cap_after = connection_cap_for();
+            println!(
+                "limits: {} {} {cap_before} {cap_after}",
+                before.unwrap_or(0),
+                after.unwrap_or(0)
+            );
+            return;
+        }
+        let hard = descriptor_rlimit().expect("the limit is read").rlim_max;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1");
+        // SAFETY: between fork and exec only `setrlimit` is called, which
+        // is async-signal-safe, with a value on the stack.
+        unsafe {
+            child.pre_exec(move || {
+                let low = libc::rlimit {
+                    rlim_cur: 256,
+                    rlim_max: hard,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &low) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = child.output().expect("the test runs again as a child");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{text}");
+        let numbers: Vec<u64> = text
+            .lines()
+            .find_map(|line| line.split("limits: ").nth(1))
+            .unwrap_or_else(|| panic!("the child printed no limits: {text}"))
+            .split_whitespace()
+            .map(|number| number.parse().unwrap())
+            .collect();
+        let [before, after, cap_before, cap_after] = numbers[..] else {
+            panic!("four numbers: {text}");
+        };
+        eprintln!("descriptor limit {before} -> {after}, connections {cap_before} -> {cap_after}");
+        assert_eq!(before, 256, "the child started at 256");
+        let asked = descriptor_limit_to_ask_for(Some(256), finite(hard), descriptors_per_process());
+        // Where the kernel has a number for one process there is always
+        // something to ask for from 256.
+        #[cfg(target_vendor = "apple")]
+        assert!(asked.is_some());
+        match asked {
+            Some(asked) => {
+                assert_eq!(after, asked, "raised to what was asked for");
+                assert!(cap_before < 64, "{cap_before} connections at 256");
+                assert!(cap_after > cap_before, "{cap_before} -> {cap_after}");
+            }
+            // A hard limit of 256 leaves nothing to raise.
+            None => assert_eq!((after, cap_after), (256, cap_before)),
+        }
+    }
+
+    /// Runs `body` and returns what it logged at every level, on this
+    /// thread.
+    fn logged<T>(body: impl FnOnce() -> T) -> (T, String) {
+        let captured = crate::hub::tests::Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // A second dispatcher keeps `tracing` from taking the fast path of
+        // a single one, which would bypass the thread's default.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let value = tracing::dispatcher::with_default(&capture, body);
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        (value, log)
+    }
+
+    /// A listener with a client always waiting; each connection says a
+    /// documentation address is its peer.
+    struct BusyListener;
+
+    impl Accepts for BusyListener {
+        type Conn = tokio::io::DuplexStream;
+        async fn accept(&self) -> std::io::Result<(Self::Conn, std::net::SocketAddr)> {
+            let (ours, _theirs) = tokio::io::duplex(8);
+            Ok((ours, "203.0.113.7:4321".parse().unwrap()))
+        }
+    }
+
+    /// When every connection the server serves at a time is in use, one
+    /// WARN line says so, with how often and no address; how often it
+    /// happened after that is counted for the next line, a window later.
+    #[test]
+    fn a_server_with_every_connection_in_use_says_so_once_per_window() {
+        let all_in_use = WindowCount::new();
+        let ((), log) = logged(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let serving = Arc::new(tokio::sync::Semaphore::new(0));
+                let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                let accepting = accept_loop(
+                    &BusyListener,
+                    Arc::new(tokio::sync::Semaphore::new(2)),
+                    &all_in_use,
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |_conn: tokio::io::DuplexStream, _| {
+                        let serving = serving.clone();
+                        let served = served.clone();
+                        async move {
+                            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            // Served until the test lets one end.
+                            serving.acquire().await.unwrap().forget();
+                        }
+                    },
+                );
+                let driving = async {
+                    let wait_for = |count: usize| {
+                        let served = served.clone();
+                        async move {
+                            while served.load(std::sync::atomic::Ordering::SeqCst) < count {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    };
+                    // Two are served and the third waits: in use once.
+                    wait_for(2).await;
+                    // One ends, the third is served: in use a second time.
+                    serving.add_permits(1);
+                    wait_for(3).await;
+                    serving.add_permits(1);
+                    wait_for(4).await;
+                    stop.send(()).unwrap();
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(accepting, driving)
+                })
+                .await
+                .expect("the loop ends when told to stop");
+            });
+        });
+        let warnings: Vec<&str> = log.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 1, "{log}");
+        assert!(warnings[0].contains("times=1"), "{log}");
+        assert!(warnings[0].contains("connections=2"), "{log}");
+        assert!(!log.contains("203.0.113.7"), "{log}");
+        // Three times in all; the two without a line are in the next one.
+        let later = std::time::Instant::now() + crate::mcp::device_push::FAILURE_WINDOW;
+        assert_eq!(all_in_use.record(later), Some(3));
     }
 
     #[test]
