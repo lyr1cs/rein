@@ -142,7 +142,10 @@ pub(crate) async fn device_push_gate_with(
 /// Whose `token` is, read through a connection of its own: opened
 /// read-only, so a database file that is not there is not created, and
 /// without the store's schema work (no migration lock file, no heal, no
-/// pragma that writes). It waits [`LOOKUP_BUSY_WAIT`] for a database
+/// pragma that writes). The database file itself is not written. Next to
+/// a database in WAL mode, which every rein database is, SQLite may still
+/// create the `-wal` and `-shm` files when they are not there: a reader
+/// needs the shared-memory file. It waits [`LOOKUP_BUSY_WAIT`] for a database
 /// another connection holds, and is closed when this returns.
 fn lookup_device(config: &ReinConfig, token: &str) -> crate::types::ReinResult<Option<String>> {
     let conn = rusqlite::Connection::open_with_flags(
@@ -294,12 +297,25 @@ impl FailureLog {
     /// refusals since that line.
     ///
     /// At most [`MAX_FAILURE_KEYS`] peers are held. When a new peer finds
-    /// the map full, the peers whose window has passed are dropped; if
+    /// the map full, the peers whose window has passed are dropped (what
+    /// was counted for them since their last line is handed back by
+    /// [`Self::record_all`]); if
     /// none has, the refusal is counted for all such peers together, and
     /// that count has one line per window like a peer's: nothing a caller
     /// sends from many addresses goes uncounted or unreported.
+    #[cfg(test)]
     pub(crate) fn record(&self, key: &str, now: Instant) -> Option<Due> {
-        let mut counted = self.counted.lock().ok()?;
+        self.record_all(key, now).0
+    }
+
+    /// [`Self::record`], and with it the refusals that were counted for
+    /// peers this call dropped to make room and that no line had reported
+    /// yet. The caller reports them: a peer that is dropped takes no count
+    /// with it.
+    pub(crate) fn record_all(&self, key: &str, now: Instant) -> (Option<Due>, u64) {
+        let Ok(mut counted) = self.counted.lock() else {
+            return (None, 0);
+        };
         let passed = |failures: &Failures| {
             now.saturating_duration_since(failures.logged_at) >= FAILURE_WINDOW
         };
@@ -314,13 +330,21 @@ impl FailureLog {
             Some(count)
         };
         if let Some(failures) = counted.peers.get_mut(key) {
-            return count(failures).map(Due::Peer);
+            return (count(failures).map(Due::Peer), 0);
+        }
+        let mut dropped = 0u64;
+        if counted.peers.len() >= MAX_FAILURE_KEYS {
+            counted.peers.retain(|_, failures| {
+                if passed(failures) {
+                    dropped += failures.since;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         if counted.peers.len() >= MAX_FAILURE_KEYS {
-            counted.peers.retain(|_, failures| !passed(failures));
-        }
-        if counted.peers.len() >= MAX_FAILURE_KEYS {
-            return match &mut counted.others {
+            let due = match &mut counted.others {
                 Some(others) => count(others).map(Due::Others),
                 None => {
                     counted.others = Some(Failures {
@@ -330,6 +354,7 @@ impl FailureLog {
                     Some(Due::Others(1))
                 }
             };
+            return (due, dropped);
         }
         counted.peers.insert(
             key.to_string(),
@@ -338,7 +363,7 @@ impl FailureLog {
                 since: 0,
             },
         );
-        Some(Due::Peer(1))
+        (Some(Due::Peer(1)), dropped)
     }
 
     /// [`Self::record`], and the WARN line when one is due. The line
@@ -346,7 +371,15 @@ impl FailureLog {
     /// no device and no address (`key` is only what refusals are counted
     /// under).
     pub(crate) fn note(&self, key: &str, now: Instant) {
-        match self.record(key, now) {
+        let (due, dropped) = self.record_all(key, now);
+        if dropped > 0 {
+            tracing::warn!(
+                failures = dropped,
+                "device pushes without a valid device token were refused, from peers that \
+                 are no longer counted one by one"
+            );
+        }
+        match due {
             Some(Due::Peer(failures)) => tracing::warn!(
                 failures,
                 "device pushes without a valid device token were refused \
@@ -364,7 +397,15 @@ impl FailureLog {
     /// [`Self::record`], and the WARN line when one is due, for a push
     /// whose token could not be looked up. Count only, like [`Self::note`].
     pub(crate) fn note_unchecked(&self, key: &str, now: Instant) {
-        match self.record(key, now) {
+        let (due, dropped) = self.record_all(key, now);
+        if dropped > 0 {
+            tracing::warn!(
+                failures = dropped,
+                "device pushes were answered 503: the database could not be asked whose \
+                 the token is, for peers that are no longer counted one by one"
+            );
+        }
+        match due {
             Some(Due::Peer(failures)) => tracing::warn!(
                 failures,
                 "device pushes were answered 503: the database could not be asked whose \

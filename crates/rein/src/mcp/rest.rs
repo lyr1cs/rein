@@ -169,25 +169,28 @@ fn error_response(status: StatusCode, msg: &str) -> BoxedResponse {
 const INTERNAL_ERROR_MESSAGE: &str = "internal server error";
 
 /// 500 answer for a failure inside the server (store open, SQLite, search).
-/// The error text can name filesystem paths, tables and SQL, so it goes to
-/// the server log and the caller gets a fixed message. `context` names the
-/// handler and step; nothing from the request is logged.
+/// The error text can name filesystem paths, tables, SQL and stored
+/// values, so the caller gets a fixed message, the WARN line names the
+/// handler and step (`context`) only, and the text is logged at DEBUG.
+/// Nothing from the request is logged.
 fn internal_error_response(context: &str, err: &dyn std::fmt::Display) -> BoxedResponse {
-    tracing::warn!(error = %err, context, "REST request failed inside the server");
+    tracing::debug!(error = %err, context, "REST request failed inside the server");
+    tracing::warn!(context, "REST request failed inside the server");
     error_response(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_MESSAGE)
 }
 
 /// Answer for an error that carries its own status: 4xx text is feedback for
 /// the caller and is returned as is, 5xx text is replaced by the generic
-/// message and logged.
+/// message and logged at DEBUG, with a WARN line that names the handler
+/// and the status only.
 fn kinded_error_response(
     context: &str,
     status: StatusCode,
     err: &dyn std::fmt::Display,
 ) -> BoxedResponse {
     if status.is_server_error() {
+        tracing::debug!(error = %err, context, "REST request failed inside the server");
         tracing::warn!(
-            error = %err,
             context,
             status = status.as_u16(),
             "REST request failed inside the server"
@@ -456,10 +459,22 @@ where
         }
     }
 
-    let is_body_method = matches!(
-        *req.method(),
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE,
-    );
+    // Clearing the session is open to every caller under every policy
+    // and uses no body: the marker is asked for first and no body is
+    // waited for, so that a caller without a credential cannot hold a
+    // connection for as long as a body may take.
+    let clears_session = req.method() == Method::DELETE && req.uri().path() == "/api/session";
+    if clears_session {
+        if let Err(resp) = require_mutation_marker(&req) {
+            return resp;
+        }
+    }
+
+    let is_body_method = !clears_session
+        && matches!(
+            *req.method(),
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE,
+        );
     let (parts, body) = req.into_parts();
     let body_bytes = if is_body_method {
         match collect_body_capped(body).await {
@@ -2155,6 +2170,88 @@ fn mime_from_path(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    /// A failure inside the server is logged at WARN by its handler and
+    /// step only. The error's text, which can name a path, SQL or a stored
+    /// value, is at DEBUG.
+    #[test]
+    fn a_failure_inside_the_server_logs_no_error_text_at_warn() {
+        let logged_at = |level: tracing::Level| -> String {
+            let captured = crate::hub::tests::Captured::default();
+            let capture = tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(level)
+                    .with_ansi(false)
+                    .with_writer(captured.clone())
+                    .finish(),
+            );
+            // A second dispatcher, as in the hub's log tests: with only
+            // one, a call site another test saw first can stay disabled.
+            let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+            tracing::dispatcher::with_default(&capture, || {
+                let secret = "unable to open /a-test/home/memories.db";
+                let plain = internal_error_response("recall.open", &secret);
+                assert_eq!(plain.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                let kinded =
+                    kinded_error_response("store.write", StatusCode::SERVICE_UNAVAILABLE, &secret);
+                assert_eq!(kinded.status(), StatusCode::SERVICE_UNAVAILABLE);
+            });
+            let log = captured.0.lock().unwrap().clone();
+            String::from_utf8(log).unwrap()
+        };
+        let warn = logged_at(tracing::Level::WARN);
+        assert!(
+            warn.contains("recall.open") && warn.contains("store.write"),
+            "{warn}"
+        );
+        assert!(!warn.contains("memories.db"), "{warn}");
+        assert!(!warn.contains("unable to open"), "{warn}");
+        let debug = logged_at(tracing::Level::DEBUG);
+        assert!(debug.contains("memories.db"), "{debug}");
+    }
+
+    /// A request body of which nothing ever arrives.
+    struct NeverArrives;
+
+    impl hyper::body::Body for NeverArrives {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// `DELETE /api/session` is open to any caller under every policy and
+    /// uses no body: it is answered without waiting for one, with the
+    /// marker (200) and without it (403).
+    #[tokio::test]
+    async fn clearing_the_session_does_not_wait_for_a_body() {
+        let config = ReinConfig::default();
+        for (marker, expected) in [(false, StatusCode::FORBIDDEN), (true, StatusCode::OK)] {
+            let mut req = Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/session")
+                .body(NeverArrives)
+                .unwrap();
+            if marker {
+                req.headers_mut().insert(
+                    "x-rein-action",
+                    hyper::header::HeaderValue::from_static("1"),
+                );
+            }
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                handle_api_request(req, &config),
+            )
+            .await
+            .expect("answered without waiting for the body");
+            assert_eq!(response.status(), expected, "marker: {marker}");
+        }
+    }
 
     /// One push per device and database at a time, and no more than
     /// `most` per database; a slot that is dropped is free again.

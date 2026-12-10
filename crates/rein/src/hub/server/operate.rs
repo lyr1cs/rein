@@ -399,7 +399,10 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
         purged.memories_left = usize::try_from(left).unwrap_or(0);
         Ok((purged, true))
     })?;
-    if was_hub {
+    // Also on a database that is no hub any more: what an earlier run of
+    // this command left recorded has nothing else to finish it but a
+    // server start.
+    if was_hub || !ingest::pending(conn).is_done() {
         ingest::settle(store);
     }
     Ok(purged)
@@ -409,7 +412,10 @@ pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
 /// work is still recorded once it has returned ([`ingest::render_left`]);
 /// nothing when all of it was done.
 pub fn render_left_after(store: &SqliteStore) -> String {
-    ingest::render_left(&ingest::pending(store.conn()))
+    let conn = store.conn();
+    // A database that cannot say is spoken to as a hub.
+    let hub = !matches!(super::is_hub(conn), Ok(false));
+    ingest::render_left(&ingest::pending(conn), hub)
 }
 
 /// What `rein hub upload forget` prints.

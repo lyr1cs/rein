@@ -497,14 +497,13 @@ impl ServerStatus {
             out.push_str(&format!("Derived groups: {}.\n", self.groups));
         }
         if !self.missing_tables.is_empty() {
-            out.push_str(&ingest::render_left(&self.pending));
             out.push_str(&format!(
                 "Missing hub server tables: {}. rein does not recreate them; restore the \
                  database from a backup.\n",
                 self.missing_tables.join(", ")
             ));
         }
-        out.push_str(&ingest::render_left(&self.pending));
+        out.push_str(&ingest::render_left(&self.pending, self.is_hub));
         out
     }
 }
@@ -543,10 +542,17 @@ host every remote caller would count as local. A hub needs `[server].auth = \
 
 /// Why the HTTP server does not start under `loopback_only` or `public`
 /// when the database could not be asked whether it is a hub. Fixed text.
-pub const HUB_UNKNOWN: &str = "the database could not be read to see whether it is a hub, and \
-under `[server].auth = \"loopback_only\"` or `\"public\"` the server does not start without \
-knowing: a hub needs `\"bearer_required\"` or `\"oauth\"`. Start it again once no other \
-process holds the database";
+///
+/// This also meets a database that is no hub: one another process held
+/// for the five seconds the question waits, or one that cannot be opened
+/// at all. The server cannot tell the two apart from a hub in the same
+/// state, and does not start on a guess.
+pub const HUB_UNKNOWN: &str = "the database could not be read within five seconds to see whether \
+it is a hub, and under `[server].auth = \"loopback_only\"` or `\"public\"` the server does not \
+start without knowing: a hub needs `\"bearer_required\"` or `\"oauth\"`. If another rein \
+process is at work on the database (a `rein gc`, a migration after an upgrade), wait for it and \
+start the server again; `rein doctor` says whether the database can be opened. A database that \
+is no hub starts as before once it can be read";
 
 /// Whether `policy` asks every caller for a credential, which is what a
 /// hub needs ([`HUB_NEEDS_AUTH`]).
@@ -564,7 +570,9 @@ pub fn policy_serves_a_hub(policy: crate::auth::AuthPolicy) -> bool {
 ///
 /// Asked through a read-only connection of its own that initialises
 /// nothing, so a database file that is not there yet (a first start) is
-/// not created and is no hub. Whether it is a hub is asked the way every
+/// not created and is no hub. (The database file is not written. Next to
+/// a database in WAL mode SQLite may create the `-wal` and `-shm` files
+/// when they are missing: a reader needs the shared-memory file.) Whether it is a hub is asked the way every
 /// write path asks ([`is_hub_for_write`]): the role row, or a row in a
 /// hub server table, so a hub that lost its role setting stays one.
 ///
@@ -661,8 +669,8 @@ pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDi
     // leave it.
     if let Some(what) = ingest::left_in_words(&status.pending) {
         warnings.push(format!(
-            "{what}: the next push, `rein hub upload forget`, `rein hub device purge` or \
-             server start finishes it"
+            "{what}: finished by {}",
+            ingest::finished_by(status.is_hub)
         ));
     }
     if !status.is_hub {
@@ -1392,6 +1400,18 @@ mod tests {
         assert!(got.status.render().contains("Still to do"));
     }
 
+    /// The note about recorded work is printed once, also below the note
+    /// about a missing table.
+    #[test]
+    fn the_status_names_recorded_work_once() {
+        let hub = with_uploads();
+        state::set(hub.store.conn(), ingest::KEY_SCRUB_PENDING, "t").unwrap();
+        drop_server_tables(&hub.store);
+        let text = status(&hub.store).unwrap().render();
+        assert!(text.contains("Missing hub server tables"), "{text}");
+        assert_eq!(text.matches("Still to do:").count(), 1, "{text}");
+    }
+
     /// A revoked device whose uploads are still there is a warning until
     /// it is purged: a count, no name.
     #[test]
@@ -1719,6 +1739,11 @@ mod tests {
         let old = absent_dir.path().join("old.db");
         {
             let conn = Connection::open(&old).unwrap();
+            // In WAL mode, as every database rein made is.
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
             conn.execute_batch(
                 "CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT);
                  INSERT INTO memories VALUES ('m1', 'a memory of an ordinary database');
@@ -1751,6 +1776,10 @@ mod tests {
         // The sentences name no path.
         for text in [HUB_NEEDS_AUTH, HUB_UNKNOWN] {
             assert!(!text.contains('/'), "{text}");
+        }
+        // And the second says what to do.
+        for expected in ["rein doctor", "start the server again", "bearer_required"] {
+            assert!(HUB_UNKNOWN.contains(expected), "{expected}: {HUB_UNKNOWN}");
         }
     }
 

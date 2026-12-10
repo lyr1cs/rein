@@ -1537,8 +1537,8 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
 
     let session_store_path = crate::mcp::session_store::mcp_session_store_path(&config);
     let session_store = Arc::new(PersistentSessionStore::open(session_store_path.clone()));
+    tracing::debug!(path = %session_store_path.display(), "mcp sessions: the session store");
     tracing::info!(
-        path = %session_store_path.display(),
         restored = session_store.len(),
         "mcp sessions: persisted sessions loaded; idle sessions expire after rmcp's default keep-alive and are re-created transparently on the next request"
     );

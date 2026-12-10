@@ -949,7 +949,9 @@ async fn the_qmd_import_is_refused_on_a_hub() {
 /// code writes.
 #[test]
 fn concept_maintenance_writes_no_memory_row_on_a_hub() {
-    for hub in [true, false] {
+    // Last: an ordinary database whose settings table is gone. It cannot
+    // be asked for a role and holds no upload: not a hub.
+    for (hub, without_settings) in [(true, false), (false, false), (false, true)] {
         let (store, a, b) = fixture(hub);
         let conn = store.conn();
         conn.execute_batch(
@@ -989,6 +991,9 @@ fn concept_maintenance_writes_no_memory_row_on_a_hub() {
                 .collect()
         };
         let before = memories(&store);
+        if without_settings {
+            conn.execute_batch("DROP TABLE hub_state").unwrap();
+        }
 
         assert_eq!(store.dedup_concepts().unwrap(), (1, 1));
         assert_eq!(store.prune_low_quality_concepts().unwrap(), 1);
@@ -996,7 +1001,11 @@ fn concept_maintenance_writes_no_memory_row_on_a_hub() {
             .into_iter()
             .filter(|row| row.starts_with("c|"))
             .collect();
-        assert_eq!(concepts, ["c|adaptive-engine"], "hub: {hub}");
+        assert_eq!(
+            concepts,
+            ["c|adaptive-engine"],
+            "hub: {hub}, without settings: {without_settings}"
+        );
 
         if hub {
             assert_eq!(memories(&store), before, "no memory row was written");

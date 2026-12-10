@@ -3091,18 +3091,81 @@ fn an_operator_removal_says_what_it_left_recorded() {
 
 #[test]
 fn what_is_left_is_rendered_by_what_it_is() {
-    assert_eq!(render_left(&Settled::default()), "");
-    let unread = render_left(&Settled {
-        unread: true,
-        ..Settled::default()
-    });
+    assert_eq!(render_left(&Settled::default(), true), "");
+    let unread = render_left(
+        &Settled {
+            unread: true,
+            ..Settled::default()
+        },
+        true,
+    );
     assert!(unread.contains("could not be read"), "{unread}");
-    let scrub = render_left(&Settled {
-        scrub_pending: true,
-        ..Settled::default()
-    });
+    let scrub = render_left(
+        &Settled {
+            scrub_pending: true,
+            ..Settled::default()
+        },
+        true,
+    );
     assert!(
         scrub.contains("scrub") && !scrub.contains("memor"),
         "{scrub}"
     );
+}
+
+/// `rein hub server disable --purge` that could not finish its index work
+/// leaves a database that is no hub any more: no push and no removal
+/// command of a device can finish it there. What it prints names what
+/// can: a server start, or the same command again, which then does it.
+#[test]
+fn what_a_purge_of_the_hub_left_is_finished_by_running_it_again() {
+    use crate::hub::server::operate;
+    use crate::store::sqlite::FAIL_TANTIVY_BATCH;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+    for name in ["name-0", "name-1"] {
+        crate::hub::server::devices::revoke(&store, name).unwrap();
+    }
+    FAIL_TANTIVY_BATCH.with(|fail| fail.set(true));
+    crate::hub::server::disable(&store, true).unwrap();
+    FAIL_TANTIVY_BATCH.with(|fail| fail.set(false));
+    assert!(!crate::hub::server::is_hub(store.conn()).unwrap());
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 1, "still indexed");
+    let said = operate::render_left_after(&store);
+    assert!(said.starts_with("Still to do:"), "{said}");
+    assert!(said.contains("rein hub server disable --purge"), "{said}");
+    assert!(said.contains("start of the server"), "{said}");
+    assert!(!said.contains("push of a device"), "{said}");
+    assert!(!said.contains("rein hub upload forget"), "{said}");
+    let status = crate::hub::server::status(&store).unwrap().render();
+    assert!(
+        status.contains("rein hub server disable --purge"),
+        "{status}"
+    );
+
+    crate::hub::server::disable(&store, true).unwrap();
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0);
+    assert_eq!(operate::render_left_after(&store), "");
+}
+
+/// A server start that could not finish what was recorded (a reader kept
+/// the write-ahead log) hands it to the background settle, which tries
+/// again until it is done.
+#[test]
+fn a_start_that_leaves_work_has_the_background_settle_try_again() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let reader = rusqlite::Connection::open(dir.path().join("hub.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+    settle_at_start(&file_config(&dir));
+    assert_eq!(pending_keys(&store), ["scrub_pending"]);
+    assert!(settle_is_queued(&store), "handed to the background settle");
+    reader.execute_batch("COMMIT").unwrap();
+    wait_until("the scrub is done", || pending_keys(&store).is_empty());
+    wait_until("the thread has ended", || !settle_is_queued(&store));
 }

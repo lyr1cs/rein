@@ -341,9 +341,12 @@ impl SqliteStore {
 
                     // Not on a hub: a memory row there is derived from its
                     // uploads and written by nothing else, and carries no
-                    // concept id to take out.
+                    // concept id to take out. Asked as the write paths ask
+                    // (a database without its settings table is a hub only
+                    // by the rows of the hub's own tables); a database that
+                    // cannot be asked at all is treated as a hub.
                     let memories_are_derived =
-                        !matches!(crate::hub::server::is_hub(&self.conn), Ok(false));
+                        !matches!(crate::hub::server::is_hub_for_write(&self.conn), Ok(false));
                     for mid in &concept.source_memory_ids {
                         if memories_are_derived {
                             break;

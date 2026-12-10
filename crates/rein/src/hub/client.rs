@@ -832,6 +832,38 @@ mod tests {
         }
     }
 
+    /// A name resolver that never answers: the connection is never made.
+    struct HangingResolver;
+
+    impl reqwest::dns::Resolve for HangingResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A connection that cannot be made within its own timeout is a
+    /// timeout to reqwest too, and is not the kind that says a request
+    /// was too large for the link: it is `Unreachable`. Nothing is sent;
+    /// the name is never resolved.
+    #[tokio::test]
+    async fn a_connection_that_cannot_be_made_in_time_is_unreachable_not_a_timeout() {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(HangingResolver))
+            .connect_timeout(Duration::from_millis(100))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let error = http
+            .post("http://hub.invalid/api/sync/push")
+            .body(Vec::new())
+            .send()
+            .await
+            .expect_err("the name is never resolved");
+        assert!(error.is_timeout() && error.is_connect(), "{error:?}");
+        assert_eq!(transport_failure(&error), PushError::Unreachable);
+    }
+
     #[tokio::test]
     async fn a_refused_connection_is_unreachable() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

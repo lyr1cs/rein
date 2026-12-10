@@ -351,16 +351,29 @@ pub fn pending(conn: &Connection) -> Settled {
 }
 
 /// What an operator command and `rein hub server status` print about work
-/// that is recorded as still to do; nothing when there is none.
-pub fn render_left(left: &Settled) -> String {
+/// that is recorded as still to do; nothing when there is none. `hub` is
+/// whether the database is a hub, which decides what can finish it.
+pub fn render_left(left: &Settled, hub: bool) -> String {
     match left_in_words(left) {
         Some(what) => format!(
-            "Still to do: {what}. It stays recorded in the database and is finished by the \
-             next push of a device, the next `rein hub upload forget` or `rein hub device \
-             purge`, or the next start of the server, whichever comes first. `rein hub server \
-             status` shows it.\n"
+            "Still to do: {what}. It stays recorded in the database and is finished by {}. \
+             `rein hub server status` shows it.\n",
+            finished_by(hub)
         ),
         None => String::new(),
+    }
+}
+
+/// What finishes recorded work, in words: on a hub, and on a database
+/// that is none any more (`rein hub server disable --purge` can leave
+/// work there, where no device pushes and no upload is left to remove).
+pub(super) fn finished_by(hub: bool) -> &'static str {
+    if hub {
+        "the next push of a device, the next `rein hub upload forget` or `rein hub device \
+         purge`, or the next start of the server, whichever comes first"
+    } else {
+        "the next start of the server on this database, or by running `rein hub server \
+         disable --purge` again"
     }
 }
 
@@ -459,9 +472,10 @@ fn settle_gated(store: &SqliteStore, pass: usize, scrub: bool) -> Settled {
 }
 
 /// [`settle`] when the server starts: what the last process left recorded
-/// when it was killed is done now, on the calling thread. Opens the store
-/// only to look; a database without such a record is left alone. Never
-/// fails.
+/// when it was killed is done now, on the calling thread, and what could
+/// not be done is handed to the background settle ([`settle_later`]).
+/// Opens the store only to look; a database without such a record is left
+/// alone. Never fails.
 pub fn settle_at_start(config: &ReinConfig) {
     let store = match config.open_store() {
         Ok(store) => store,
@@ -477,8 +491,13 @@ pub fn settle_at_start(config: &ReinConfig) {
     tracing::info!(
         reindex_pending = left.reindex_pending,
         scrub_pending = left.scrub_pending,
-        "hub: finished the index and scrub work an earlier process left recorded"
+        "hub: did the index and scrub work an earlier process left recorded"
     );
+    // What could not be done now is tried again in the background.
+    if !left.is_done() {
+        drop(store);
+        settle_later(config);
+    }
 }
 
 /// The databases a background [`settle`] is queued or running for, by

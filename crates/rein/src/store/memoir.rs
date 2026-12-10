@@ -656,8 +656,11 @@ impl SqliteStore {
 
         let mut groups_merged = 0usize;
         let mut concepts_removed = 0usize;
-        // Fails safe: a database that cannot say is treated as a hub.
-        let memories_are_derived = !matches!(crate::hub::server::is_hub(self.conn()), Ok(false));
+        // Asked as the write paths ask: a database without its settings
+        // table is a hub only by the rows of the hub's own tables. One that
+        // cannot be asked at all is treated as a hub.
+        let memories_are_derived =
+            !matches!(crate::hub::server::is_hub_for_write(self.conn()), Ok(false));
 
         self.conn()
             .execute_batch("SAVEPOINT dedup_concepts")

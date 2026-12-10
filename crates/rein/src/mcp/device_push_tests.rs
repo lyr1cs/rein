@@ -1104,6 +1104,29 @@ fn the_failure_log_holds_a_bounded_number_of_peers_and_counts_the_rest_as_one() 
     assert_eq!(log.record("peer-0", later), Some(Due::Peer(1)));
 }
 
+/// Peers that are dropped to make room take no count with them: what was
+/// counted for them since their last line is handed back, to be reported.
+#[test]
+fn the_refusals_of_dropped_peers_are_reported_when_they_are_dropped() {
+    let log = FailureLog::default();
+    let start = Instant::now();
+    for n in 0..MAX_FAILURE_KEYS {
+        assert_eq!(log.record(&format!("peer-{n}"), start), Some(Due::Peer(1)));
+    }
+    // Refused again inside their window: counted, no line.
+    for _ in 0..3 {
+        assert_eq!(log.record("peer-0", start + Duration::from_secs(1)), None);
+    }
+    assert_eq!(log.record("peer-1", start + Duration::from_secs(1)), None);
+    // A window later a new peer finds the map full: the old ones go, and
+    // their four refusals without a line are handed back with the new
+    // peer's first.
+    let later = start + FAILURE_WINDOW;
+    assert_eq!(log.record_all("new", later), (Some(Due::Peer(1)), 4));
+    assert_eq!(log.tracked(), 1);
+    assert_eq!(log.record_all("newer", later), (Some(Due::Peer(1)), 0));
+}
+
 /// Runs `body` and returns what it logged at every level.
 fn logged<T>(body: impl FnOnce() -> T) -> (T, String) {
     let captured = crate::hub::tests::Captured::default();
