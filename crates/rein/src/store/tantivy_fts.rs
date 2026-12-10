@@ -454,12 +454,16 @@ impl TantivyFts {
     /// The index writer, waited for: tantivy refuses a second writer at
     /// once, and the other one is usually another request's that is done
     /// in a moment. Asks again every [`WRITER_RETRY`] for up to
-    /// [`WRITER_WAIT`]; `None` when the writer is still taken then. The
+    /// [`WRITER_WAIT`] (`wait`: a caller that is about to answer a request
+    /// gives a shorter one); `None` when the writer is still taken then. The
     /// index is not marked dirty for that: both callers are the hub's,
     /// which keeps a record of what is still to do in the database and
     /// does it on a later call, so the index need not be built again.
-    fn writer_waited_for(&self) -> Result<Option<IndexWriter>, tantivy::TantivyError> {
-        let give_up = std::time::Instant::now() + writer_wait();
+    fn writer_waited_for(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<Option<IndexWriter>, tantivy::TantivyError> {
+        let give_up = std::time::Instant::now() + wait;
         loop {
             match self.index.writer(SINGLE_WRITER_HEAP_BYTES) {
                 Ok(writer) => return Ok(Some(writer)),
@@ -494,7 +498,17 @@ impl TantivyFts {
         &self,
         read: impl FnOnce() -> (Vec<IndexedDoc>, Vec<String>),
     ) -> Result<bool, tantivy::TantivyError> {
-        let Some(mut writer) = self.writer_waited_for()? else {
+        self.write_many_within(read, None)
+    }
+
+    /// [`Self::write_many`] that waits at most `wait` for the writer
+    /// instead of [`WRITER_WAIT`]; `None` is [`Self::write_many`].
+    pub fn write_many_within(
+        &self,
+        read: impl FnOnce() -> (Vec<IndexedDoc>, Vec<String>),
+        wait: Option<std::time::Duration>,
+    ) -> Result<bool, tantivy::TantivyError> {
+        let Some(mut writer) = self.writer_waited_for(wait.unwrap_or_else(writer_wait))? else {
             return Ok(false);
         };
         let (upserts, deletes) = read();
@@ -561,7 +575,7 @@ impl TantivyFts {
         if with_deletes.is_empty() {
             return Ok(Some(0));
         }
-        let Some(mut writer) = self.writer_waited_for()? else {
+        let Some(mut writer) = self.writer_waited_for(writer_wait())? else {
             return Ok(None);
         };
         // Another writer may have merged or removed them while this one

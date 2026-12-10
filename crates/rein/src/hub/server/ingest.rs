@@ -32,7 +32,7 @@ use crate::hub::protocol::{
     HUB_PROTOCOL_VERSION,
 };
 use crate::hub::state::REV_CEILING;
-use crate::store::derived::DerivedWrite;
+use crate::store::derived::{DerivedWrite, IndexWait};
 use crate::store::SqliteStore;
 use crate::types::error::{ReinError, ReinResult};
 use crate::types::{Importance, OpsErrorKind, Source};
@@ -445,7 +445,7 @@ pub fn settle(store: &SqliteStore) -> Settled {
 fn settle_in_passes(store: &SqliteStore, pass: usize) -> Settled {
     let gate = index_gate(store);
     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    settle_gated(store, pass, true)
+    settle_gated(store, pass, true, IndexWait::Patient)
 }
 
 /// The scrub record as read before the index work.
@@ -456,8 +456,9 @@ enum ScrubRecord {
 }
 
 /// [`settle`], for a caller that holds the index gate. Without `scrub`
-/// only the index work is done.
-fn settle_gated(store: &SqliteStore, pass: usize, scrub: bool) -> Settled {
+/// only the index work is done. `wait` is how long the index work waits
+/// for a writer or a lock another process holds.
+fn settle_gated(store: &SqliteStore, pass: usize, scrub: bool, wait: IndexWait) -> Settled {
     let conn = store.conn();
     let record = if scrub {
         match crate::hub::state::read(conn, KEY_SCRUB_PENDING) {
@@ -472,7 +473,7 @@ fn settle_gated(store: &SqliteStore, pass: usize, scrub: bool) -> Settled {
     } else {
         ScrubRecord::Absent
     };
-    let tantivy_current = settle_indexes(store, pass);
+    let tantivy_current = settle_indexes(store, pass, wait);
     #[cfg(test)]
     after_index_settle(store);
     if let (ScrubRecord::Present(token), true) = (record, tantivy_current) {
@@ -707,14 +708,20 @@ fn settle_until_done(
 pub fn settle_indexes_only(store: &SqliteStore) -> Settled {
     let gate = index_gate(store);
     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    settle_gated(store, REINDEX_PASS, false)
+    settle_gated(store, REINDEX_PASS, false, IndexWait::Patient)
 }
 
 /// [`settle_indexes_only`] for a caller that must not wait: the end of a
-/// request ([`receive_answering_first`]). When another thread of this
-/// process holds the index gate (a scrub that rewrites segments can hold
-/// it for seconds), nothing is done here and the records stay; the caller
-/// has [`settle_later`] do the work.
+/// request ([`receive_answering_first`]), which holds its device's push
+/// slot until it has answered. When another thread of this process holds
+/// the index gate (a scrub that rewrites segments can hold it for
+/// seconds), nothing is done here and the records stay. Another process
+/// can hold what the gate does not cover (a removal command at work on
+/// the index, a rebuild): Tantivy's writer is then waited for only as
+/// long as the database is at the end of a request
+/// ([`SCRUB_CHECKPOINT_WAIT`]), and the HNSW lock not at all, and the
+/// records of what could not be written stay. The caller has
+/// [`settle_later`] do the work.
 fn settle_indexes_unless_held(store: &SqliteStore) -> Settled {
     let gate = index_gate(store);
     let held = match gate.try_lock() {
@@ -722,7 +729,12 @@ fn settle_indexes_unless_held(store: &SqliteStore) -> Settled {
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return pending(store.conn()),
     };
-    let left = settle_gated(store, REINDEX_PASS, false);
+    let left = settle_gated(
+        store,
+        REINDEX_PASS,
+        false,
+        IndexWait::AtMost(SCRUB_CHECKPOINT_WAIT),
+    );
     drop(held);
     left
 }
@@ -741,7 +753,7 @@ fn settle_indexes_unless_held(store: &SqliteStore) -> Settled {
 ///
 /// Returns whether Tantivy now holds every recorded memory as the
 /// database does: every record was read and every pass wrote it.
-fn settle_indexes(store: &SqliteStore, pass: usize) -> bool {
+fn settle_indexes(store: &SqliteStore, pass: usize, wait: IndexWait) -> bool {
     let conn = store.conn();
     let pass = pass.max(1);
     let mut after = KEY_REINDEX_PREFIX.to_string();
@@ -762,13 +774,13 @@ fn settle_indexes(store: &SqliteStore, pass: usize) -> bool {
             .filter(|record| !record.tantivy_done())
             .map(Reindex::memory_id)
             .collect();
-        let tantivy = store.refresh_derived_tantivy(&for_tantivy);
+        let tantivy = store.refresh_derived_tantivy(&for_tantivy, wait);
         let for_hnsw: Vec<&str> = page
             .iter()
             .filter(|record| vector_may_be_gone(&record.value))
             .map(Reindex::memory_id)
             .collect();
-        let hnsw = store.refresh_derived_hnsw(&for_hnsw);
+        let hnsw = store.refresh_derived_hnsw(&for_hnsw, wait);
         let recorded = with_a_short_wait(conn, || {
             in_transaction(conn, || {
                 for record in &page {
@@ -1229,8 +1241,8 @@ pub fn refresh_indexes(store: &SqliteStore, changed: &BTreeMap<String, bool>) ->
         .filter(|(_, vector_may_be_gone)| **vector_may_be_gone)
         .map(|(id, _)| id.as_str())
         .collect();
-    let tantivy = store.refresh_derived_tantivy(&all);
-    let hnsw = store.refresh_derived_hnsw(&unvectored);
+    let tantivy = store.refresh_derived_tantivy(&all, IndexWait::Patient);
+    let hnsw = store.refresh_derived_hnsw(&unvectored, IndexWait::Patient);
     tantivy && hnsw
 }
 

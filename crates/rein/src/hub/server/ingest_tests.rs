@@ -2550,6 +2550,125 @@ fn a_request_waits_for_a_tantivy_writer_another_handle_holds() {
     );
 }
 
+/// A request that changes what a memory's vector was made from, applied
+/// and left without its index refresh: the vector row is gone, the HNSW
+/// entry is still there, and the record says the vector may be gone.
+fn vector_dropped_without_index_refresh(dir: &tempfile::TempDir) -> (SqliteStore, String) {
+    let store = file_hub(dir);
+    push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+    let id = only_memory(&store).id;
+    crate::store::vec::insert_embedding(store.conn(), &id, &vector(0.5)).unwrap();
+    store.update_hnsw_for_vec_dedup(&id, &vector(0.5));
+    let retitled = with(upsert("a1", 2, "the okapi fact"), |f| {
+        *f.topic = "Other Topic".into();
+    });
+    apply_request(&store, &config(), A, &request(vec![retitled])).unwrap();
+    assert!(!has_vector(&store, &id) && in_hnsw(dir, &id));
+    (store, id)
+}
+
+/// A vector that is written (its row, then its HNSW entry) after the
+/// index work looked for vector rows and before it has the HNSW lock
+/// keeps its entry: the row is asked for again under the lock.
+#[test]
+fn a_vector_written_while_the_hnsw_removal_starts_keeps_its_entry() {
+    use crate::store::sqlite::BEFORE_HNSW_REMOVAL;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = vector_dropped_without_index_refresh(&dir);
+    let path = dir.path().join("hub.db");
+    let written = id.clone();
+    BEFORE_HNSW_REMOVAL.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            // What a vector backfill does for the memory.
+            let other = SqliteStore::new(&path, "test-model", 8).unwrap();
+            crate::store::vec::insert_embedding(other.conn(), &written, &vector(0.9)).unwrap();
+            other.update_hnsw_for_vec_dedup(&written, &vector(0.9));
+        }));
+    });
+    assert_eq!(settle(&store), Settled::default());
+    assert!(
+        BEFORE_HNSW_REMOVAL.with(|hook| hook.borrow().is_none()),
+        "the removal got as far as the lock"
+    );
+    assert!(has_vector(&store, &id));
+    assert!(in_hnsw(&dir, &id), "the new entry was removed");
+}
+
+/// The end of a request does not wait for an HNSW lock another process
+/// holds (a rebuild, a removal command): the answer leaves with the
+/// record of what is still to do, and the index is not marked for a
+/// rebuild. A settle that may wait does the work once the lock is free.
+#[cfg(unix)]
+#[test]
+fn the_handlers_receive_does_not_wait_for_an_hnsw_lock_another_process_holds() {
+    use std::os::unix::io::AsRawFd;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = vector_dropped_without_index_refresh(&dir);
+    // A lock of another open file, as another process has it.
+    let lock = std::fs::File::create(dir.path().join("hub.usearch.lock")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let path = dir.path().join("hub.db");
+    let (done, answered) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let store = SqliteStore::new(&path, "test-model", 8).unwrap();
+        let received = receive_answering_first(
+            &store,
+            &config(),
+            B,
+            &request(vec![upsert("b1", 1, "something else")]),
+        );
+        let _ = done.send(received.map(|received| received.left));
+    });
+    let left = answered.recv_timeout(std::time::Duration::from_secs(5));
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    worker.join().unwrap();
+    let left = left.expect("the answer waited for the HNSW lock").unwrap();
+    assert_eq!(left.reindex_pending, 1, "left recorded: {left:?}");
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+    assert!(in_hnsw(&dir, &id), "not written yet");
+    assert_eq!(settle(&store), Settled::default());
+    assert!(!in_hnsw(&dir, &id));
+}
+
+/// Nor does it wait the index's own ten seconds for a Tantivy writer
+/// another handle holds: it gives up after the short wait the end of a
+/// request has, and leaves the record.
+#[test]
+fn the_handlers_receive_waits_only_briefly_for_a_tantivy_writer() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(&store, A, vec![upsert("a1", 1, "the first fact")]);
+    let other =
+        crate::store::tantivy_fts::TantivyFts::open_existing(&dir.path().join("hub.tantivy"))
+            .unwrap();
+    let writer = other.hold_writer();
+    let path = dir.path().join("hub.db");
+    let (done, answered) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let store = SqliteStore::new(&path, "test-model", 8).unwrap();
+        let received = receive_answering_first(
+            &store,
+            &config(),
+            A,
+            &request(vec![upsert("a2", 2, "the okapi fact")]),
+        );
+        let _ = done.send(received.map(|received| received.left));
+    });
+    // Half of the ten seconds the index waits by itself.
+    let left = answered.recv_timeout(std::time::Duration::from_secs(5));
+    drop(writer);
+    worker.join().unwrap();
+    let left = left.expect("the answer waited for the writer").unwrap();
+    assert_eq!(left.reindex_pending, 1, "left recorded: {left:?}");
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+    assert!(tantivy_hits(&dir, "okapi").is_empty(), "not written yet");
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(tantivy_hits(&dir, "okapi").len(), 1);
+}
+
 /// The receive path of the HTTP handler brings the indexes up to
 /// date and leaves the scrub recorded, for a run after the answer.
 #[test]

@@ -22,6 +22,23 @@ thread_local! {
     // How many batch writes to Tantivy this thread asked for.
     pub(crate) static TANTIVY_BATCHES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    // Called once on this thread by the next batch removal from HNSW that
+    // found something to remove, before it takes the index's lock: for the
+    // test that writes a vector at that moment.
+    pub(crate) static BEFORE_HNSW_REMOVAL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What [`SqliteStore::with_hnsw_lock_waiting`] did.
+enum HnswLocked<R> {
+    /// The index was opened under its lock, `f` ran, and it was saved.
+    Done(R),
+    /// Another holder has the lock, and the caller did not want to wait.
+    Busy,
+    /// No index to work on: a database in memory, a lock file that could
+    /// not be made or locked, an index that could not be opened (marked
+    /// dirty then).
+    Unavailable,
 }
 
 /// Byte cap on canonical `content` after a `MergeInto` append.
@@ -2954,22 +2971,47 @@ impl SqliteStore {
     where
         F: FnOnce(&mut crate::store::hnsw::HnswIndex) -> R,
     {
+        match self.with_hnsw_lock_waiting(dims, true, f) {
+            HnswLocked::Done(result) => Some(result),
+            HnswLocked::Busy | HnswLocked::Unavailable => None,
+        }
+    }
+
+    /// [`Self::with_hnsw_lock`] for a caller that says whether to wait for
+    /// a lock another holder has (another process that writes the index:
+    /// a rebuild holds it for as long as it takes). Without `wait` the
+    /// lock is asked for once and [`HnswLocked::Busy`] says it was taken;
+    /// nothing is marked dirty for that.
+    fn with_hnsw_lock_waiting<F, R>(&self, dims: usize, wait: bool, f: F) -> HnswLocked<R>
+    where
+        F: FnOnce(&mut crate::store::hnsw::HnswIndex) -> R,
+    {
         let hnsw_path = self.hnsw_path();
         if self.db_path.to_str() == Some(":memory:") {
-            return None;
+            return HnswLocked::Unavailable;
         }
 
         let lock_path = hnsw_path.with_extension("usearch.lock");
-        let lock_file = std::fs::File::create(&lock_path).ok()?;
+        let Ok(lock_file) = std::fs::File::create(&lock_path) else {
+            return HnswLocked::Unavailable;
+        };
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+            let how = if wait {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_EX | libc::LOCK_NB
+            };
+            let rc = unsafe { libc::flock(lock_file.as_raw_fd(), how) };
             if rc != 0 {
                 let error = std::io::Error::last_os_error();
+                if !wait && error.kind() == std::io::ErrorKind::WouldBlock {
+                    return HnswLocked::Busy;
+                }
                 tracing::debug!(error = %error, "HNSW flock(LOCK_EX) failed");
                 tracing::warn!(kind = ?error.kind(), "HNSW flock(LOCK_EX) failed");
-                return None;
+                return HnswLocked::Unavailable;
             }
         }
 
@@ -2980,7 +3022,7 @@ impl SqliteStore {
                 tracing::debug!(error = %e, "HNSW index open failed");
                 tracing::warn!("HNSW index open failed; index marked dirty");
                 crate::store::hnsw::HnswIndex::mark_dirty(&hnsw_path);
-                return None;
+                return HnswLocked::Unavailable;
             }
         };
         let result = f(&mut index);
@@ -2997,7 +3039,7 @@ impl SqliteStore {
         }
         drop(lock_file);
 
-        Some(result)
+        HnswLocked::Done(result)
     }
 
     /// Fire-and-forget: update HNSW index after a write (if embedding available).
@@ -3144,9 +3186,12 @@ impl SqliteStore {
     /// for a database in memory, which has no index); `false` when the
     /// index was marked dirty instead, and when its writer stayed locked
     /// (nothing written, not marked dirty: the caller calls again).
+    /// `writer_wait` is how long a writer another handle holds is waited
+    /// for; `None` is the index's own wait.
     pub(super) fn write_many_to_tantivy(
         &self,
         read: impl FnOnce() -> (Vec<super::tantivy_fts::IndexedDoc>, Vec<String>),
+        writer_wait: Option<std::time::Duration>,
     ) -> bool {
         if self.db_path.to_str() == Some(":memory:") {
             return true;
@@ -3166,7 +3211,7 @@ impl SqliteStore {
             return false;
         }
         let mut written = false;
-        self.with_tantivy(|t| match t.write_many(read) {
+        self.with_tantivy(|t| match t.write_many_within(read, writer_wait) {
             Ok(done) => written = done,
             Err(error) => {
                 tracing::debug!(error = %error, "tantivy batch write failed");
@@ -3209,24 +3254,53 @@ impl SqliteStore {
         purged
     }
 
-    /// [`Self::remove_from_hnsw`] for several ids under one lock: the index
-    /// is opened and saved once. Does nothing for an empty list. Returns
-    /// whether the ids are out of the index (always for an empty list and
-    /// for a database in memory); `false` when it was marked dirty instead.
-    pub(super) fn remove_many_from_hnsw(&self, ids: &[&str]) -> bool {
-        if ids.is_empty() {
+    /// Takes out of HNSW every id of `ids` that has no vector row, under
+    /// one lock: the index is opened and saved once. Returns whether HNSW
+    /// now holds none of them that has no vector row (always for an empty
+    /// list and for a database in memory); `false` when the index was
+    /// marked dirty instead, and when its lock was taken and the caller
+    /// did not want to wait (`wait`; nothing is marked dirty then, and the
+    /// caller calls again).
+    ///
+    /// Whether an id has a vector row is asked once the lock is held.
+    /// Whoever writes a vector writes its row first and the HNSW entry
+    /// after it, under the same lock: asked before the lock, an id could
+    /// get its row and its entry while this call waited, and the entry
+    /// would then be removed here although the row is there. (A first
+    /// look without the lock only saves opening and saving the index when
+    /// every id has its row.)
+    pub(super) fn remove_unvectored_from_hnsw(&self, ids: &[&str], wait: bool) -> bool {
+        let has_vector = |id: &str| {
+            let has: rusqlite::Result<bool> = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM vec_memories WHERE id = ?1)",
+                rusqlite::params![id],
+                |row| row.get(0),
+            );
+            matches!(has, Ok(true))
+        };
+        if ids.iter().all(|id| has_vector(id)) {
             return true;
         }
         #[cfg(test)]
-        if FAIL_HNSW_BATCH.with(|fail| fail.get()) {
-            return false;
+        {
+            if FAIL_HNSW_BATCH.with(|fail| fail.get()) {
+                return false;
+            }
+            if let Some(hook) = BEFORE_HNSW_REMOVAL.with(|hook| hook.borrow_mut().take()) {
+                hook();
+            }
         }
-        let removed = self.with_hnsw_lock(self.dims, |index| {
-            ids.iter().try_for_each(|id| index.delete(id))
+        if self.db_path.to_str() == Some(":memory:") {
+            return true;
+        }
+        let removed = self.with_hnsw_lock_waiting(self.dims, wait, |index| {
+            ids.iter()
+                .filter(|id| !has_vector(id))
+                .try_for_each(|id| index.delete(id))
         });
         match removed {
-            Some(Ok(())) => true,
-            Some(Err(error)) => {
+            HnswLocked::Done(Ok(())) => true,
+            HnswLocked::Done(Err(error)) => {
                 tracing::debug!(error = %error, "HNSW batch delete failed");
                 tracing::warn!(
                     ids = ids.len(),
@@ -3235,10 +3309,11 @@ impl SqliteStore {
                 crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
                 false
             }
-            None => {
-                if self.db_path.to_str() == Some(":memory:") {
-                    return true;
-                }
+            HnswLocked::Busy => {
+                tracing::debug!("HNSW lock is taken; the batch delete is left for a later call");
+                false
+            }
+            HnswLocked::Unavailable => {
                 tracing::warn!(
                     ids = ids.len(),
                     "HNSW batch delete skipped (index unavailable); marking dirty"

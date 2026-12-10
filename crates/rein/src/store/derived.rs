@@ -72,6 +72,33 @@ fn layer_text(derived: &DerivedMemory) -> &'static str {
 
 const NEEDS_TRANSACTION: &str = "a derived memory is written inside its upload's transaction";
 
+/// How long a refresh of the side indexes waits for a Tantivy writer or
+/// an HNSW lock another holder has (another process: a removal command, a
+/// rebuild).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexWait {
+    /// As long as the indexes wait by themselves: Tantivy's writer for
+    /// its own wait, the HNSW lock until it is free.
+    Patient,
+    /// For a caller that is about to answer a request: at most this long
+    /// for Tantivy's writer, and not at all for the HNSW lock, which can
+    /// only be waited for without a bound.
+    AtMost(std::time::Duration),
+}
+
+impl IndexWait {
+    fn for_the_tantivy_writer(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Patient => None,
+            Self::AtMost(wait) => Some(wait),
+        }
+    }
+
+    fn for_the_hnsw_lock(self) -> bool {
+        self == Self::Patient
+    }
+}
+
 impl SqliteStore {
     fn require_transaction(&self) -> ReinResult<()> {
         if self.conn.is_autocommit() {
@@ -311,12 +338,15 @@ impl SqliteStore {
     /// stayed locked, a rebuild is running, a row could not be read, the
     /// write failed). The caller keeps its record of the ids then and
     /// calls again.
-    pub(crate) fn refresh_derived_tantivy(&self, ids: &[&str]) -> bool {
+    ///
+    /// `wait` is how long a writer or a lock another holder has is waited
+    /// for ([`IndexWait`]).
+    pub(crate) fn refresh_derived_tantivy(&self, ids: &[&str], wait: IndexWait) -> bool {
         if ids.is_empty() {
             return true;
         }
         let read_all = std::cell::Cell::new(true);
-        let indexed = self.write_many_to_tantivy(|| {
+        let read = || {
             let mut docs = Vec::new();
             let mut gone = Vec::new();
             let mut unreadable = false;
@@ -354,7 +384,8 @@ impl SqliteStore {
                 read_all.set(false);
             }
             (docs, gone)
-        });
+        };
+        let indexed = self.write_many_to_tantivy(read, wait.for_the_tantivy_writer());
         indexed && read_all.get()
     }
 
@@ -363,19 +394,10 @@ impl SqliteStore {
     /// gone, after their transactions committed. Nothing fails the caller.
     ///
     /// Returns whether HNSW now holds none of them; `false` when it could
-    /// not be written and was marked dirty instead.
-    pub(crate) fn refresh_derived_hnsw(&self, ids: &[&str]) -> bool {
-        let mut unvectored: Vec<&str> = Vec::new();
-        for id in ids {
-            let has_vector: rusqlite::Result<bool> = self.conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM vec_memories WHERE id = ?1)",
-                rusqlite::params![id],
-                |row| row.get(0),
-            );
-            if !matches!(has_vector, Ok(true)) {
-                unvectored.push(id);
-            }
-        }
-        self.remove_many_from_hnsw(&unvectored)
+    /// not be written and was marked dirty instead, and when its lock was
+    /// taken and `wait` says not to wait for it (not marked dirty: the
+    /// caller keeps its record and calls again).
+    pub(crate) fn refresh_derived_hnsw(&self, ids: &[&str], wait: IndexWait) -> bool {
+        self.remove_unvectored_from_hnsw(ids, wait.for_the_hnsw_lock())
     }
 }
