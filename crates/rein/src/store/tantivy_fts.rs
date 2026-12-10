@@ -58,6 +58,16 @@ fn writer_wait() -> std::time::Duration {
     WRITER_WAIT
 }
 
+/// How many files of the index this process can have open at once while
+/// it writes: a rebuild writes with up to [`BATCH_WRITER_MAX_THREADS`]
+/// threads, each a segment of its own, while one merge writes another; a
+/// segment is one file per component; and the writer holds its lock file
+/// and the index's meta file. A segment that is only read holds no
+/// descriptor: its files are mapped and closed.
+pub(crate) fn descriptors_while_writing() -> usize {
+    (BATCH_WRITER_MAX_THREADS + 1) * tantivy::SegmentComponent::iterator().count() + 2
+}
+
 /// One document for [`TantivyFts::write_many`]; `keywords` is the stored
 /// JSON array text, as for [`TantivyFts::insert`].
 pub struct IndexedDoc {

@@ -1589,35 +1589,275 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
         })
     };
 
-    // Graceful shutdown: accept loop stops on Ctrl-C (and SIGTERM on Unix) so
-    // in-flight connections get a chance to finish instead of being torn down.
-    loop {
-        let accept = tokio::select! {
-            res = listener.accept() => res,
-            _ = crate::service::shutdown_signal() => {
-                tracing::info!("rein HTTP server: shutdown signal received, stopping accept loop");
-                eprintln!("rein HTTP server: shutting down gracefully");
-                cancel.cancel();
-                crate::service::remove_pid(pid_name);
-                break;
+    let most_connections = connection_cap_for();
+    tracing::info!(
+        connections = most_connections,
+        "rein HTTP server: connections served at a time, from the open-file limit"
+    );
+    let permits = Arc::new(tokio::sync::Semaphore::new(most_connections));
+    // The accept loop stops on Ctrl-C (and SIGTERM on Unix), so that
+    // connections in flight get a chance to finish instead of being torn
+    // down.
+    accept_loop(
+        &listener,
+        permits,
+        crate::service::shutdown_signal(),
+        move |stream, addr| {
+            tracing::debug!("connection from {addr}");
+            let svc = make_service(addr);
+            async move {
+                // A client that goes away or sends no request is no fault
+                // of the server's: not at WARN, which any caller could
+                // fill.
+                if let Err(e) = serve_http_connection(stream, svc, HTTP_TIMEOUTS).await {
+                    tracing::debug!("connection error: {e}");
+                }
             }
-        };
-        let (stream, addr) = match accept {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("http accept error: {e}");
-                continue;
-            }
-        };
-        tracing::debug!("connection from {addr}");
-        let svc = make_service(addr);
-        tokio::spawn(async move {
-            if let Err(e) = serve_http_connection(stream, svc, HTTP_TIMEOUTS).await {
-                tracing::warn!("connection error: {e}");
-            }
-        });
-    }
+        },
+    )
+    .await;
+    tracing::info!("rein HTTP server: shutdown signal received, stopping accept loop");
+    eprintln!("rein HTTP server: shutting down gracefully");
+    cancel.cancel();
+    crate::service::remove_pid(pid_name);
     Ok(())
+}
+
+/// Something connections are accepted from: the listener, or a test's
+/// stand-in for one that fails.
+pub(crate) trait Accepts {
+    type Conn: Send + 'static;
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<Output = std::io::Result<(Self::Conn, std::net::SocketAddr)>> + Send;
+}
+
+impl Accepts for tokio::net::TcpListener {
+    type Conn = tokio::net::TcpStream;
+    async fn accept(&self) -> std::io::Result<(Self::Conn, std::net::SocketAddr)> {
+        tokio::net::TcpListener::accept(self).await
+    }
+}
+
+/// The first wait after a connection could not be accepted, and the
+/// longest.
+pub(crate) const ACCEPT_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const ACCEPT_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Counts something that can happen at any rate and says when a line
+/// about it is due: at the first, and after that once per
+/// [`crate::mcp::device_push::FAILURE_WINDOW`], with how many there were
+/// since the last line.
+#[derive(Default)]
+pub(crate) struct WindowCount {
+    counted: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+}
+
+impl WindowCount {
+    pub(crate) const fn new() -> Self {
+        Self {
+            counted: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Counts one at `now`. Returns the count to report when a line is
+    /// due.
+    pub(crate) fn record(&self, now: std::time::Instant) -> Option<u64> {
+        let mut counted = self
+            .counted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match counted.as_mut() {
+            None => {
+                *counted = Some((now, 0));
+                Some(1)
+            }
+            Some((logged_at, since)) => {
+                *since += 1;
+                if now.saturating_duration_since(*logged_at)
+                    < crate::mcp::device_push::FAILURE_WINDOW
+                {
+                    return None;
+                }
+                let count = *since;
+                *logged_at = now;
+                *since = 0;
+                Some(count)
+            }
+        }
+    }
+}
+
+/// The connections of this process that could not be accepted.
+static ACCEPT_ERRORS: WindowCount = WindowCount::new();
+
+/// Accepts connections from `listener` until `shutdown` completes, and
+/// has each served by the future `serve` makes for it, on a task of its
+/// own.
+///
+/// A permit of `permits` is taken before a connection is accepted and
+/// held until its task ends, so no more connections are open at a time
+/// than there are permits; further clients wait in the listener's queue.
+///
+/// When a connection cannot be accepted (the process is out of file
+/// descriptors, the kernel out of buffers), the listener stays readable
+/// and asking again at once would spin: the loop waits
+/// [`ACCEPT_RETRY_FIRST`] first, twice as long after each further error
+/// up to [`ACCEPT_RETRY_MOST`], and from the start again after a
+/// connection was accepted. The errors are counted and reported as one
+/// WARN line per ten minutes, the error itself at DEBUG.
+///
+/// `shutdown` ends the loop also while it waits for a permit or after an
+/// error.
+pub(crate) async fn accept_loop<A, F, Fut>(
+    listener: &A,
+    permits: Arc<tokio::sync::Semaphore>,
+    shutdown: impl std::future::Future<Output = ()>,
+    mut serve: F,
+) where
+    A: Accepts,
+    F: FnMut(A::Conn, std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::pin!(shutdown);
+    let mut wait = ACCEPT_RETRY_FIRST;
+    loop {
+        let permit = tokio::select! {
+            permit = permits.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                // The semaphore was closed: nothing more is served.
+                Err(_) => return,
+            },
+            _ = &mut shutdown => return,
+        };
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = &mut shutdown => return,
+        };
+        match accepted {
+            Ok((stream, addr)) => {
+                wait = ACCEPT_RETRY_FIRST;
+                let serving = serve(stream, addr);
+                tokio::spawn(async move {
+                    serving.await;
+                    drop(permit);
+                });
+            }
+            Err(error) => {
+                drop(permit);
+                tracing::debug!(error = %error, "http accept error");
+                if let Some(errors) = ACCEPT_ERRORS.record(std::time::Instant::now()) {
+                    tracing::warn!(
+                        errors,
+                        "connections could not be accepted; the server waits before it \
+                         accepts again (one line per ten minutes)"
+                    );
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = &mut shutdown => return,
+                }
+                wait = wait.saturating_mul(2).min(ACCEPT_RETRY_MOST);
+            }
+        }
+    }
+}
+
+/// How many connections the server has open at a time, from the number
+/// of file descriptors the process may have open (`descriptor_limit`,
+/// the soft `RLIMIT_NOFILE`): each connection is one descriptor, and what
+/// the rest of the process needs is taken off first:
+///
+/// - `open_now`: what is open when the server starts to accept (standard
+///   streams, the listener, the log, what the runtime holds);
+/// - three per pooled database connection (`pooled_connections`): the
+///   database file, its write-ahead log and its shared-memory file;
+/// - `index_files`: the files of the full-text index that are open at
+///   once while it is written
+///   (`store::tantivy_fts::descriptors_while_writing`);
+/// - two for the vector index, which is read and written as a whole.
+///
+/// `None` when the limit leaves nothing: the caller then serves one
+/// connection at a time and says so.
+pub(crate) fn connection_cap(
+    descriptor_limit: u64,
+    open_now: u64,
+    pooled_connections: u64,
+    index_files: u64,
+) -> Option<usize> {
+    let reserve = open_now
+        .saturating_add(pooled_connections.saturating_mul(3))
+        .saturating_add(index_files)
+        .saturating_add(2);
+    let left = descriptor_limit
+        .checked_sub(reserve)
+        .filter(|left| *left > 0)?;
+    Some(
+        usize::try_from(left)
+            .unwrap_or(usize::MAX)
+            .min(tokio::sync::Semaphore::MAX_PERMITS),
+    )
+}
+
+/// The soft limit on open file descriptors of this process; `None` when
+/// it cannot be read or there is none.
+#[cfg(unix)]
+fn descriptor_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` writes one `rlimit` through the pointer, which
+    // is to a live value of that type.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    // `rlim_t` is not `u64` on every target.
+    #[allow(clippy::unnecessary_cast)]
+    let soft = limit.rlim_cur as u64;
+    (read == 0 && limit.rlim_cur != libc::RLIM_INFINITY).then_some(soft)
+}
+
+#[cfg(not(unix))]
+fn descriptor_limit() -> Option<u64> {
+    None
+}
+
+/// How many file descriptors this process has open now; `None` where the
+/// system does not list them.
+fn open_descriptors() -> Option<u64> {
+    let listed = std::fs::read_dir("/dev/fd").ok()?.count();
+    // The listing itself held one.
+    Some(u64::try_from(listed.saturating_sub(1)).unwrap_or(u64::MAX))
+}
+
+/// [`connection_cap`] for this process. Without a limit there is no cap.
+/// When the open descriptors cannot be counted, half the limit is taken
+/// as in use. When the limit leaves nothing for connections, one is
+/// served at a time and a WARN line says so, with the numbers.
+fn connection_cap_for() -> usize {
+    let Some(limit) = descriptor_limit() else {
+        return tokio::sync::Semaphore::MAX_PERMITS;
+    };
+    let open_now = open_descriptors().unwrap_or(limit / 2);
+    let pooled = crate::store::pool::default_pool_size()
+        + crate::store::pool::default_feedback_queue_pool_size();
+    let index_files = crate::store::tantivy_fts::descriptors_while_writing();
+    let cap = connection_cap(
+        limit,
+        open_now,
+        u64::try_from(pooled).unwrap_or(u64::MAX),
+        u64::try_from(index_files).unwrap_or(u64::MAX),
+    );
+    cap.unwrap_or_else(|| {
+        tracing::warn!(
+            limit,
+            open_now,
+            pooled_connections = pooled,
+            index_files,
+            "the open-file limit of this process leaves no descriptor for connections: one \
+             connection is served at a time. Raise the limit (`ulimit -n`)"
+        );
+        1
+    })
 }
 
 /// How long the HTTP server waits for a client that has connected.
@@ -1678,10 +1918,18 @@ where
 ///   here (`hyper_util::rt::TokioTimer`); without one the timeout is
 ///   ignored.
 ///
+/// - On HTTP/2, the server sends a ping when it has received nothing for
+///   `timeouts.header_read`, and closes the connection when the ping is
+///   not answered within `timeouts.first_request`: a client that is gone,
+///   or that stopped reading and writing, does not keep its connection. A
+///   client that is there answers pings without its application doing
+///   anything, so an HTTP/2 connection that is merely idle stays open for
+///   as long as the client keeps it; what bounds those is the number of
+///   connections the server has open at a time ([`connection_cap`]).
+///
 /// A request whose head has arrived is not timed here: a response may
 /// stream for as long as it likes. The body of a request has its own limit
-/// (`rest::BODY_READ_TIMEOUT`). An HTTP/2 connection that is open and
-/// idle after its first request is not closed by either rule.
+/// (`rest::BODY_READ_TIMEOUT`).
 pub(crate) async fn serve_http_connection<I, S, B>(
     stream: I,
     service: S,
@@ -1711,6 +1959,11 @@ where
         .http1()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(timeouts.header_read);
+    builder
+        .http2()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .keep_alive_interval(Some(timeouts.header_read))
+        .keep_alive_timeout(timeouts.first_request);
     let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
     tokio::pin!(connection);
     tokio::select! {
@@ -3080,5 +3333,272 @@ rein_update: props[content,id,importance] req[content,id]";
         .await;
         assert!(read.starts_with("HTTP/1.1 200 OK"), "{read}");
         assert!(read.ends_with("late"), "{read}");
+    }
+
+    // ── how many connections are served, and a listener that fails ───────
+
+    /// A connection is served only while a permit is free: with two
+    /// permits the third connection waits in the listener's queue until
+    /// one of the first two has ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_more_connections_are_served_at_a_time_than_there_are_permits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = Arc::new(AtomicUsize::new(0));
+        let counting = served.clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let accepting = tokio::spawn(async move {
+            accept_loop(
+                &listener,
+                Arc::new(tokio::sync::Semaphore::new(2)),
+                async {
+                    let _ = stopped.await;
+                },
+                move |mut stream: tokio::net::TcpStream, _| {
+                    counting.fetch_add(1, Ordering::SeqCst);
+                    // Served until the client closes.
+                    async move {
+                        let mut byte = [0u8; 1];
+                        let _ = stream.read(&mut byte).await;
+                    }
+                },
+            )
+            .await;
+        });
+        let wait_for = |count: usize| {
+            let served = served.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while served.load(Ordering::SeqCst) < count {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{count} connections were never served"));
+            }
+        };
+        let first = tokio::net::TcpStream::connect(address).await.unwrap();
+        let _second = tokio::net::TcpStream::connect(address).await.unwrap();
+        let _third = tokio::net::TcpStream::connect(address).await.unwrap();
+        wait_for(2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(served.load(Ordering::SeqCst), 2, "the third waits");
+        drop(first);
+        wait_for(3).await;
+        stop.send(()).unwrap();
+        accepting.await.unwrap();
+    }
+
+    /// A listener that fails `fail` times and then has nothing more.
+    struct FailingListener {
+        fail: usize,
+        asked: std::sync::Mutex<Vec<tokio::time::Instant>>,
+    }
+
+    impl Accepts for FailingListener {
+        type Conn = tokio::io::DuplexStream;
+        async fn accept(&self) -> std::io::Result<(Self::Conn, std::net::SocketAddr)> {
+            let asked = {
+                let mut asked = self.asked.lock().unwrap();
+                asked.push(tokio::time::Instant::now());
+                asked.len()
+            };
+            if asked <= self.fail {
+                tokio::task::yield_now().await;
+                // "Too many open files".
+                return Err(std::io::Error::from_raw_os_error(24));
+            }
+            std::future::pending().await
+        }
+    }
+
+    /// After a connection could not be accepted the loop waits before it
+    /// asks again, each time twice as long up to a second, and it still
+    /// ends at once when the server is told to stop.
+    #[tokio::test]
+    async fn the_accept_loop_waits_longer_after_each_error_and_still_stops() {
+        let listener = Arc::new(FailingListener {
+            fail: 5,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let accepting = tokio::spawn({
+            let listener = listener.clone();
+            async move {
+                accept_loop(
+                    &*listener,
+                    Arc::new(tokio::sync::Semaphore::new(4)),
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |_conn: tokio::io::DuplexStream, _| async {},
+                )
+                .await;
+            }
+        });
+        while listener.asked.lock().unwrap().len() < 6 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let asked = listener.asked.lock().unwrap().clone();
+        let waits: Vec<std::time::Duration> =
+            asked.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let mut expected = ACCEPT_RETRY_FIRST;
+        for (n, wait) in waits.iter().enumerate() {
+            assert!(
+                *wait >= expected,
+                "wait {n} was {wait:?}, not {expected:?}: {waits:?}"
+            );
+            expected = (expected * 2).min(ACCEPT_RETRY_MOST);
+        }
+        assert_eq!(expected, ACCEPT_RETRY_MOST, "the longest wait was reached");
+        stop.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), accepting)
+            .await
+            .expect("the loop ends when told to stop")
+            .unwrap();
+    }
+
+    /// With no permit free the loop accepts nothing, and still ends when
+    /// the server is told to stop.
+    #[tokio::test]
+    async fn the_accept_loop_stops_while_it_waits_for_a_permit() {
+        let listener = Arc::new(FailingListener {
+            fail: 0,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let accepting = tokio::spawn({
+            let listener = listener.clone();
+            async move {
+                accept_loop(
+                    &*listener,
+                    Arc::new(tokio::sync::Semaphore::new(0)),
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |_conn: tokio::io::DuplexStream, _| async {},
+                )
+                .await;
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            listener.asked.lock().unwrap().is_empty(),
+            "nothing is accepted without a permit"
+        );
+        stop.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), accepting)
+            .await
+            .expect("the loop ends when told to stop")
+            .unwrap();
+    }
+
+    /// An HTTP/2 client that has sent a request and then stops answering
+    /// (it acknowledges no ping) is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_http2_client_that_stops_answering_is_dropped() {
+        let address = slow_client_server().await;
+        let mut first = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        // An empty SETTINGS frame.
+        first.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        // HEADERS on stream 1, end of headers and of the stream:
+        // `:method GET`, `:scheme http`, `:path /` from the static table.
+        first.extend_from_slice(&[0, 0, 3, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84]);
+        let (read, closed) = send_and_wait(address, &first).await;
+        assert!(read.contains("ok"), "the request was answered: {read:?}");
+        assert!(closed, "the connection stayed open");
+    }
+
+    /// An HTTP/2 client that is there keeps its connection: a response
+    /// that takes longer than the ping interval and the wait for its
+    /// answer together arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_http2_client_that_answers_keeps_a_slow_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service =
+                hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::Full::new(bytes::Bytes::from_static(b"late")),
+                    ))
+                });
+            let _ = serve_http_connection(
+                stream,
+                service,
+                HttpTimeouts {
+                    first_request: std::time::Duration::from_millis(300),
+                    header_read: std::time::Duration::from_millis(300),
+                },
+            )
+            .await;
+        });
+        let client = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let answer = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .expect("the response arrives");
+        assert_eq!(answer.version(), reqwest::Version::HTTP_2);
+        assert_eq!(answer.text().await.unwrap(), "late");
+    }
+
+    #[test]
+    fn the_connection_cap_is_what_the_descriptor_limit_leaves() {
+        // 256 descriptors, 20 open, 12 pooled connections, 74 index files.
+        assert_eq!(
+            connection_cap(256, 20, 12, 74),
+            Some(256 - 20 - 36 - 74 - 2)
+        );
+        // A limit that leaves nothing.
+        assert_eq!(connection_cap(132, 20, 12, 74), None);
+        assert_eq!(connection_cap(133, 20, 12, 74), Some(1));
+        assert_eq!(connection_cap(0, 0, 0, 0), None);
+        // A huge limit is as many permits as a semaphore can hold.
+        assert_eq!(
+            connection_cap(u64::MAX, 0, 0, 0),
+            Some(tokio::sync::Semaphore::MAX_PERMITS)
+        );
+        // What this build reserves leaves a usable number at the lowest
+        // limit a service usually starts with (256, launchd's default),
+        // with as much open at start as a server has (a few dozen).
+        let pooled = crate::store::pool::default_pool_size()
+            + crate::store::pool::default_feedback_queue_pool_size();
+        let index_files = crate::store::tantivy_fts::descriptors_while_writing();
+        let at_256 = connection_cap(256, 40, pooled as u64, index_files as u64);
+        assert!(
+            at_256.is_some_and(|cap| cap >= 64),
+            "{at_256:?} connections at a limit of 256 ({pooled} pooled, {index_files} index files)"
+        );
+        // This process: a limit that can be read gives a cap within it.
+        if let Some(limit) = descriptor_limit() {
+            let cap = connection_cap_for();
+            assert!(cap >= 1 && cap as u64 <= limit.max(1), "{cap} of {limit}");
+            assert!(open_descriptors().is_some_and(|open| open >= 3));
+        }
+    }
+
+    #[test]
+    fn a_window_count_reports_the_first_and_then_once_per_window() {
+        let count = WindowCount::new();
+        let start = std::time::Instant::now();
+        assert_eq!(count.record(start), Some(1));
+        for _ in 0..40 {
+            assert_eq!(
+                count.record(start + std::time::Duration::from_secs(1)),
+                None
+            );
+        }
+        let later = start + crate::mcp::device_push::FAILURE_WINDOW;
+        assert_eq!(count.record(later), Some(41), "none is lost");
+        assert_eq!(count.record(later), None);
     }
 }
