@@ -37,6 +37,7 @@ this REST server's alias.)
 | Public read | Route-specific inventory auth is public; still subject to server-level HTTP auth. |
 | Protected read | Requires `REIN_HTTP_TOKEN` on sensitive reads when configured. |
 | Mutation marker | Requires `x-rein-action: 1`; body size is capped by `REIN_REST_MAX_BODY_BYTES`. |
+| Device token | `POST /api/sync/push` only: the token of a device of this hub in `Authorization: Bearer`, plus the mutation marker. No other credential opens the route, and the token opens no other route. |
 
 ## Routes
 
@@ -76,6 +77,7 @@ this REST server's alias.)
 | `POST` | `/api/resummerize` | Mutation marker | Canonical recompression counters and skip flags. |
 | `POST` | `/api/cold_archive/refresh` | Mutation marker | One-memory archival summary refresh outcome. |
 | `POST` | `/api/ingest_session` | Mutation marker | Session ingestion counts, artifact id, and episode id. |
+| `POST` | `/api/sync/push` | Device token | A hub receives a device's push: one result per item. See below. |
 | `GET` | `/api/memoirs` | Public read | Named knowledge graph list. |
 | `GET` | `/api/memoirs/{name}` | Public read | Memoir metadata plus concept/link export data. |
 | `GET` | `/api/memoirs/{name}/export?format=...` | Public read | Memoir export as JSON, ASCII, or DOT text. |
@@ -87,6 +89,93 @@ this REST server's alias.)
 | `GET` | `/api/artifacts/{id}` | Protected read | Artifact detail; `include_transcript=true` can return raw transcript data. |
 
 Test-support-only route families are intentionally excluded.
+
+## `POST /api/sync/push` (hub)
+
+Served by a database that is a hub (`rein hub server enable`); `/v1/sync/push`
+is the same route. The caller is a device, identified only by its token
+(`rein hub device add`) in `Authorization: Bearer <token>`. A cookie or
+`x-rein-token` is not read for it, and the owner token, an OAuth bearer, a
+loopback peer and the `public` policy do not open the route. The request also
+needs `x-rein-action: 1`.
+
+Request body (JSON, protocol version 1):
+
+```json
+{
+  "protocol": 1,
+  "items": [
+    {
+      "op": "upsert",
+      "origin_id": "01JEXAMPLEDEVICEMEMORYID00",
+      "rev": 12,
+      "content_hash": "ignored by the hub",
+      "supersedes": [],
+      "topic": "deploys",
+      "summary": "VPN first",
+      "content": "The deploy needs the VPN.",
+      "keywords": ["vpn"],
+      "importance": "medium",
+      "layer": "LTM",
+      "source": "hook",
+      "created_at": "2026-03-02T10:00:00+00:00",
+      "updated_at": "2026-03-02T10:00:00+00:00",
+      "contributors": [
+        {
+          "agent": "codex",
+          "project": "app",
+          "origin": "hook",
+          "first_seen": "2026-03-02T10:00:00+00:00",
+          "last_seen": "2026-03-02T10:00:00+00:00"
+        }
+      ]
+    },
+    { "op": "withdraw", "origin_id": "01JEXAMPLEDEVICEMEMORYID01", "rev": 13 },
+    { "op": "forget", "origin_id": "01JEXAMPLEDEVICEMEMORYID02", "rev": 14 }
+  ]
+}
+```
+
+`origin_id` is the memory's id on the device. `rev` is the device's revision
+counter; an item is applied only when its `rev` is above the last one the hub
+recorded for that device and id. `layer` and `content_hash` are not looked at.
+
+Response `200` (`Cache-Control: no-store`):
+
+```json
+{
+  "protocol": 1,
+  "results": [
+    { "origin_id": "01JEXAMPLEDEVICEMEMORYID00", "status": "stored", "reason": null, "rev": 12, "not_removed": [] }
+  ]
+}
+```
+
+| `status` | Meaning |
+|---|---|
+| `stored` | The upload was written. |
+| `unchanged` | The upload was already held with the same fields and contributors; its `rev` was recorded. |
+| `removed` | A withdraw or forget was applied (also for an id the hub did not hold). |
+| `stale` | The item's `rev` is not above the recorded one; `rev` in the result is the recorded one. Nothing changed. |
+| `rejected` | The item did not pass validation (`reason`: `invalid` or `too_large`). Nothing changed. |
+
+`not_removed` names the ids of an upsert's `supersedes` that the hub kept
+because the upsert's `rev` is not above theirs. An item that failed inside the
+hub has no result; the device keeps it pending.
+
+| Status | When |
+|---|---|
+| `401` | No token, or a malformed, unknown or revoked one. The body says nothing more. |
+| `403` | The mutation marker is missing. |
+| `413` | The body is over the REST body limit. |
+| `400` | The body is not a push request, or `protocol` is not 1. |
+| `503` | The database is not a hub, lacks a hub table, or the token could not be looked up. |
+| `500` | A failure inside the server; fixed text. |
+
+Item limits: content 256 KiB, topic and summary 64 KiB each, a keyword 256
+bytes, a contributor field 256 bytes, `origin_id` 128 bytes; `importance` and
+`source` must be stored spellings and the times RFC 3339. See the manual,
+"Running A Hub".
 
 ## `/api/adaptive` ARS Acceleration Shape
 

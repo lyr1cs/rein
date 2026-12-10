@@ -1,5 +1,7 @@
-//! Wire types of the hub push protocol. Provisional until the hub's handler
-//! has been driven by this client.
+//! Wire types of the hub push protocol, version 1: what a device sends
+//! (`hub::push`) and what a hub answers (`hub::server::ingest`, behind
+//! `POST /api/sync/push`). The end-to-end tests in `hub/server/e2e_tests.rs`
+//! drive the one against the other.
 
 use serde::{Deserialize, Serialize};
 

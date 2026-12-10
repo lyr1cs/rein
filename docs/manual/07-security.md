@@ -181,6 +181,40 @@ deployment must avoid remote LLM calls.
 - Probe requests carry the configured key to the configured endpoint only;
   error strings never include response bodies.
 
+## Hub Device Tokens
+
+A database made a hub (`rein hub server enable`) receives pushes from devices
+at `POST /api/sync/push`. See "Running A Hub" in
+[Operations](06-operations.md#running-a-hub).
+
+- Each device has one static token, made by `rein hub device add` from 32
+  random bytes and printed once, in this form (an invented example):
+  `rhd_EXAMPLE-not-a-real-token-000000000000000000`. The hub stores only its
+  SHA-256 and compares hashes in constant time; the token is in no table, log
+  line or error.
+- The token is accepted only in the `Authorization: Bearer` header, and only
+  for the push route. It does not open any other `/api/*` route, `/mcp` or the
+  GUI. Conversely the owner token, an OAuth bearer, a loopback peer and the
+  `public` policy do not open the push route. The device is the one the token
+  names; nothing in the request body can change it.
+- A valid device token is accepted under every `[server].auth` policy. Under
+  `loopback_only` this one route therefore takes requests from other machines.
+- There is no token rotation and no expiry: to replace a token, revoke the
+  device and add a new one (a new name and a new device id). Revocation counts
+  from the next request; nothing is cached.
+- Failed pushes are not locked out or rate limited; the 256-bit token is the
+  defence. They are logged as one warning per peer and ten minutes, with a
+  count and no token.
+- Run the hub behind TLS and list its public host name in
+  `[server].allowed_hosts`. Without TLS the token and all memory text are
+  readable on the path.
+- A hub database is dedicated to the hub: ordinary writes of memories are
+  refused on it, so nothing but device uploads can put text there.
+- What a forget removes from a hub and what it cannot remove (the vector's
+  bytes in the HNSW file until a rebuild, a cached vector keyed by a text
+  hash, identical text from another device, backups and file system remnants)
+  is listed in the manual section above. Forget is per device.
+
 ## AGPL Network-Use Notice
 
 Rein is licensed under AGPL-3.0-or-later. If you modify Rein and let users

@@ -570,11 +570,14 @@ Invariants").
 
 ### Before you enable
 
-- The wire protocol is provisional (`crates/rein/src/hub/protocol.rs`), and
-  rein does not yet ship the receiving side. Enabling is only useful against a
-  hub built from the matching version.
-- No command deletes this device's data from a hub. `rein hub disable` and
-  `rein hub enable --reset` both leave at the hub what was uploaded.
+- The hub is a rein server on a database that was made a hub; see
+  [Running A Hub](#running-a-hub). Device and hub speak protocol version 1
+  (`crates/rein/src/hub/protocol.rs`); a hub answers a request in any other
+  version with 400.
+- No command on the device deletes this device's data from a hub. `rein hub
+  disable` and `rein hub enable --reset` both leave at the hub what was
+  uploaded. Removing it is done on the hub (`rein hub upload forget`, `rein
+  hub device purge`).
 - A hub that is not on this machine is reached through the system's or the
   environment's proxy when one is configured. With `--allow-http` to such a
   hub, that proxy sees the token and the memory text.
@@ -665,7 +668,9 @@ Invariants").
   - while the marker `healed_at` exists: an open of the database recreated a
     hub table, empty, and what the device knew about the hub may be gone. The
     warning says to run `rein hub enable` again, with `--reset` if the record
-    of what the hub holds was lost; `rein hub enable` removes the marker.
+    of what the hub holds was lost; `rein hub enable` removes the marker. (On
+    a hub database the `hub_server` check reports the marker instead, and
+    `rein hub server enable` removes it.)
   - when `hub_sent` or `hub_outbox` holds rows although neither
     `ever_enabled` nor the switch says hub sync was ever used: the settings
     were lost.
@@ -1558,10 +1563,11 @@ next enable can tell the hub about them.
 
 ### Before you upgrade
 
-This version moves the database to schema version 6 on first open, whether or
-not you enable hub sync. A database opened once by this version can no longer
-be opened by rein 1.5.x, so keep a copy of `~/.rein/memories.db` from before
-the upgrade if you may want to go back. After upgrading, restart every running
+This version moves the database to schema version 7 on first open, whether or
+not you enable hub sync or run a hub. The upgrade is one-way: a database
+opened once by this version can no longer be opened by rein 1.5.x, so keep a
+copy of `~/.rein/memories.db` from before the upgrade if you may want to go
+back. After upgrading, restart every running
 rein process (`rein serve`, the GUI and proxy services, every agent's stdio
 MCP server, queue workers): an older process left running cannot open the
 upgraded database and drops fields from queue lines it rewrites. Hub sync is
@@ -1661,6 +1667,244 @@ For maintainers; the names are those in `crates/rein/src/hub/`.
 - **Tests** talk only to a loopback stub started inside the test, through a
   client built without proxies; in the crate's unit tests
   `HubClient::push_body` refuses any other host.
+- **The hub side** is `crates/rein/src/hub/server/` (schema version 7:
+  `hub_devices`, `hub_uploads`, `hub_upload_contributors`, `hub_groups`,
+  `hub_audit`): `mod.rs` (the role, `is_hub`, enable / disable / status /
+  verify / diagnose), `devices.rs` (tokens), `derive.rs` (the pure function
+  from a group of uploads to a memory), `ingest.rs` (applying a push, one
+  transaction per item, and the scrub steps), `operate.rs` (the operator's
+  removals), `origin.rs`, `vectors.rs`. `store/derived.rs` is the one path
+  that writes a hub's memories, and `mcp/device_push.rs` the authentication of
+  a push. See [Running A Hub](#running-a-hub).
+
+## Running A Hub
+
+A hub is a rein server whose database receives what devices push. It keeps
+every upload as a record of the device that sent it, and derives one ordinary
+memory per group of uploads with the same text. This section is for the
+person who runs one. The device's side is [Hub Sync](#hub-sync).
+
+```bash
+# on the hub machine, with a new, empty database
+rein hub server enable
+rein hub device add laptop          # prints the device's token, once
+rein serve --sse                    # behind TLS; see "Network and tokens"
+
+# on the device
+rein keys set REIN_HUB_TOKEN        # paste the token
+rein hub enable --hub https://hub.example
+```
+
+### What a hub database is
+
+- **Dedicated.** A hub database holds nothing but what devices uploaded. `rein
+  hub server enable` is refused on a database that holds memories, unfinished
+  merge jobs or queued hook jobs, and on one where `rein hub enable` is or was
+  used. A database is a device or a hub, never both: `rein hub enable` is
+  refused on a hub.
+- **Derived.** The memories of a hub are computed from the upload records. On a
+  hub every ordinary write of a memory is refused with one fixed message:
+  storing, updating, deleting and forgetting a memory, consolidation, dedup,
+  upgrade, resummerize, session ingest and the hook queue. The adaptive
+  pipeline and the background workers do nothing. Recall and every other read
+  work, feedback that only counts an access is accepted, and `rein gc` runs
+  (it decays strength, and prunes nothing a hub holds: derived memories are
+  long-term).
+- **"The same fact" means identical text.** Two uploads belong to one memory
+  exactly when their content is identical after leading and trailing
+  whitespace is trimmed. There is no similarity threshold on a hub and no
+  merging of near-duplicates. The memory takes topic, summary and source from
+  the earliest upload of the group, the union of the keywords, the highest
+  importance and the union of the contributors.
+- **Whether a database is a hub** is decided by the role setting `rein hub
+  server enable` writes, or by any row in the device, upload or group tables.
+  So a hub that loses its settings table still refuses ordinary writes while
+  it holds a device or an upload; `rein doctor` reports the lost setting and
+  `rein hub server enable` writes it again.
+
+### Hub server commands
+
+All of these work on the database the configuration names, and print fixed
+sentences for a refusal. They exit with 0 on success and 1 on a refusal or
+failure.
+
+- `rein hub server enable` makes the database a hub. Running it again is safe
+  and restores a lost role setting.
+- `rein hub server status [--json]` shows whether the database is a hub and
+  the counts of devices, uploads and groups.
+- `rein hub server verify [--json]` derives every group of uploads again and
+  compares the result with the stored memory (topic, summary, content,
+  keywords, importance, source, layer, creation time and contributors). It
+  changes nothing. It prints counts; `--json` also names the groups and
+  memories. It exits with 1 when anything differs or when a memory has no
+  group of uploads behind it. There is no repair command: a difference means
+  the database was changed outside rein or is damaged, and the remedy is a
+  backup.
+- `rein hub server disable` takes the role off. It is refused while the hub
+  holds a device, an upload record or a group. `rein hub server disable
+  --purge` first removes all of them and every derived memory, in one
+  transaction, and is refused while any device is not revoked. The audit rows
+  are kept. A memory that no group of uploads stood behind is left in place
+  and counted in the output; after the disable it is an ordinary memory.
+- `rein hub device add <name>` adds a device and prints its token. The name is
+  1 to 32 characters out of `a-z`, `0-9` and `-`.
+- `rein hub device list [--json]` lists the devices, revoked ones included.
+- `rein hub device revoke <name>` makes the hub refuse the device's token from
+  the next request on. What the device uploaded stays.
+- `rein hub device purge <name>` deletes every upload record of a revoked
+  device, with and without text, and derives the affected memories again: a
+  memory another device also uploaded stays, attributed to the remaining
+  devices; the others are removed. It is refused for a device that is not
+  revoked. It works in transactions of 200 uploads, so a purge that is
+  interrupted has removed part of the uploads and can be run again. The
+  device's row and name stay.
+- `rein hub upload forget <device> <origin_id>` is the operator's forget of
+  one upload; see "Forgetting on a hub".
+- `rein hub origin <memory_id> [--json]` shows who uploaded a memory; see the
+  next subsection.
+
+### Who uploaded a memory
+
+`rein hub origin <memory_id>` lists every upload the memory stands for, read
+from the upload records. Per device it prints the name, the device id and
+whether the device is active or revoked. Per upload it prints the upload's id
+(the memory's id on that device), its revision, when the hub received it, and
+when the device wrote and last changed the memory. Per upload it then lists
+the contributors that device recorded: the agent, the project, and in brackets
+how the device knows them (`hook`, `local`, `client`, `claimed` or
+`backfill`, as described for `memory_provenance`), with the first and last
+time seen. An unknown agent or project is shown as `(unknown)`, and an upload
+with no contributor is still listed.
+
+When two devices uploaded the same text there is one memory and the command
+lists both devices, each with its own contributors. The provenance rows of the
+memory itself are the union over all devices and do not say which device a
+contributor came from; this command does. The device name and upload id it
+prints are the two arguments of `rein hub upload forget`.
+
+### Network and tokens
+
+- A device pushes with `POST /api/sync/push` (also `/v1/sync/push`) and its
+  token in the `Authorization: Bearer` header. The token is not accepted from
+  a cookie or from `x-rein-token`.
+- A device token is static. It is made by `rein hub device add`, printed
+  once, and only its SHA-256 is stored; it cannot be shown again. It opens the
+  push endpoint and nothing else: not the other `/api/*` routes, not `/mcp`,
+  not the GUI. Nothing in a request's body can name the device; the token
+  alone does.
+- The owner token, an OAuth bearer, a loopback peer and the `public` policy do
+  not open the push endpoint. Under every `[server].auth` policy a valid
+  device token does, including `loopback_only`: on a hub that policy accepts
+  pushes from other machines on this one path.
+- Put TLS in front of the hub (a reverse proxy or a tunnel; see
+  [Remote MCP Deployment](02b-remote-mcp-deployment.md)). The token and the
+  memory text travel in the request. List the host name devices use in
+  `[server].allowed_hosts`: without it the server answers only requests
+  addressed to the host it listens on, and `rein doctor` notes it.
+- Revocation takes effect at the next request, also in a server that is
+  already running: no lookup is cached.
+- There is no lockout. A token is 256 random bits; refused pushes are counted
+  and logged as one warning per peer and ten minutes, without the token.
+- A revoked device's name is not free again. A device that was revoked and is
+  added again gets a new name, a new device id and a new token, and is a new
+  device to the hub. On that device, run `rein hub enable --hub <url> --reset`
+  with the new token: a plain `rein hub enable` uploads only what was pending,
+  because the device still believes the hub holds the rest. The uploads of the
+  old device id stay at the hub, and stay behind their memories, until `rein
+  hub device purge <old name>`.
+
+A push is answered with 200 and one result per item. Other answers: 401 for a
+missing, malformed, unknown or revoked token; 403 without `x-rein-action: 1`;
+413 for a body over the REST body limit (1 MiB unless
+`REIN_REST_MAX_BODY_BYTES` says otherwise); 400 for a body that is not a push
+request or names another protocol version; 503 when the database is not a
+hub, lacks a hub table, or the token could not be looked up. An item the hub
+rejects (`invalid` or `too_large`) changes nothing: the limits are 256 KiB of
+content, 64 KiB each of topic and summary, 256 bytes per keyword and per
+contributor field, and 128 bytes for the upload id.
+
+### Forgetting on a hub
+
+Withdraw and forget are per device. When a device withdraws or forgets an
+upload, the hub keeps a record of it with the device, the upload id, the last
+revision and the state (`withdrawn` or `forgotten`), and no text. If no other
+upload has the same text, the memory is removed. If another device uploaded
+identical text, that upload keeps the memory, which is then attributed to that
+device only.
+
+A forget, unlike a withdraw, writes an audit row (device, upload id, revision,
+time; never text) and runs the scrub steps below. The audit logs requests: a
+forget whose answer was lost is sent again by the device with a higher
+revision, and leaves two `forget` rows.
+
+`rein hub upload forget <device> <origin_id>` does the same from the hub's
+side, for an active or a revoked device. It keeps the revision the record had
+and does not tell the device, which still has its memory: a later upload of
+that id (after an edit on the device, or after `rein hub enable --reset`) is
+accepted and audited as `reupload_after_forget`. The same happens after a
+device restores a backup from before a forget and resets. To keep a memory
+gone, forget it on the device.
+
+Records of removed uploads are kept so that a late or repeated upload is
+recognised as stale. Nothing removes them but `rein hub device purge`.
+
+**What a forget removes.** After a forget (from a device, `rein hub upload
+forget`, `rein hub device purge`, or `rein hub server disable --purge`):
+
+- the text columns of the upload record and its contributor rows;
+- the derived memory with its evidence, provenance and vector rows, unless
+  another upload has the same text;
+- the freed pages in the database file: every connection to a hub database
+  runs with `secure_delete`, so deleted content is overwritten with zeros;
+- the entries in the SQLite full-text index (FTS5 runs in its secure-delete
+  mode on a hub);
+- the write-ahead log, which is checkpointed and truncated after the request;
+- the document in the Tantivy index: the segments that held it are rewritten.
+  This is what a forget costs; it grows with the index.
+
+**What it does not remove.**
+
+- The HNSW file (`<database name>.usearch`) keeps the bytes of the vector
+  until the index is rebuilt. The entry is gone and no search finds it.
+- `embed_cache` keeps the vector under a hash of the text. It holds no text.
+  A record that the provider refused to embed a text
+  (`unembeddable:<memory id>`, a hash of the text) stays until the next vector
+  backfill removes the records of deleted memories.
+- Identical text that another device uploaded stays, as that device's upload.
+- Backups, file system snapshots, and whatever the storage keeps of
+  overwritten or truncated blocks are outside rein's reach.
+- If another process holds the write-ahead log open, the truncation is left
+  to a later checkpoint.
+
+### Vectors on a hub
+
+A push runs no embedding. A derived memory gets its vector later, from the
+same backfill `rein warmup` uses: when a server starts, and after `rein gc` on
+a hub (the `Hub vectors:` line of its output, `hub_vectors` in JSON). Until
+then a new memory is found by full-text search only. The backfill writes
+vector rows and changes no memory. When an upload changes a memory's topic,
+summary or content, the old vector is dropped and the next backfill writes a
+new one.
+
+### Hub diagnostics
+
+`rein doctor` has a `hub_server` check. On an ordinary database it says `not a
+hub`. On a hub it shows the counts of devices, held uploads and groups, and
+warns about: a missing hub server table (rein does not recreate one, because
+an empty table would say the devices uploaded nothing; a push is answered 503
+until the database is restored; ordinary memory writes do not depend on
+these tables); a lost role setting; the marker of
+a hub table that was recreated empty; memories that no group of uploads
+stands behind; groups without their memory or without uploads; and upload
+records of a device that has no row. It adds a note when
+`[server].allowed_hosts` names no host. The check counts; `rein hub server
+verify` compares content.
+
+### Upgrading a hub
+
+As for every database of this version: the schema upgrade happens on first
+open and is one-way, so keep a copy from before, and restart every rein
+process that has the database open.
 
 ## Diagnostics
 
@@ -1811,7 +2055,8 @@ schema version 4. If you roll the binary back to v1.2.x, roll back the config
 file with it and keep a pre-upgrade database copy — the newer-stamped
 artifacts are intentionally not readable by older binaries.
 
-v1.6.0 moves the database to schema version 6 (version 5 adds the
-`memory_provenance` table, version 6 the hub outbox tables); the config schema
-version is unchanged. The same guard applies: rein 1.5.x refuses a version-6
-database. See [Hub Sync](#hub-sync).
+v1.6.0 moves the database to schema version 7 (version 5 adds the
+`memory_provenance` table, version 6 the hub outbox tables, version 7 the hub
+server tables); the config schema version is unchanged. The same guard
+applies: rein 1.5.x refuses such a database. See [Hub Sync](#hub-sync) and
+[Running A Hub](#running-a-hub).
