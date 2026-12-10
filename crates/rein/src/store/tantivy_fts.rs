@@ -32,15 +32,21 @@ const SINGLE_WRITER_HEAP_BYTES: usize = 15_000_000;
 const BATCH_WRITER_HEAP_PER_THREAD_BYTES: usize = 16_000_000;
 /// Indexing threads for bulk loads (tantivy's own default cap).
 const BATCH_WRITER_MAX_THREADS: usize = 8;
+/// How long [`TantivyFts::write_many`] and [`TantivyFts::purge_deleted`]
+/// wait for a writer another handle holds before they give up and mark the
+/// index dirty.
+const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often they ask again meanwhile.
+const WRITER_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// One document for [`TantivyFts::write_many`]; `keywords` is the stored
 /// JSON array text, as for [`TantivyFts::insert`].
-pub struct IndexedDoc<'a> {
-    pub id: &'a str,
-    pub topic: &'a str,
-    pub summary: &'a str,
-    pub content: &'a str,
-    pub keywords: &'a str,
+pub struct IndexedDoc {
+    pub id: String,
+    pub topic: String,
+    pub summary: String,
+    pub content: String,
+    pub keywords: String,
 }
 
 /// Bulk-load handle returned by [`TantivyFts::batch`]. Every `insert` goes
@@ -416,35 +422,61 @@ impl TantivyFts {
         Ok(results)
     }
 
-    /// Indexes `upserts` (each replacing the document with its id) and
-    /// takes out `deletes`, through one writer and one commit. As for
-    /// [`Self::insert`], a writer locked by another process marks the index
-    /// dirty and is not an error. Does nothing for two empty lists.
+    /// The index writer, waited for: tantivy refuses a second writer at
+    /// once, and the other one is usually another request's that is done
+    /// in a moment. Asks again every [`WRITER_RETRY`] for up to
+    /// [`WRITER_WAIT`]; `None`, with the index marked dirty, when the
+    /// writer is still taken then.
+    fn writer_waited_for(&self) -> Result<Option<IndexWriter>, tantivy::TantivyError> {
+        let give_up = std::time::Instant::now() + WRITER_WAIT;
+        loop {
+            match self.index.writer(SINGLE_WRITER_HEAP_BYTES) {
+                Ok(writer) => return Ok(Some(writer)),
+                Err(tantivy::TantivyError::LockFailure(..)) => {
+                    if std::time::Instant::now() >= give_up {
+                        self.mark_dirty();
+                        tracing::debug!("tantivy writer stayed locked, marking index dirty");
+                        return Ok(None);
+                    }
+                    std::thread::sleep(WRITER_RETRY);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Indexes the documents `read` returns (each replacing the document
+    /// with its id) and takes out the ids it returns, through one writer
+    /// and one commit.
+    ///
+    /// A writer another handle holds is waited for
+    /// ([`Self::writer_waited_for`]): the hub's requests end with this, and
+    /// two that end at the same moment must both get their documents in.
+    /// `read` runs only once this call has the writer. A caller that read
+    /// its rows first and then waited would write what it read after a
+    /// later change was indexed, and leave the index with the older text;
+    /// read under the writer, the last write is of the newest rows. A
+    /// writer that stays locked marks the index dirty and is not an error;
+    /// `read` is not called then.
     pub fn write_many(
         &self,
-        upserts: &[IndexedDoc<'_>],
-        deletes: &[&str],
+        read: impl FnOnce() -> (Vec<IndexedDoc>, Vec<String>),
     ) -> Result<(), tantivy::TantivyError> {
+        let Some(mut writer) = self.writer_waited_for()? else {
+            return Ok(());
+        };
+        let (upserts, deletes) = read();
         if upserts.is_empty() && deletes.is_empty() {
             return Ok(());
         }
-        let mut writer: IndexWriter = match self.index.writer(SINGLE_WRITER_HEAP_BYTES) {
-            Ok(w) => w,
-            Err(tantivy::TantivyError::LockFailure(..)) => {
-                self.mark_dirty();
-                tracing::debug!("tantivy writer locked by another process, marking index dirty");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        for id in deletes {
+        for id in &deletes {
             writer.delete_term(tantivy::Term::from_field_text(self.id_field, id));
         }
         for doc in upserts {
-            writer.delete_term(tantivy::Term::from_field_text(self.id_field, doc.id));
+            writer.delete_term(tantivy::Term::from_field_text(self.id_field, &doc.id));
             writer.add_document(doc!(
                 self.id_field => doc.id,
-                self.topic_field => doc.topic,
+                self.topic_field => doc.topic.clone(),
                 self.topic_exact_field => doc.topic,
                 self.summary_field => doc.summary,
                 self.content_field => doc.content,
@@ -481,9 +513,10 @@ impl TantivyFts {
     /// that have deletes and no others, as one merge. Returns how many
     /// segments were rewritten.
     ///
-    /// As for [`Self::insert`], a writer locked by another process marks
-    /// the index dirty and is not an error: the rebuild that follows writes
-    /// a new index from the database.
+    /// A writer another handle holds is waited for, as in
+    /// [`Self::write_many`]; one that stays locked marks the index dirty
+    /// and is not an error: the rebuild that follows writes a new index
+    /// from the database.
     pub fn purge_deleted(&self) -> Result<usize, tantivy::TantivyError> {
         let with_deletes: Vec<tantivy::SegmentId> = self
             .index
@@ -495,15 +528,21 @@ impl TantivyFts {
         if with_deletes.is_empty() {
             return Ok(0);
         }
-        let mut writer: IndexWriter = match self.index.writer(SINGLE_WRITER_HEAP_BYTES) {
-            Ok(w) => w,
-            Err(tantivy::TantivyError::LockFailure(..)) => {
-                self.mark_dirty();
-                tracing::debug!("tantivy writer locked by another process, marking index dirty");
-                return Ok(0);
-            }
-            Err(e) => return Err(e),
+        let Some(mut writer) = self.writer_waited_for()? else {
+            return Ok(0);
         };
+        // Another writer may have merged or removed them while this one
+        // waited.
+        let with_deletes: Vec<tantivy::SegmentId> = self
+            .index
+            .searchable_segment_metas()?
+            .into_iter()
+            .filter(|segment| segment.num_deleted_docs() > 0)
+            .map(|segment| segment.id())
+            .collect();
+        if with_deletes.is_empty() {
+            return Ok(0);
+        }
         // The one merge in flight is this one (see `batch_with_threads`).
         writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
         writer.merge(&with_deletes).wait()?;

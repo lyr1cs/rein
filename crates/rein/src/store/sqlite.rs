@@ -3121,16 +3121,14 @@ impl SqliteStore {
 
     /// [`Self::update_tantivy`] and [`Self::remove_from_tantivy`] for
     /// several memories through one writer and one commit, with the same
-    /// rule while a rebuild runs (mark dirty, write nothing). A failure
+    /// rule while a rebuild runs (mark dirty, write nothing). `read` gives
+    /// the documents to index and the ids to take out, and is called once
+    /// the writer is held (`TantivyFts::write_many` says why). A failure
     /// marks the index dirty; the log line carries no id.
     pub(super) fn write_many_to_tantivy(
         &self,
-        upserts: &[super::tantivy_fts::IndexedDoc<'_>],
-        deletes: &[&str],
+        read: impl FnOnce() -> (Vec<super::tantivy_fts::IndexedDoc>, Vec<String>),
     ) {
-        if upserts.is_empty() && deletes.is_empty() {
-            return;
-        }
         if matches!(
             crate::search::warmup::tantivy_rebuild_state(&self.db_path),
             crate::search::warmup::TantivyRebuildState::Running
@@ -3139,7 +3137,7 @@ impl SqliteStore {
             return;
         }
         self.with_tantivy(|t| {
-            if let Err(error) = t.write_many(upserts, deletes) {
+            if let Err(error) = t.write_many(read) {
                 tracing::debug!(error = %error, "tantivy batch write failed");
                 tracing::warn!("tantivy batch write failed; index marked dirty");
                 self.mark_tantivy_dirty();

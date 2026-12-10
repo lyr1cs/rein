@@ -1157,7 +1157,13 @@ fn revoked_and_added_again(w: &mut World) -> (String, BTreeMap<String, String>) 
 fn reconciled(w: &World) {
     for (device, device_id) in [(&w.a, &w.a_id), (&w.b, &w.b_id)] {
         device.reconcile_is_due();
+        let due = state::get(device.store.conn(), state::KEY_LAST_RECONCILE_AT).unwrap();
         let reports = device.settle();
+        assert_ne!(
+            state::get(device.store.conn(), state::KEY_LAST_RECONCILE_AT).unwrap(),
+            due,
+            "the reconciliation ran"
+        );
         assert_eq!(reports.last().unwrap().result, "ok", "{reports:#?}");
         assert!(device.pending().is_empty());
         assert!(!device.eligible().is_empty());
@@ -1336,13 +1342,20 @@ fn s10_two_devices_pushing_at_once_leave_a_hub_that_verifies() {
             let mut own: Vec<String> = Vec::new();
             let mut results: Vec<&'static str> = Vec::new();
             for round in 0..ROUNDS {
-                shared.push(device.ltm(&format!("s10: a text both devices store, round {round}")));
+                // Each text carries a word of its own, to look for later.
+                shared.push(device.ltm(&format!(
+                    "s10: a text both devices store, round {round} zqfirst{round}"
+                )));
                 own.push(device.ltm(&format!("s10: {name} alone, round {round}")));
                 if round >= 1 {
                     // Both make the same edit.
                     device.edit(
                         &shared[round - 1],
-                        &format!("s10: both devices edited the text of round {}", round - 1),
+                        &format!(
+                            "s10: both devices edited the text of round {} zqedited{}",
+                            round - 1,
+                            round - 1
+                        ),
                     );
                 }
                 if round >= 2 {
@@ -1383,6 +1396,41 @@ fn s10_two_devices_pushing_at_once_leave_a_hub_that_verifies() {
         assert_eq!(hub.origins(&row[0]), both);
         assert_eq!(hub.agents(&row[0]), ["agent-a", "agent-b"]);
     }
+    // The side index followed, although the two devices' requests kept
+    // meeting at its writer: every search finds exactly the memories that
+    // exist, nothing marked the index for a rebuild, and what both devices
+    // forgot (rounds 0 and 1, the first text and the edited one) has left
+    // no term in any segment.
+    let db_path = hub.config.resolve_db_path();
+    let index =
+        crate::store::tantivy_fts::TantivyFts::open_existing(&db_path.with_extension("tantivy"))
+            .unwrap();
+    // (An edit on the device changes the content and leaves the summary,
+    // which is the start of the first text.)
+    for round in 0..ROUNDS {
+        for word in [format!("zqfirst{round}"), format!("zqedited{round}")] {
+            let memories = hub.rows(
+                "SELECT COUNT(*) FROM memories
+                  WHERE instr(content, ?1) > 0 OR instr(summary, ?1) > 0",
+                &[&word],
+            )[0][0]
+                .parse::<usize>()
+                .unwrap();
+            assert_eq!(
+                index.search(&word, None, 10).unwrap().len(),
+                memories,
+                "{word}"
+            );
+            if round < ROUNDS - 3 {
+                assert_eq!(memories, 0, "{word} was forgotten");
+                assert_eq!(index.term_doc_freq(&word).unwrap(), 0, "{word}");
+            }
+        }
+    }
+    assert!(
+        !crate::search::warmup::tantivy_dirty_path(&db_path).exists(),
+        "no index write was skipped"
+    );
     // One forget per device and forgotten id.
     let forgets = hub.rows(
         "SELECT COUNT(*) FROM hub_audit WHERE action = 'forget'",

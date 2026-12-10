@@ -292,38 +292,61 @@ impl SqliteStore {
     /// memory id to whether its vector may be gone.
     ///
     /// A row that exists is indexed again in Tantivy and one that does not
-    /// is taken out, all through one writer and one commit. An id whose
-    /// vector may be gone and that has no vector row now is taken out of
-    /// HNSW, all of them under one lock. Nothing is returned and nothing fails the caller: what cannot
-    /// be done marks the index dirty, as every store write does, and the
-    /// next rebuild picks it up.
+    /// is taken out, all through one writer and one commit. The rows are
+    /// read once the writer is held, so that of two requests that changed
+    /// the same memory the one that writes the index last writes the row
+    /// as it is then. An id whose vector may be gone and that has no vector
+    /// row now is taken out of HNSW, all of them under one lock. Nothing
+    /// is returned and nothing fails the caller: what cannot be done marks
+    /// the index dirty, as every store write does, and the next rebuild
+    /// picks it up.
     pub(crate) fn refresh_derived_indexes(
         &self,
         changed: &std::collections::BTreeMap<String, bool>,
     ) {
-        let mut unvectored: Vec<&str> = Vec::new();
-        let mut rows: Vec<(&str, String, String, String, String)> = Vec::new();
-        let mut gone: Vec<&str> = Vec::new();
-        let mut unreadable = false;
-        for (id, vector_may_be_gone) in changed {
-            let row: rusqlite::Result<Option<(String, String, String, String)>> = self
-                .conn
-                .query_row(
-                    "SELECT topic, summary, content, keywords FROM memories WHERE id = ?1",
-                    rusqlite::params![id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional();
-            match row {
-                Ok(Some((topic, summary, content, keywords))) => {
-                    rows.push((id, topic, summary, content, keywords))
-                }
-                Ok(None) => gone.push(id),
-                Err(error) => {
-                    tracing::debug!(error = %error, "derived row could not be read for indexing");
-                    unreadable = true;
+        if changed.is_empty() {
+            return;
+        }
+        self.write_many_to_tantivy(|| {
+            let mut docs = Vec::new();
+            let mut gone = Vec::new();
+            let mut unreadable = false;
+            for id in changed.keys() {
+                let row: rusqlite::Result<Option<(String, String, String, String)>> = self
+                    .conn
+                    .query_row(
+                        "SELECT topic, summary, content, keywords FROM memories WHERE id = ?1",
+                        rusqlite::params![id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional();
+                match row {
+                    Ok(Some((topic, summary, content, keywords))) => {
+                        docs.push(super::tantivy_fts::IndexedDoc {
+                            id: id.clone(),
+                            topic,
+                            summary,
+                            content,
+                            keywords,
+                        })
+                    }
+                    Ok(None) => gone.push(id.clone()),
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %error,
+                            "derived row could not be read for indexing"
+                        );
+                        unreadable = true;
+                    }
                 }
             }
+            if unreadable {
+                self.mark_tantivy_dirty();
+            }
+            (docs, gone)
+        });
+        let mut unvectored: Vec<&str> = Vec::new();
+        for (id, vector_may_be_gone) in changed {
             if *vector_may_be_gone {
                 let has_vector: rusqlite::Result<bool> = self.conn.query_row(
                     "SELECT EXISTS (SELECT 1 FROM vec_memories WHERE id = ?1)",
@@ -335,22 +358,6 @@ impl SqliteStore {
                 }
             }
         }
-        if unreadable {
-            self.mark_tantivy_dirty();
-        }
-        let docs: Vec<super::tantivy_fts::IndexedDoc<'_>> = rows
-            .iter()
-            .map(
-                |(id, topic, summary, content, keywords)| super::tantivy_fts::IndexedDoc {
-                    id,
-                    topic,
-                    summary,
-                    content,
-                    keywords,
-                },
-            )
-            .collect();
-        self.write_many_to_tantivy(&docs, &gone);
         self.remove_many_from_hnsw(&unvectored);
     }
 }
