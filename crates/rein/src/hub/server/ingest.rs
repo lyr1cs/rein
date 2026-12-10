@@ -40,8 +40,10 @@ use std::str::FromStr;
 pub const MAX_ORIGIN_ID_BYTES: usize = 128;
 /// Longest `content`, in bytes.
 pub const MAX_CONTENT_BYTES: usize = 256 * 1024;
-/// Longest `topic` and longest `summary`, in bytes.
-pub const MAX_TOPIC_OR_SUMMARY_BYTES: usize = 4 * 1024;
+/// Longest `topic` and longest `summary`, in bytes. Far above what rein
+/// writes: a device applies no cap of its own before it sends, and an item
+/// the hub rejects is one the device can never deliver.
+pub const MAX_TOPIC_OR_SUMMARY_BYTES: usize = 64 * 1024;
 /// Longest single keyword, in bytes.
 pub const MAX_KEYWORD_BYTES: usize = 256;
 /// Longest `agent`, `project` or `origin` of a contributor, in bytes.
@@ -185,8 +187,12 @@ pub fn refresh_indexes(store: &SqliteStore, changed: &BTreeMap<String, bool>) {
 /// - **upsert**: each id in `supersedes` (other than the item's own) that
 ///   this device holds is withdrawn when the item's `rev` is above its
 ///   last `rev`, and named in `not_removed` otherwise; one that is already
-///   removed only has its `rev` raised; one the hub never saw leaves no
-///   trace. The upload row is written as held. `unchanged` when it was
+///   removed only has its `rev` raised; one the hub has no record of gets a
+///   `withdrawn` tombstone at the item's `rev`, so that its own upsert,
+///   arriving late or replayed with a lower `rev`, is `stale` instead of
+///   being stored (it is not named in `not_removed`; an id no item could
+///   carry, empty or over [`MAX_ORIGIN_ID_BYTES`], gets none). The upload
+///   row is written as held. `unchanged` when it was
 ///   held with the same fields and contributors, `stored` otherwise. An
 ///   upsert for a forgotten id is applied like any other and audited.
 /// - **withdraw**: the upload loses its text and contributors and becomes
@@ -258,6 +264,18 @@ pub fn apply_item(
                         continue;
                     }
                     let Some(row) = read_upload(conn, device_id, replaced)? else {
+                        // No record: the replaced id's own upsert has not
+                        // arrived, and must not be stored when it does.
+                        if !replaced.is_empty() && replaced.len() <= MAX_ORIGIN_ID_BYTES {
+                            remove_upload(
+                                conn,
+                                device_id,
+                                replaced,
+                                rev_sql,
+                                STATE_WITHDRAWN,
+                                &now_text,
+                            )?;
+                        }
                         continue;
                     };
                     if row.state != STATE_HELD {

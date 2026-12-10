@@ -673,6 +673,8 @@ fn supersedes_removes_what_is_held_below_the_rev_and_names_what_it_keeps() {
             "unknown",
             "new",
             "lower",
+            "",
+            &"x".repeat(129),
         ],
     );
     let result = expect(&store, A, &item, PushStatus::Stored);
@@ -693,8 +695,18 @@ fn supersedes_removes_what_is_held_below_the_rev_and_names_what_it_keeps() {
         (20, "withdrawn".into())
     );
     assert_eq!(upload_is(&store, A, "forgotten"), (7, "forgotten".into()));
-    // Unknown: nothing is recorded.
-    assert!(upload(&store, A, "unknown").is_none());
+    // Unknown: a tombstone at the carrying rev, and it is not named.
+    assert_eq!(upload_is(&store, A, "unknown"), (7, "withdrawn".into()));
+    assert!(upload(&store, B, "unknown").is_none());
+    // An id no item could carry gets no row.
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT origin_id FROM hub_uploads
+              WHERE origin_id = '' OR length(origin_id) > 128"
+        ),
+        Vec::<String>::new()
+    );
     // Its own id in the list is ignored.
     assert_eq!(upload_is(&store, A, "new"), (7, "held".into()));
     assert_eq!(upload_is(&store, B, "lower"), (1, "held".into()));
@@ -712,13 +724,15 @@ fn supersedes_removes_what_is_held_below_the_rev_and_names_what_it_keeps() {
     // The raised rev holds: a late upsert of a removed id is stale.
     stale(&store, A, &upsert("withdrawn-low", 6, "late"), 7);
     stale(&store, A, &upsert("lower", 7, "late"), 7);
+    stale(&store, A, &upsert("unknown", 7, "late"), 7);
     clean(&store);
 }
 
 /// Reordered delivery of a replacement: the successor arrives first and
 /// names an id the hub has not seen, then the replaced id's own upsert
-/// arrives late. Rule R6 records nothing for an unknown id, so the late
-/// upsert is applied. This pins what the rule gives.
+/// arrives late (or is replayed). The successor left a tombstone for the
+/// id at its own rev, so the late upsert is stale and nothing is held for
+/// the replaced id.
 #[test]
 fn a_successor_before_the_late_upsert_of_the_id_it_replaces() {
     let store = hub();
@@ -729,9 +743,16 @@ fn a_successor_before_the_late_upsert_of_the_id_it_replaces() {
         PushStatus::Stored,
     );
     assert!(result.not_removed.is_empty());
-    assert!(upload(&store, A, "old").is_none());
-    expect(&store, A, &upsert("old", 4, "old text"), PushStatus::Stored);
-    assert_eq!(upload_is(&store, A, "old"), (4, "held".into()));
+    assert!(!upload(&store, A, "old").expect("a tombstone").has_text);
+    assert_eq!(upload_is(&store, A, "old"), (7, "withdrawn".into()));
+    assert!(audit_rows(&store).is_empty(), "a supersede is not audited");
+    let before = snapshot(&store);
+    stale(&store, A, &upsert("old", 4, "old text"), 7);
+    stale(&store, A, &upsert("old", 7, "old text"), 7);
+    assert_eq!(snapshot(&store), before);
+    assert_eq!(only_memory(&store).content, "new text");
+    // The device holds the id live again: a rev above the tombstone's.
+    expect(&store, A, &upsert("old", 8, "old text"), PushStatus::Stored);
     assert_eq!(memory_ids(&store).len(), 2);
     clean(&store);
 
@@ -1001,12 +1022,16 @@ fn an_item_that_fails_validation_is_rejected_and_changes_nothing() {
         ("content", upsert("o", 1, &big(256 * 1024 + 1)), TooLarge),
         (
             "topic",
-            with(upsert("o", 1, "text"), |f| *f.topic = "x".repeat(4097)),
+            with(upsert("o", 1, "text"), |f| {
+                *f.topic = "x".repeat(64 * 1024 + 1)
+            }),
             TooLarge,
         ),
         (
             "summary",
-            with(upsert("o", 1, "text"), |f| *f.summary = "x".repeat(4097)),
+            with(upsert("o", 1, "text"), |f| {
+                *f.summary = "x".repeat(64 * 1024 + 1)
+            }),
             TooLarge,
         ),
         (
@@ -1034,8 +1059,8 @@ fn an_item_that_fails_validation_is_rejected_and_changes_nothing() {
 
     // The limits themselves are accepted.
     let at_the_limits = with(upsert(&big(128), REV_CEILING, &big(256 * 1024)), |f| {
-        *f.topic = "x".repeat(4096);
-        *f.summary = "x".repeat(4096);
+        *f.topic = "x".repeat(64 * 1024);
+        *f.summary = "x".repeat(64 * 1024);
         *f.keywords = vec!["x".repeat(256)];
         f.contributors[0].agent = "x".repeat(256);
         f.contributors[0].project = "x".repeat(256);
@@ -1071,7 +1096,19 @@ fn a_device_maximal_item_is_accepted() {
     assert_eq!(memory.content.len(), 100_000);
     assert_eq!(memory.keywords.len(), 200);
     assert_eq!(store.provenance_for(&memory.id).unwrap().len(), 300);
-    assert_eq!(rows(&store, "SELECT origin_id FROM hub_uploads").len(), 1);
+    // The item's own row, and a tombstone for each id it replaces.
+    assert_eq!(
+        rows(&store, "SELECT state FROM hub_uploads WHERE state = 'held'").len(),
+        1
+    );
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT state FROM hub_uploads WHERE state = 'withdrawn'"
+        )
+        .len(),
+        2000
+    );
     clean(&store);
 }
 
@@ -1414,6 +1451,95 @@ fn an_unusable_index_directory_does_not_fail_the_answer() {
     let response = push(&store, A, vec![upsert("o1", 1, "first text")]);
     assert_eq!(response.results[0].status, PushStatus::Stored);
     assert_eq!(only_memory(&store).content, "first text");
+}
+
+/// Runs `body` and returns what it logged at INFO and above.
+fn logged<T>(body: impl FnOnce() -> T) -> (T, String) {
+    let captured = crate::hub::tests::Captured::default();
+    let capture = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish(),
+    );
+    // See `push::tests::info_and_warn_lines_carry_no_url_token_or_memory_text`
+    // for why a second dispatcher exists while this one is used.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let value = tracing::dispatcher::with_default(&capture, body);
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    (value, log)
+}
+
+/// What the index refresh logs at INFO and above when the side indexes
+/// cannot be used names no memory id, no path and no error text: a fixed
+/// line per index, and the index is marked for a rebuild.
+#[test]
+fn a_failing_index_refresh_logs_no_id_path_or_error_text() {
+    let faults: [(&str, fn(&std::path::Path)); 4] = [
+        ("tantivy: a file where the directory would be", |dir| {
+            std::fs::write(dir.join("hub.tantivy"), b"not a directory").unwrap();
+        }),
+        ("tantivy: damaged meta.json", |dir| {
+            let index = dir.join("hub.tantivy");
+            std::fs::create_dir_all(&index).unwrap();
+            std::fs::write(index.join(".tokenizer_v2"), b"jieba").unwrap();
+            std::fs::write(index.join("meta.json"), b"{ not json").unwrap();
+        }),
+        ("tantivy: an index without the tokenizer marker", |dir| {
+            let index = dir.join("hub.tantivy");
+            std::fs::create_dir_all(index.join("meta.json")).unwrap();
+            std::fs::create_dir_all(index.join("stuck/inner")).unwrap();
+        }),
+        ("hnsw: a damaged index file", |dir| {
+            std::fs::write(dir.join("hub.usearch"), b"not an index").unwrap();
+        }),
+    ];
+    let mut leaks: Vec<String> = Vec::new();
+    for (name, fault) in faults {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = file_hub(&dir);
+        fault(dir.path());
+        let (ids, log) = logged(|| {
+            let response = push(&store, A, vec![upsert("o1", 1, "first text")]);
+            assert_eq!(response.results[0].status, PushStatus::Stored, "{name}");
+            let mut ids = memory_ids(&store);
+            // The memory goes: its HNSW entry has to be taken out.
+            let response = push(&store, A, vec![withdraw("o1", 2)]);
+            assert_eq!(response.results[0].status, PushStatus::Removed, "{name}");
+            ids.extend(memory_ids(&store));
+            ids
+        });
+        assert_eq!(ids.len(), 1, "{name}");
+        assert!(
+            log.contains("WARN"),
+            "{name}: the failure is reported: {log}"
+        );
+        let path = dir.path().to_string_lossy().into_owned();
+        let dir_name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for secret in [
+            ids[0].as_str(),
+            path.as_str(),
+            dir_name.as_str(),
+            "hub.tantivy",
+            "hub.usearch",
+            "meta.json",
+            "first text",
+            "os error",
+            "error=",
+            "failed:",
+        ] {
+            if log.contains(secret) {
+                leaks.push(format!("{name}: {secret:?} in: {log}"));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
 }
 
 // ── requests ───────────────────────────────────────────────────────────

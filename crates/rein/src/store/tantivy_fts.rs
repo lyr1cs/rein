@@ -102,20 +102,28 @@ impl TantivyFts {
         let marker_path = index_path.join(TOKENIZER_MARKER);
         let needs_rebuild = index_path.join("meta.json").exists() && !marker_path.exists();
         if needs_rebuild {
-            tracing::info!(
-                "tantivy index at {} missing jieba marker — rebuilding for CJK tokenizer",
-                index_path.display()
-            );
+            tracing::debug!(path = %index_path.display(), "tantivy index without the marker");
+            tracing::info!("tantivy index missing jieba marker — rebuilding for CJK tokenizer");
             // Remove old index files (best-effort; errors are logged but not fatal —
             // Tantivy's create_in_dir will fail if conflicting meta.json remains)
             if let Ok(entries) = std::fs::read_dir(&index_path) {
+                let mut kept = 0usize;
                 for entry in entries.flatten() {
                     if let Err(e) = std::fs::remove_file(entry.path()) {
-                        tracing::warn!(
-                            "tantivy migration: could not remove {}: {e}",
-                            entry.path().display()
+                        // The path and the error text name the directory.
+                        tracing::debug!(
+                            path = %entry.path().display(),
+                            error = %e,
+                            "tantivy migration: could not remove a file"
                         );
+                        kept += 1;
                     }
+                }
+                if kept > 0 {
+                    tracing::warn!(
+                        files = kept,
+                        "tantivy migration: old index files could not be removed"
+                    );
                 }
             }
         }

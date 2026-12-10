@@ -2790,7 +2790,9 @@ impl SqliteStore {
             match super::tantivy_fts::TantivyFts::open(&self.tantivy_path()) {
                 Ok(tantivy) => *cache = Some(tantivy),
                 Err(error) => {
-                    tracing::warn!("tantivy open failed: {error}");
+                    // The error can name the index directory.
+                    tracing::debug!(error = %error, "tantivy open failed");
+                    tracing::warn!("tantivy open failed; index marked dirty");
                     self.mark_tantivy_dirty();
                 }
             }
@@ -2950,10 +2952,9 @@ impl SqliteStore {
             use std::os::unix::io::AsRawFd;
             let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
             if rc != 0 {
-                tracing::warn!(
-                    "HNSW flock(LOCK_EX) failed: {}",
-                    std::io::Error::last_os_error()
-                );
+                let error = std::io::Error::last_os_error();
+                tracing::debug!(error = %error, "HNSW flock(LOCK_EX) failed");
+                tracing::warn!(kind = ?error.kind(), "HNSW flock(LOCK_EX) failed");
                 return None;
             }
         }
@@ -2961,14 +2962,17 @@ impl SqliteStore {
         let mut index = match crate::store::hnsw::HnswIndex::open_locked(&hnsw_path, dims) {
             Ok(index) => index,
             Err(e) => {
-                tracing::warn!("HNSW index open failed: {e}");
+                // The error can name the index file.
+                tracing::debug!(error = %e, "HNSW index open failed");
+                tracing::warn!("HNSW index open failed; index marked dirty");
                 crate::store::hnsw::HnswIndex::mark_dirty(&hnsw_path);
                 return None;
             }
         };
         let result = f(&mut index);
         if let Err(e) = index.save() {
-            tracing::warn!("HNSW index save failed: {e}");
+            tracing::debug!(error = %e, "HNSW index save failed");
+            tracing::warn!("HNSW index save failed; index marked dirty");
             crate::store::hnsw::HnswIndex::mark_dirty(&hnsw_path);
         }
 
@@ -3155,12 +3159,19 @@ impl SqliteStore {
         match removed {
             Some(Ok(())) => {}
             Some(Err(error)) => {
-                tracing::warn!("HNSW delete failed: {error}");
+                tracing::debug!(error = %error, "HNSW batch delete failed");
+                tracing::warn!(
+                    ids = ids.len(),
+                    "HNSW batch delete failed; index marked dirty"
+                );
                 crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
             }
             None => {
                 if self.db_path.to_str() != Some(":memory:") {
-                    tracing::warn!("HNSW delete skipped (lock unavailable); marking dirty");
+                    tracing::warn!(
+                        ids = ids.len(),
+                        "HNSW batch delete skipped (index unavailable); marking dirty"
+                    );
                     crate::store::hnsw::HnswIndex::mark_dirty(&self.hnsw_path());
                 }
             }
