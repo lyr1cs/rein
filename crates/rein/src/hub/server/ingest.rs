@@ -553,6 +553,32 @@ const SETTLE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(60
 pub(crate) static SETTLE_THREADS: std::sync::Mutex<BTreeMap<std::path::PathBuf, usize>> =
     std::sync::Mutex::new(BTreeMap::new());
 
+// Per database file: every wait a background settle chose between two
+// tries, in order.
+#[cfg(test)]
+pub(crate) static SETTLE_WAITS: std::sync::Mutex<
+    BTreeMap<std::path::PathBuf, Vec<std::time::Duration>>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Takes a database out of the queue when the thread of its background
+/// settle ends by a panic. Without it the entry would stay, and every
+/// later [`settle_later`] for the database would only mark it as asked
+/// for again and start no thread. The records stay in the database: the
+/// next call starts a new thread for them.
+struct QueuedSettle<'a>(&'a std::path::Path);
+
+impl Drop for QueuedSettle<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            SETTLE_QUEUE.waiting().remove(self.0);
+            tracing::warn!(
+                "the hub's background index and scrub work ended unexpectedly; what is left \
+                 stays recorded and is done by the next request, operator command or start"
+            );
+        }
+    }
+}
+
 /// Has [`settle`] run on a thread of its own, so that the caller can
 /// answer first. One thread per database at a time. It runs [`settle`]
 /// and, while work is left recorded, waits and runs it again, each wait
@@ -614,6 +640,9 @@ fn settle_until_done(
             .entry(path.to_path_buf())
             .or_default() += 1;
     }
+    // Not on a return: the entry is removed there under the queue's lock,
+    // and one that a later call put in is not this thread's to remove.
+    let _queued = QueuedSettle(path);
     let mut wait = first_wait;
     let mut warned = false;
     loop {
@@ -655,6 +684,13 @@ fn settle_until_done(
                  tried again until it is done"
             );
         }
+        #[cfg(test)]
+        SETTLE_WAITS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(path.to_path_buf())
+            .or_default()
+            .push(wait);
         let (waiting, _) = SETTLE_QUEUE
             .asked
             .wait_timeout_while(waiting, wait, |waiting| {
@@ -1044,7 +1080,8 @@ pub(super) fn keep_no_deleted_text(conn: &Connection) {
 /// finishing (it waits a quarter of a second for it) and a rewrite that
 /// could not get the index writer leave `false`, and [`settle`] keeps the
 /// scrub recorded: the background settle tries it again
-/// ([`settle_later`]), and so does every later `settle`.
+/// ([`settle_later`]), and so does every later `settle`. Neither is
+/// logged above DEBUG here, since it happens at every try.
 ///
 /// Not removed by this, and not by a forget at all: the vector's bytes in
 /// the HNSW file (the entry is gone; the file keeps the bytes until the
@@ -1065,18 +1102,20 @@ pub fn scrub_after_forget(store: &SqliteStore) -> bool {
     });
     let emptied = match checkpoint {
         Ok(0) => true,
+        // At DEBUG: this is tried again and again while a reader is there.
+        // Who tries says once that work is left: the background settle
+        // with one WARN line, an operator command in what it prints.
         Ok(_) => {
-            tracing::warn!(
+            tracing::debug!(
                 "the write-ahead log could not be emptied after a forget: another connection \
-                 is using it; the scrub stays recorded and is tried again"
+                 is using it; the scrub stays recorded"
             );
             false
         }
         Err(error) => {
-            tracing::debug!(error = %error, "checkpoint after a forget failed");
-            tracing::warn!(
-                "the write-ahead log could not be emptied after a forget; the scrub stays \
-                 recorded and is tried again"
+            tracing::debug!(
+                error = %error,
+                "checkpoint after a forget failed; the scrub stays recorded"
             );
             false
         }

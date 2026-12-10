@@ -3051,6 +3051,83 @@ fn a_background_settle_tries_again_until_the_records_are_gone() {
     assert_eq!(wal_bytes(&dir), 0);
 }
 
+/// While work stays (a reader keeps the write-ahead log for good), each
+/// wait between two tries is twice the one before, up to the longest and
+/// no further.
+#[test]
+fn a_background_settle_waits_twice_as_long_each_time_up_to_the_longest() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let reader = rusqlite::Connection::open(dir.path().join("hub.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+    let waits = || {
+        SETTLE_WAITS
+            .lock()
+            .unwrap()
+            .get(store.db_path())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ms = std::time::Duration::from_millis;
+    settle_later_with(&file_config(&dir), ms(5), ms(40));
+    wait_until("six waits were chosen", || waits().len() >= 6);
+    assert_eq!(
+        waits()[..6],
+        [ms(5), ms(10), ms(20), ms(40), ms(40), ms(40)]
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    wait_until("the scrub is done", || pending_keys(&store).is_empty());
+    wait_until("the thread has ended", || !settle_is_queued(&store));
+}
+
+/// A background settle whose thread ends by a panic does not stay queued:
+/// the records it left are done by the thread the next call starts.
+#[test]
+fn a_background_settle_that_panicked_is_not_left_queued() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    BEFORE_SCRUB.lock().unwrap().insert(
+        store.db_path().to_path_buf(),
+        Box::new(|| panic!("a settle that fails unexpectedly, for the test")),
+    );
+    let config = file_config(&dir);
+    settle_later_with(&config, SOON, SOON);
+    wait_until("the thread has started", || settle_threads(&store) == 1);
+    wait_until("the panicked thread is out of the queue", || {
+        !settle_is_queued(&store)
+    });
+    assert_eq!(pending_keys(&store), ["scrub_pending"], "left recorded");
+
+    settle_later_with(&config, SOON, SOON);
+    wait_until("the scrub is done", || pending_keys(&store).is_empty());
+    wait_until("the thread has ended", || !settle_is_queued(&store));
+    assert_eq!(settle_threads(&store), 2, "a thread of its own");
+}
+
+/// A scrub that cannot finish (a reader keeps the write-ahead log) is
+/// tried at every settle. None of those tries writes a line at INFO or
+/// above: whoever tries says once that work is left.
+#[test]
+fn a_scrub_that_is_tried_again_and_again_logs_nothing_per_try() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let reader = rusqlite::Connection::open(dir.path().join("hub.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+    let (left, log) = logged(|| {
+        settle(&store);
+        settle(&store);
+        settle(&store)
+    });
+    assert!(left.scrub_pending, "{left:?}");
+    assert_eq!(log, "", "three tries");
+}
+
 /// Asked for again and again while one is running, the background settle
 /// stays one thread per database.
 #[test]
