@@ -11,6 +11,10 @@
 //! This file holds the role and what the `rein hub server` commands do, as
 //! plain functions over a store and a config; printing is left to the
 //! callers.
+//! [`derive`] computes the one memory a group of identical uploads stands
+//! for, without touching the store.
+
+pub mod derive;
 
 use crate::config::ReinConfig;
 use crate::hub::{outbox, state};
