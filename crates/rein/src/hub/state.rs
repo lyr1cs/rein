@@ -3,7 +3,8 @@
 //!
 //! Keys: `enabled` (`'1'` | `'0'`), `ever_enabled`, `hub_url`, `allow_http`,
 //! `push_after_gc`, `db_path`, `rev`, `last_push_at`, `last_push_result`,
-//! `last_reconcile_at`, `healed_at`.
+//! `last_reconcile_at`, `healed_at`, and `role` (written only by
+//! `rein hub server enable`, see `crate::hub::server`).
 //!
 //! Every function that reads or writes the table takes the caller's
 //! connection and joins whatever transaction or savepoint the caller holds.
@@ -57,6 +58,11 @@ pub const KEY_LAST_RECONCILE_AT: &str = "last_reconcile_at";
 /// (`crate::hub::admin::HUB_TABLES_RECREATED`), and `rein hub enable`
 /// removes the row.
 pub const KEY_HEALED_AT: &str = "healed_at";
+/// `'server'` on a database that acts as a hub: written by `rein hub server
+/// enable`, removed by `rein hub server disable`. Whether a database is a
+/// hub is asked through `crate::hub::server::is_hub` only, for which a row
+/// with any value counts.
+pub const KEY_ROLE: &str = "role";
 
 /// How long a reconciliation stands before a push runs the next one: 24
 /// hours. A constant, not configuration.

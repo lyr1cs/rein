@@ -76,7 +76,8 @@ const PUSH_LOCK_NOT_TAKEN: &str =
 /// Every sentence `rein hub enable` refuses with by its own decision. Each
 /// is fixed text that names no URL, path or stored value;
 /// [`render_failure`] shows these, and only these, as they are.
-pub const ENABLE_REFUSALS: [&str; 6] = [
+pub const ENABLE_REFUSALS: [&str; 7] = [
+    crate::hub::server::IS_A_HUB,
     MOVED_AND_RESET,
     URL_NOT_USABLE,
     DB_PATH_UNRESOLVED,
@@ -105,6 +106,9 @@ pub const ENABLE_REFUSALS: [&str; 6] = [
 /// will not hear about ([`Dropped`]). `reset` with an unchanged endpoint is allowed.
 /// The `rev` counter goes on in every case. The marker of a recreated hub
 /// table (`hub_state.healed_at`) is removed in the same transaction.
+///
+/// Refused on a database that is a hub (`crate::hub::server::is_hub`,
+/// asked inside that transaction): [`crate::hub::server::IS_A_HUB`].
 pub fn enable(
     store: &SqliteStore,
     config: &ReinConfig,
@@ -153,6 +157,11 @@ pub(crate) fn enable_with(
     let flag = |on: bool| if on { "1" } else { "0" };
     let conn = store.conn();
     let (changed, reset) = outbox::in_transaction(conn, || {
+        // A database is a device or a hub, never both: on a hub the outbox
+        // triggers would queue every derived memory for upload.
+        if crate::hub::server::is_hub(conn)? {
+            return Err(ReinError::Config(crate::hub::server::IS_A_HUB.into()));
+        }
         let changed = match state::read(conn, state::KEY_HUB_URL)? {
             Some(Some(stored)) if !stored.trim().is_empty() => {
                 // `allow_http` only widens the policy; here it normalizes.

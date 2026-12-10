@@ -1,0 +1,801 @@
+//! Hub sync, hub side: a database that receives what devices push.
+//!
+//! Schema version 7 (`store/schema.rs`, `create_hub_server_tables`) adds
+//! the tables; every database has them, empty. `rein hub server enable`
+//! makes a database a hub by writing `hub_state.role`. A database is a
+//! device (`rein hub enable`) or a hub, never both: on one that is both,
+//! the outbox triggers would queue every derived memory for upload.
+//!
+//! Whether a database is a hub is asked through [`is_hub`] only.
+//!
+//! This file holds the role and what the `rein hub server` commands do, as
+//! plain functions over a store and a config; printing is left to the
+//! callers.
+
+use crate::config::ReinConfig;
+use crate::hub::{outbox, state};
+use crate::store::schema::HUB_SERVER_TABLES;
+use crate::store::SqliteStore;
+use crate::types::error::{ReinError, ReinResult};
+use rusqlite::Connection;
+use serde::Serialize;
+
+/// What `hub_state.role` holds on a hub.
+pub const ROLE_SERVER: &str = "server";
+
+/// The tables whose rows make a database a hub whatever `role` says.
+const HUB_ROW_TABLES: [&str; 3] = ["hub_devices", "hub_uploads", "hub_groups"];
+
+/// What `rein hub enable` says on a database that is a hub.
+pub const IS_A_HUB: &str = "this database is a hub (`rein hub server enable`): a database is a \
+device or a hub, never both. Nothing was changed";
+
+const DEVICE_SYNC_USED: &str = "hub sync to another hub is or was enabled on this database \
+(`rein hub enable`), or its tables still hold what was sent or is waiting to be sent: a database \
+is a device or a hub, never both. Nothing was changed. Use a new, empty database for the hub";
+const NOT_EMPTY: &str = "this database holds memories or unfinished merge jobs. A hub database \
+is dedicated to the hub and starts empty: use a new database. Nothing was changed";
+const QUEUE_PENDING: &str = "the hook queue of this database holds jobs that are not stored \
+yet. A hub database is dedicated to the hub and starts empty: use a new database. Nothing was \
+changed";
+const QUEUE_UNREADABLE: &str = "the hook queue of this database cannot be read, so rein cannot \
+tell that nothing is waiting to be stored. Nothing was changed";
+const TABLES_MISSING: &str = "a hub server table is missing from this database, and rein does \
+not recreate one: an empty table would say the devices uploaded nothing. Nothing was changed. \
+Restore the database from a backup, or use a new one";
+const STILL_HOLDS_ROWS: &str = "this hub still holds devices, upload records or derived \
+groups, so the database stays a hub. Nothing was changed";
+const PURGE_NOT_AVAILABLE: &str =
+    "`rein hub server disable --purge` is not available yet. Nothing was changed";
+
+/// Every sentence a `rein hub server` command refuses with by its own
+/// decision. Each is fixed text that names no path, id or stored value;
+/// [`render_failure`] shows these, and only these, as they are.
+pub const SERVER_REFUSALS: [&str; 7] = [
+    DEVICE_SYNC_USED,
+    NOT_EMPTY,
+    QUEUE_PENDING,
+    QUEUE_UNREADABLE,
+    TABLES_MISSING,
+    STILL_HOLDS_ROWS,
+    PURGE_NOT_AVAILABLE,
+];
+
+/// Whether this database is a hub, as every guard and both refusals decide
+/// it: `hub_state.role` has a row, or `hub_devices`, `hub_uploads` or
+/// `hub_groups` holds one.
+///
+/// It fails safe. A `role` row counts whatever it holds (`rein hub server
+/// enable` writes `server`, and `disable` removes the row), so a damaged
+/// value does not switch the guards off; and a lost `role` does not either
+/// while a device, an upload record or a group exists. A hub server table
+/// that is missing holds no row and is not an error: this is asked on the
+/// way to ordinary memory writes, which must not depend on those tables.
+/// Any other failure is returned, a database without `hub_state` included.
+pub fn is_hub(conn: &Connection) -> ReinResult<bool> {
+    if state::read(conn, state::KEY_ROLE)?.is_some() {
+        return Ok(true);
+    }
+    let missing = missing_tables(conn)?;
+    for table in HUB_ROW_TABLES {
+        if !missing.contains(&table) && has_rows(conn, table)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `table` holds a row. `table` is one of this module's constants.
+fn has_rows(conn: &Connection, table: &'static str) -> ReinResult<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM {table})"),
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// The hub server tables this database does not have, in name order. Empty
+/// when all five exist. Nothing recreates a missing one.
+pub fn missing_tables(conn: &Connection) -> ReinResult<Vec<&'static str>> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master
+          WHERE type = 'table'
+            AND name IN ('hub_audit', 'hub_devices', 'hub_groups',
+                         'hub_upload_contributors', 'hub_uploads')",
+    )?;
+    let present = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(HUB_SERVER_TABLES
+        .into_iter()
+        .filter(|table| !present.iter().any(|have| have == table))
+        .collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerEnableOutcome {
+    /// The database was a hub before this call.
+    pub already: bool,
+}
+
+/// Makes this database a hub: writes `hub_state.role`.
+///
+/// Refused, with nothing written, when
+/// - device-side hub sync is or was enabled here (`state::ever_enabled`),
+///   or `hub_sent` or `hub_outbox` holds a row;
+/// - a hub server table is missing (none is recreated);
+/// - the database is not a hub yet and is not empty: `memories` or
+///   `pending_grayzone_jobs` holds a row, or one of the file queues of this
+///   config's database holds a job (or cannot be read).
+///
+/// On a database that already is a hub ([`is_hub`]) the emptiness checks
+/// are skipped, since its memories are the derived ones, and the role is
+/// written again, which restores one that was lost. The checks and the
+/// write are one transaction.
+pub fn enable(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerEnableOutcome> {
+    let conn = store.conn();
+    let refuse = |text: &str| ReinError::Config(text.into());
+    outbox::in_transaction(conn, || {
+        if state::ever_enabled(conn)?
+            || has_rows(conn, "hub_sent")?
+            || has_rows(conn, "hub_outbox")?
+        {
+            return Err(refuse(DEVICE_SYNC_USED));
+        }
+        if !missing_tables(conn)?.is_empty() {
+            return Err(refuse(TABLES_MISSING));
+        }
+        let already = is_hub(conn)?;
+        if !already {
+            if has_rows(conn, "memories")? || has_rows(conn, "pending_grayzone_jobs")? {
+                return Err(refuse(NOT_EMPTY));
+            }
+            match crate::extract::hooks::queue::pending_job_lines(config) {
+                Ok(0) => {}
+                Ok(_) => return Err(refuse(QUEUE_PENDING)),
+                Err(error) => {
+                    tracing::debug!(error = %error, "hook queue could not be read");
+                    return Err(refuse(QUEUE_UNREADABLE));
+                }
+            }
+        }
+        state::set(conn, state::KEY_ROLE, ROLE_SERVER)?;
+        Ok(ServerEnableOutcome { already })
+    })
+}
+
+impl ServerEnableOutcome {
+    /// What `rein hub server enable` prints.
+    pub fn render(&self) -> String {
+        let mut out = String::from(if self.already {
+            "This database already was a hub; its role was written again.\n"
+        } else {
+            "This database is now a hub.\n"
+        });
+        out.push_str(
+            "A hub database is dedicated to the hub: its memories are derived from what devices \
+             upload, and `rein hub enable` is refused on it.\n",
+        );
+        out
+    }
+}
+
+/// What `rein hub server disable` prints.
+pub const DISABLED_TEXT: &str = "This database is no longer a hub.\n";
+
+/// Takes the hub role off this database: removes `hub_state.role`,
+/// whatever it holds. On a database that is not a hub it does nothing.
+///
+/// Refused while `hub_devices`, `hub_uploads` or `hub_groups` holds a row:
+/// those rows keep the database a hub for [`is_hub`], so a disable that
+/// left them would change nothing but the report. `purge` is meant to
+/// remove them; it is not implemented and always refuses, before anything
+/// is looked at.
+pub fn disable(store: &SqliteStore, purge: bool) -> ReinResult<()> {
+    if purge {
+        return Err(ReinError::Config(PURGE_NOT_AVAILABLE.into()));
+    }
+    let conn = store.conn();
+    outbox::in_transaction(conn, || {
+        let missing = missing_tables(conn)?;
+        for table in HUB_ROW_TABLES {
+            if !missing.contains(&table) && has_rows(conn, table)? {
+                return Err(ReinError::Config(STILL_HOLDS_ROWS.into()));
+            }
+        }
+        state::remove(conn, state::KEY_ROLE)
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ServerStatus {
+    /// What [`is_hub`] says.
+    pub is_hub: bool,
+    /// Whether `hub_state.role` has a row. False while `is_hub` is true
+    /// means the role was lost and the tables' rows keep the database a hub.
+    pub role_set: bool,
+    pub devices_active: usize,
+    pub devices_revoked: usize,
+    /// Upload records that hold text.
+    pub uploads_held: usize,
+    /// Upload records of withdrawn or forgotten uploads (no text).
+    pub uploads_removed: usize,
+    pub groups: usize,
+    /// Hub server tables this database does not have.
+    pub missing_tables: Vec<&'static str>,
+}
+
+/// What `rein hub server status` reports. Reads only; a missing hub server
+/// table is named and counted as empty.
+pub fn status(store: &SqliteStore) -> ReinResult<ServerStatus> {
+    let conn = store.conn();
+    let missing_tables = missing_tables(conn)?;
+    let count = |table: &'static str, sql: &str| -> ReinResult<usize> {
+        if missing_tables.contains(&table) {
+            return Ok(0);
+        }
+        let n: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    };
+    Ok(ServerStatus {
+        is_hub: is_hub(conn)?,
+        role_set: state::read(conn, state::KEY_ROLE)?.is_some(),
+        devices_active: count(
+            "hub_devices",
+            "SELECT COUNT(*) FROM hub_devices WHERE revoked_at IS NULL",
+        )?,
+        devices_revoked: count(
+            "hub_devices",
+            "SELECT COUNT(*) FROM hub_devices WHERE revoked_at IS NOT NULL",
+        )?,
+        uploads_held: count(
+            "hub_uploads",
+            "SELECT COUNT(*) FROM hub_uploads WHERE state = 'held'",
+        )?,
+        uploads_removed: count(
+            "hub_uploads",
+            "SELECT COUNT(*) FROM hub_uploads WHERE state IS NOT 'held'",
+        )?,
+        groups: count("hub_groups", "SELECT COUNT(*) FROM hub_groups")?,
+        missing_tables,
+    })
+}
+
+impl ServerStatus {
+    /// What `rein hub server status` prints.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        if !self.is_hub {
+            out.push_str("This database is not a hub (`rein hub server enable` makes it one).\n");
+        } else {
+            out.push_str("This database is a hub.\n");
+            if !self.role_set {
+                out.push_str(
+                    "Its role setting is missing; the rows in its hub tables keep it a hub. \
+                     `rein hub server enable` writes the role again.\n",
+                );
+            }
+        }
+        if self.is_hub || !self.missing_tables.is_empty() {
+            out.push_str(&format!(
+                "Devices: {} active, {} revoked.\n",
+                self.devices_active, self.devices_revoked
+            ));
+            out.push_str(&format!(
+                "Uploads: {} held, {} removed (no text kept).\n",
+                self.uploads_held, self.uploads_removed
+            ));
+            out.push_str(&format!("Derived groups: {}.\n", self.groups));
+        }
+        if !self.missing_tables.is_empty() {
+            out.push_str(&format!(
+                "Missing hub server tables: {}. rein does not recreate them; restore the \
+                 database from a backup.\n",
+                self.missing_tables.join(", ")
+            ));
+        }
+        out
+    }
+}
+
+/// What a `rein hub server` command reports for a failure: its own refusals
+/// ([`SERVER_REFUSALS`]) as they are, and for anything else what
+/// [`crate::hub::admin::render_failure`] says, a fixed sentence with the
+/// kind of the error and never its text. `command` is the subcommand's name
+/// (`server enable`, `server disable`, `server status`).
+pub fn render_failure(command: &'static str, error: &ReinError) -> String {
+    if let ReinError::Config(text) = error {
+        if SERVER_REFUSALS.contains(&text.as_str()) {
+            return error.to_string();
+        }
+    }
+    crate::hub::admin::render_failure(command, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::hooks::queue;
+    use crate::hub::admin::{self, EnableOptions};
+    use crate::hub::push::TokenSource;
+    use crate::hub::tests::memory;
+    use crate::types::traits::MemoryStore;
+    use crate::types::MemoryLayer;
+
+    /// A config whose database path and buffer directory are inside a
+    /// temporary directory, so the queue files the checks read are there.
+    fn isolated_config() -> (ReinConfig, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut config = ReinConfig::default();
+        config.database.path = tmp.path().join("hub.db").to_string_lossy().into_owned();
+        config.hooks.buffer_dir = tmp.path().join("buffer").to_string_lossy().into_owned();
+        (config, tmp)
+    }
+
+    fn store() -> SqliteStore {
+        SqliteStore::in_memory().unwrap()
+    }
+
+    fn device_enable(store: &SqliteStore) -> ReinResult<admin::EnableOutcome> {
+        admin::enable_with(
+            store,
+            &ReinConfig::default(),
+            &EnableOptions {
+                hub_url: "https://hub.example".to_string(),
+                allow_http: false,
+                push_after_gc: true,
+                moved: false,
+                reset: false,
+            },
+            &TokenSource::Fixed(None),
+        )
+    }
+
+    fn hub_state_rows(store: &SqliteStore) -> Vec<String> {
+        store
+            .conn()
+            .prepare("SELECT key || '=' || quote(value) FROM hub_state ORDER BY key")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn refusal(result: ReinResult<impl std::fmt::Debug>) -> String {
+        match result {
+            Err(ReinError::Config(text)) => text,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    const ONE_DEVICE: &str = "INSERT INTO hub_devices (device_id, name, token_hash, created_at)
+                              VALUES ('d1', 'laptop', 'hash', 't')";
+    const ONE_TOMBSTONE: &str =
+        "INSERT INTO hub_uploads (device_id, origin_id, rev, state, received_at, removed_at)
+         VALUES ('d1', 'o1', 1, 'withdrawn', 't', 't')";
+    const ONE_GROUP: &str = "INSERT INTO hub_groups (group_key, memory_id) VALUES ('g', 'm')";
+
+    #[test]
+    fn a_fresh_database_is_not_a_hub_and_the_role_makes_it_one() {
+        let store = store();
+        assert!(!is_hub(store.conn()).unwrap());
+        state::set(store.conn(), state::KEY_ROLE, ROLE_SERVER).unwrap();
+        assert!(is_hub(store.conn()).unwrap());
+    }
+
+    /// A damaged role must not switch the guards off: a row with any value
+    /// means hub.
+    #[test]
+    fn a_role_row_with_any_value_reads_as_hub() {
+        for value in ["'device'", "''", "x'00ff'", "0"] {
+            let store = store();
+            store
+                .conn()
+                .execute(
+                    &format!("INSERT INTO hub_state (key, value) VALUES ('role', {value})"),
+                    [],
+                )
+                .unwrap();
+            assert!(is_hub(store.conn()).unwrap(), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_row_in_a_server_table_makes_a_hub_without_the_role() {
+        for sql in [ONE_DEVICE, ONE_TOMBSTONE, ONE_GROUP] {
+            let store = store();
+            store.conn().execute(sql, []).unwrap();
+            assert!(is_hub(store.conn()).unwrap(), "{sql}");
+            assert!(state::get(store.conn(), state::KEY_ROLE).unwrap().is_none());
+        }
+        // The audit and the contributors decide nothing.
+        let store = store();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO hub_audit (at, device_id, action) VALUES ('t', 'd1', 'add');
+                 INSERT INTO hub_upload_contributors VALUES ('d', 'o', 'a', 'p', 'hook', 't', 't');",
+            )
+            .unwrap();
+        assert!(!is_hub(store.conn()).unwrap());
+    }
+
+    fn drop_server_tables(store: &SqliteStore) {
+        for table in HUB_SERVER_TABLES {
+            store
+                .conn()
+                .execute_batch(&format!("DROP TABLE {table}"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn is_hub_answers_from_the_role_when_the_server_tables_are_gone() {
+        let store = store();
+        drop_server_tables(&store);
+        assert_eq!(missing_tables(store.conn()).unwrap(), HUB_SERVER_TABLES);
+        assert!(!is_hub(store.conn()).unwrap());
+        state::set(store.conn(), state::KEY_ROLE, ROLE_SERVER).unwrap();
+        assert!(is_hub(store.conn()).unwrap());
+    }
+
+    #[test]
+    fn enable_writes_the_role_and_can_be_repeated() {
+        let (config, _tmp) = isolated_config();
+        let store = store();
+        assert!(!enable(&store, &config).unwrap().already);
+        assert_eq!(
+            state::get(store.conn(), state::KEY_ROLE)
+                .unwrap()
+                .as_deref(),
+            Some(ROLE_SERVER)
+        );
+        assert!(is_hub(store.conn()).unwrap());
+        assert_eq!(hub_state_rows(&store), ["role='server'"]);
+        assert!(enable(&store, &config).unwrap().already);
+        assert_eq!(hub_state_rows(&store), ["role='server'"]);
+    }
+
+    #[test]
+    fn server_enable_is_refused_where_device_sync_is_or_was_enabled() {
+        let (config, _tmp) = isolated_config();
+        // Enabled now.
+        let store_a = store();
+        device_enable(&store_a).unwrap();
+        // Enabled once, since disabled.
+        let store_b = store();
+        device_enable(&store_b).unwrap();
+        admin::disable(&store_b).unwrap();
+        // Settings lost, rows left.
+        let store_c = store();
+        store_c
+            .conn()
+            .execute(
+                "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES ('m', 'h', 't')",
+                [],
+            )
+            .unwrap();
+        let store_d = store();
+        store_d
+            .conn()
+            .execute(
+                "INSERT INTO hub_outbox (memory_id, seq, enqueued_at) VALUES ('m', 1, 't')",
+                [],
+            )
+            .unwrap();
+        for store in [&store_a, &store_b, &store_c, &store_d] {
+            let before = hub_state_rows(store);
+            assert_eq!(refusal(enable(store, &config)), DEVICE_SYNC_USED);
+            assert_eq!(hub_state_rows(store), before);
+            assert!(!is_hub(store.conn()).unwrap());
+        }
+    }
+
+    #[test]
+    fn device_enable_is_refused_on_a_hub() {
+        let (config, _tmp) = isolated_config();
+        // By the role.
+        let by_role = store();
+        enable(&by_role, &config).unwrap();
+        // By rows alone, the role lost.
+        let by_rows = store();
+        by_rows.conn().execute(ONE_DEVICE, []).unwrap();
+        for store in [&by_role, &by_rows] {
+            let before = hub_state_rows(store);
+            assert_eq!(refusal(device_enable(store)), IS_A_HUB);
+            assert_eq!(hub_state_rows(store), before, "a refusal writes nothing");
+            assert!(!state::is_enabled(store.conn()));
+        }
+        assert!(admin::ENABLE_REFUSALS.contains(&IS_A_HUB));
+        // After a disable the database can be a device again.
+        disable(&by_role, false).unwrap();
+        device_enable(&by_role).unwrap();
+    }
+
+    #[test]
+    fn enable_is_refused_on_a_database_that_holds_memories_or_merge_jobs() {
+        let (config, _tmp) = isolated_config();
+        let with_memory = store();
+        with_memory
+            .store(memory(
+                "deploys",
+                "The deploy needs the VPN.",
+                MemoryLayer::LTM,
+            ))
+            .unwrap();
+        let with_job = store();
+        with_job
+            .conn()
+            .execute(
+                "INSERT INTO pending_grayzone_jobs (id, candidate_id, result_id, sim, created_at)
+                 VALUES ('j', 'a', 'b', 0.6, 't')",
+                [],
+            )
+            .unwrap();
+        for store in [&with_memory, &with_job] {
+            assert_eq!(refusal(enable(store, &config)), NOT_EMPTY);
+            assert!(hub_state_rows(store).is_empty());
+            assert!(!is_hub(store.conn()).unwrap());
+        }
+    }
+
+    #[test]
+    fn enable_is_refused_while_a_queue_file_holds_a_job() {
+        for path_of in [
+            queue::queue_path as fn(&ReinConfig) -> std::path::PathBuf,
+            queue::inflight_path,
+            queue::dedup_queue_path,
+        ] {
+            let (config, _tmp) = isolated_config();
+            let store = store();
+            let path = path_of(&config);
+            // Blank lines are no job.
+            std::fs::write(&path, "\n  \n").unwrap();
+            assert!(!enable(&store, &config).unwrap().already);
+            disable(&store, false).unwrap();
+
+            std::fs::write(&path, "{\"text\":\"pending\"}\n").unwrap();
+            assert_eq!(refusal(enable(&store, &config)), QUEUE_PENDING);
+            assert!(hub_state_rows(&store).is_empty());
+        }
+    }
+
+    #[test]
+    fn enable_is_refused_when_a_queue_file_cannot_be_read() {
+        let (config, _tmp) = isolated_config();
+        let store = store();
+        // A directory where the queue file would be: reading it fails.
+        std::fs::create_dir_all(queue::queue_path(&config)).unwrap();
+        assert_eq!(refusal(enable(&store, &config)), QUEUE_UNREADABLE);
+        assert!(hub_state_rows(&store).is_empty());
+    }
+
+    /// Once the database is a hub its memories are the derived ones, and a
+    /// second `enable` (also one that restores a lost role) must not ask
+    /// for an empty database.
+    #[test]
+    fn enable_on_an_existing_hub_skips_the_emptiness_checks_and_restores_the_role() {
+        let (config, _tmp) = isolated_config();
+        let store = store();
+        enable(&store, &config).unwrap();
+        store.conn().execute(ONE_DEVICE, []).unwrap();
+        store
+            .store(memory(
+                "deploys",
+                "The deploy needs the VPN.",
+                MemoryLayer::LTM,
+            ))
+            .unwrap();
+        std::fs::write(queue::queue_path(&config), "{\"text\":\"pending\"}\n").unwrap();
+        assert!(enable(&store, &config).unwrap().already);
+
+        state::remove(store.conn(), state::KEY_ROLE).unwrap();
+        assert!(
+            is_hub(store.conn()).unwrap(),
+            "the device row keeps it a hub"
+        );
+        assert!(enable(&store, &config).unwrap().already);
+        assert_eq!(hub_state_rows(&store), ["role='server'"]);
+    }
+
+    #[test]
+    fn enable_is_refused_when_a_server_table_is_missing_and_recreates_nothing() {
+        let (config, _tmp) = isolated_config();
+        let store = store();
+        store
+            .conn()
+            .execute_batch("DROP TABLE hub_uploads")
+            .unwrap();
+        assert_eq!(refusal(enable(&store, &config)), TABLES_MISSING);
+        assert!(hub_state_rows(&store).is_empty());
+        assert_eq!(missing_tables(store.conn()).unwrap(), ["hub_uploads"]);
+    }
+
+    #[test]
+    fn disable_removes_the_role_whatever_it_holds() {
+        let (config, _tmp) = isolated_config();
+        let store = store();
+        // Not a hub: nothing to do, no error.
+        disable(&store, false).unwrap();
+        enable(&store, &config).unwrap();
+        disable(&store, false).unwrap();
+        assert!(!is_hub(store.conn()).unwrap());
+        assert!(hub_state_rows(&store).is_empty());
+
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_state (key, value) VALUES ('role', x'00')",
+                [],
+            )
+            .unwrap();
+        disable(&store, false).unwrap();
+        assert!(!is_hub(store.conn()).unwrap());
+    }
+
+    /// A disable that left device, upload or group rows behind would report
+    /// success on a database [`is_hub`] still calls a hub.
+    #[test]
+    fn disable_is_refused_while_the_hub_holds_rows() {
+        let (config, _tmp) = isolated_config();
+        for sql in [ONE_DEVICE, ONE_TOMBSTONE, ONE_GROUP] {
+            let store = store();
+            enable(&store, &config).unwrap();
+            store.conn().execute(sql, []).unwrap();
+            assert_eq!(refusal(disable(&store, false)), STILL_HOLDS_ROWS, "{sql}");
+            assert_eq!(hub_state_rows(&store), ["role='server'"]);
+        }
+    }
+
+    #[test]
+    fn disable_with_purge_is_not_available_and_changes_nothing() {
+        let (config, _tmp) = isolated_config();
+        let store = store();
+        enable(&store, &config).unwrap();
+        store.conn().execute(ONE_TOMBSTONE, []).unwrap();
+        assert_eq!(refusal(disable(&store, true)), PURGE_NOT_AVAILABLE);
+        assert_eq!(hub_state_rows(&store), ["role='server'"]);
+        let uploads: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM hub_uploads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(uploads, 1);
+        // Also where a plain disable would have succeeded.
+        let empty = self::store();
+        enable(&empty, &config).unwrap();
+        assert_eq!(refusal(disable(&empty, true)), PURGE_NOT_AVAILABLE);
+        assert!(is_hub(empty.conn()).unwrap());
+    }
+
+    #[test]
+    fn status_counts_devices_uploads_and_groups() {
+        let (config, _tmp) = isolated_config();
+        let store = store();
+        assert_eq!(status(&store).unwrap(), ServerStatus::default());
+        assert!(status(&store).unwrap().render().contains("not a hub"));
+
+        enable(&store, &config).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO hub_devices (device_id, name, token_hash, created_at, revoked_at)
+                     VALUES ('d1', 'laptop', 'h1', 't', NULL), ('d2', 'desk', 'h2', 't', NULL),
+                            ('d3', 'old', 'h3', 't', 't');
+                 INSERT INTO hub_uploads (device_id, origin_id, rev, state, group_key, content,
+                                          received_at)
+                     VALUES ('d1', 'o1', 1, 'held', 'g', 'text', 't');
+                 INSERT INTO hub_uploads (device_id, origin_id, rev, state, received_at)
+                     VALUES ('d1', 'o2', 1, 'withdrawn', 't'), ('d1', 'o3', 1, 'forgotten', 't');
+                 INSERT INTO hub_groups (group_key, memory_id) VALUES ('g', 'm');",
+            )
+            .unwrap();
+        let got = status(&store).unwrap();
+        assert_eq!(
+            got,
+            ServerStatus {
+                is_hub: true,
+                role_set: true,
+                devices_active: 2,
+                devices_revoked: 1,
+                uploads_held: 1,
+                uploads_removed: 2,
+                groups: 1,
+                missing_tables: vec![],
+            }
+        );
+        let text = got.render();
+        for expected in ["This database is a hub", "2 active", "1 revoked", "1 held"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        let json = serde_json::to_value(&got).unwrap();
+        assert_eq!(json["is_hub"], true);
+        assert_eq!(json["devices_active"], 2);
+
+        // The role lost: still a hub, and the status says so.
+        state::remove(store.conn(), state::KEY_ROLE).unwrap();
+        let got = status(&store).unwrap();
+        assert!(got.is_hub && !got.role_set);
+        assert!(got.render().contains("rein hub server enable"));
+    }
+
+    #[test]
+    fn status_names_missing_tables_instead_of_failing() {
+        let (config, _tmp) = isolated_config();
+        let store = store();
+        enable(&store, &config).unwrap();
+        store
+            .conn()
+            .execute_batch("DROP TABLE hub_uploads; DROP TABLE hub_audit")
+            .unwrap();
+        let got = status(&store).unwrap();
+        assert!(got.is_hub);
+        assert_eq!(got.missing_tables, ["hub_audit", "hub_uploads"]);
+        assert_eq!(got.uploads_held, 0);
+        assert!(got.render().contains("hub_uploads"));
+    }
+
+    #[test]
+    fn a_refusal_is_shown_as_it_is_and_any_other_failure_by_kind_only() {
+        for text in SERVER_REFUSALS {
+            let shown = render_failure("server enable", &ReinError::Config(text.to_string()));
+            assert!(shown.contains(text), "{shown}");
+        }
+        // Not a refusal of these commands: the text is not shown.
+        let path = "/Users/someone/.rein/memories.db";
+        let shown = render_failure("server enable", &ReinError::Config(path.to_string()));
+        assert!(!shown.contains(path), "{shown}");
+        assert!(shown.contains("hub server enable failed with a local config error"));
+        // A device-side refusal is not one of these commands' either.
+        let shown = render_failure(
+            "server disable",
+            &ReinError::Config(admin::CHOOSE_MOVED_OR_RESET.to_string()),
+        );
+        assert!(!shown.contains("--moved"), "{shown}");
+
+        // A real failure: the status of a database without `hub_state`.
+        let store = store();
+        store
+            .conn()
+            .execute_batch(
+                "DROP TRIGGER hub_outbox_memories_ai; DROP TRIGGER hub_outbox_memories_au;
+                 DROP TRIGGER hub_outbox_memories_ad; DROP TRIGGER hub_outbox_provenance_ai;
+                 DROP TABLE hub_state",
+            )
+            .unwrap();
+        let error = status(&store).unwrap_err();
+        let shown = render_failure("server status", &error);
+        assert!(shown.starts_with("hub server status failed with a local database"));
+        assert!(!shown.contains("hub_state"), "{shown}");
+    }
+
+    /// Nothing on `memories` names a hub server table: with every one of
+    /// them gone, a memory is stored, updated and deleted as before, and
+    /// the database opens again (and gets none of them back).
+    #[test]
+    fn memory_writes_and_reopening_work_without_the_server_tables() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("memories.db");
+        let write_cycle = |store: &SqliteStore, text: &str| {
+            let id = store
+                .store(memory("deploys", text, MemoryLayer::LTM))
+                .unwrap();
+            let mut stored = store.get(&id).unwrap();
+            stored.content = format!("{text} Since March.");
+            store.update(&stored).unwrap();
+            assert_eq!(store.get(&id).unwrap().content, stored.content);
+            store.delete(&id).unwrap();
+            assert!(matches!(store.get(&id), Err(ReinError::NotFound(_))));
+        };
+        {
+            let store = SqliteStore::new(&path, "test-model", 4).unwrap();
+            write_cycle(&store, "The deploy needs the VPN.");
+            drop_server_tables(&store);
+            write_cycle(&store, "The staging database is refreshed nightly.");
+        }
+        let store = SqliteStore::new(&path, "test-model", 4).expect("reopen");
+        assert_eq!(missing_tables(store.conn()).unwrap(), HUB_SERVER_TABLES);
+        write_cycle(&store, "Releases are cut on Thursdays.");
+        assert!(!is_hub(store.conn()).unwrap());
+    }
+}

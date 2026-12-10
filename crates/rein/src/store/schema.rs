@@ -178,6 +178,13 @@ const MIGRATIONS: &[Migration] = &[
         // CREATE TABLE / INDEX / TRIGGER IF NOT EXISTS only; writes no data.
         idempotent: true,
     },
+    Migration {
+        version: HUB_SERVER_SCHEMA_VERSION,
+        name: "create_hub_server_tables",
+        up: create_hub_server_tables,
+        // CREATE TABLE / INDEX IF NOT EXISTS only; writes no data.
+        idempotent: true,
+    },
 ];
 
 /// v2 forward migration: durable `(subject, predicate, object)` fact table for
@@ -537,6 +544,100 @@ const HUB_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS hub_state (
             memory_id    TEXT PRIMARY KEY,
             content_hash TEXT NOT NULL,
             sent_at      TEXT NOT NULL
+        );";
+
+/// The schema version that adds the hub server tables
+/// (`create_hub_server_tables`).
+const HUB_SERVER_SCHEMA_VERSION: i64 = 7;
+
+/// The five tables of [`HUB_SERVER_TABLES_SQL`], in name order.
+pub(crate) const HUB_SERVER_TABLES: [&str; 5] = [
+    "hub_audit",
+    "hub_devices",
+    "hub_groups",
+    "hub_upload_contributors",
+    "hub_uploads",
+];
+
+/// v7 forward migration: the tables of a database that acts as a hub
+/// (`hub/server/`). Every database gets them; they stay empty unless
+/// `rein hub server enable` made the database a hub.
+///
+/// * `hub_devices` — one row per device that may push: its name and the
+///   SHA-256 of its token, never the token.
+/// * `hub_uploads` — what each device uploaded, one row per
+///   `(device_id, origin_id)`. A row that is not `held` keeps its `rev` and
+///   state and no text.
+/// * `hub_upload_contributors` — the contributors of a held upload.
+/// * `hub_groups` — the memory id derived for each group of uploads with
+///   the same text.
+/// * `hub_audit` — removals and device changes, without text.
+///
+/// No foreign key to `memories` and no trigger: nothing here is named by a
+/// statement on `memories`, so a missing table breaks no memory write, and
+/// no open recreates one (`heal_hub_tables` does not know these tables; a
+/// recreated empty `hub_uploads` would say the devices uploaded nothing).
+///
+/// Additive and idempotent (`IF NOT EXISTS` throughout, no data written).
+/// Runs inside `apply_migrations`' `BEGIN IMMEDIATE` per the `Migration`
+/// CONTRACT (no own transaction, no pragma toggles).
+fn create_hub_server_tables(conn: &Connection) -> ReinResult<()> {
+    conn.execute_batch(HUB_SERVER_TABLES_SQL)?;
+    Ok(())
+}
+
+/// DDL of the hub server tables and their index (see
+/// `create_hub_server_tables`).
+const HUB_SERVER_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS hub_devices (
+            device_id    TEXT PRIMARY KEY,
+            name         TEXT NOT NULL UNIQUE,
+            token_hash   TEXT NOT NULL UNIQUE,
+            created_at   TEXT NOT NULL,
+            revoked_at   TEXT,
+            last_push_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS hub_uploads (
+            device_id   TEXT NOT NULL,
+            origin_id   TEXT NOT NULL,
+            rev         INTEGER NOT NULL,
+            state       TEXT NOT NULL CHECK (state IN ('held', 'withdrawn', 'forgotten')),
+            group_key   TEXT,
+            topic       TEXT,
+            summary     TEXT,
+            content     TEXT,
+            keywords    TEXT,
+            importance  TEXT,
+            source      TEXT,
+            created_at  TEXT,
+            updated_at  TEXT,
+            received_at TEXT NOT NULL,
+            removed_at  TEXT,
+            PRIMARY KEY (device_id, origin_id),
+            CHECK ((state = 'held') = (content IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS idx_hub_uploads_group
+            ON hub_uploads(group_key) WHERE group_key IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS hub_upload_contributors (
+            device_id  TEXT NOT NULL,
+            origin_id  TEXT NOT NULL,
+            agent      TEXT NOT NULL,
+            project    TEXT NOT NULL,
+            origin     TEXT NOT NULL,
+            first_seen TEXT NOT NULL,
+            last_seen  TEXT NOT NULL,
+            PRIMARY KEY (device_id, origin_id, agent, project, origin)
+        );
+        CREATE TABLE IF NOT EXISTS hub_groups (
+            group_key TEXT PRIMARY KEY,
+            memory_id TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE IF NOT EXISTS hub_audit (
+            seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+            at        TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            origin_id TEXT,
+            action    TEXT NOT NULL,
+            rev       INTEGER
         );";
 
 /// DDL of the four hub outbox triggers (see `create_hub_outbox`); also what
@@ -4228,9 +4329,14 @@ dedup_decisions: canonical_id, confidence, conflict_detected, created_at, embedd
 embed_cache: created_at, embedding, query_hash
 episodes: concept_ids, created_at, decisions, id, important_paths, involved_agents, memory_ids, outcome, primary_topics, source_session_id, tags, temporal_keywords, title
 feedback_events: concept_id, event_type, id, memory_id, payload, query, query_type, request_id, topic, ts
+hub_audit: action, at, device_id, origin_id, rev, seq
+hub_devices: created_at, device_id, last_push_at, name, revoked_at, token_hash
+hub_groups: group_key, memory_id
 hub_outbox: enqueued_at, forgotten, memory_id, seq, supersedes
 hub_sent: content_hash, memory_id, sent_at
 hub_state: key, value
+hub_upload_contributors: agent, device_id, first_seen, last_seen, origin, origin_id, project
+hub_uploads: content, created_at, device_id, group_key, importance, keywords, origin_id, received_at, removed_at, rev, source, state, summary, topic, updated_at
 judge_call_ledger: id, status, ts
 memoirs: created_at, description, id, name, updated_at
 memories: access_count, archival_claim_token, archival_summary, archival_summary_at, archival_summary_version, cluster_id, concept_ids, content, created_at, decay_lambda, id, importance, in_progress_archival_summary_at, in_progress_resummerize_at, keywords, last_accessed, last_resummarized_at, last_too_large_at, layer, needs_archival_summary, needs_resummerize, needs_vec_dedup, related_ids, source, status, strength, summary, superseded_by, tier, topic, updated_at
@@ -4865,13 +4971,16 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
     #[test]
     fn hub_outbox_migration_creates_tables_and_triggers_and_is_idempotent() {
         init_sqlite_vec();
-        assert_eq!(max_known_schema_version(MIGRATIONS), 6);
+        // Through v6 only: the tables of later versions are not this
+        // migration's.
+        let through_v6 = &MIGRATIONS[..5];
+        assert_eq!(max_known_schema_version(through_v6), 6);
         let conn = Connection::open_in_memory().expect("open memory db");
         init_schema_with_migrations(&conn, 4, &MIGRATIONS[..4]).expect("initialize through v5");
         assert_eq!(schema_user_version(&conn).unwrap(), 5);
         insert_memory_with_keywords(&conn, "m1", "2026-01-01T00:00:00+00:00", "[]");
 
-        init_schema(&conn, 4).expect("apply v6");
+        init_schema_with_migrations(&conn, 4, through_v6).expect("apply v6");
         assert_eq!(schema_user_version(&conn).unwrap(), 6);
         let objects = |kind: &str, pattern: &str| -> Vec<String> {
             conn.prepare(
@@ -4941,10 +5050,136 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         create_hub_outbox(&conn).expect("second run of the migration body");
         assert_eq!(hub_rows(&conn), rows);
         set_schema_user_version(&conn, 5).unwrap();
-        init_schema(&conn, 4).expect("re-apply v6");
+        init_schema_with_migrations(&conn, 4, through_v6).expect("re-apply v6");
         assert_eq!(schema_user_version(&conn).unwrap(), 6);
         assert_eq!(hub_rows(&conn), rows);
         assert_eq!(hub_trigger_sql(&conn), triggers);
+    }
+
+    fn hub_server_rows(conn: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT device_id || '|' || name || '|' || token_hash FROM hub_devices",
+            "SELECT device_id || '|' || origin_id || '|' || rev || '|' || state \
+             || '|' || COALESCE(content, '-') FROM hub_uploads ORDER BY origin_id",
+            "SELECT device_id || '|' || origin_id || '|' || agent FROM hub_upload_contributors",
+            "SELECT group_key || '|' || memory_id FROM hub_groups",
+            "SELECT seq || '|' || action || '|' || COALESCE(origin_id, '-') FROM hub_audit",
+        ] {
+            out.extend(
+                conn.prepare(sql)
+                    .unwrap()
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| r.unwrap()),
+            );
+        }
+        out
+    }
+
+    /// The v7 migration adds the five hub server tables and their index to
+    /// a v6 database, adds no trigger, leaves the device-side hub tables
+    /// and their rows as they were, and changes nothing when it runs again.
+    #[test]
+    fn hub_server_migration_creates_tables_keeps_device_tables_and_is_idempotent() {
+        init_sqlite_vec();
+        assert_eq!(max_known_schema_version(MIGRATIONS), 7);
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema_with_migrations(&conn, 4, &MIGRATIONS[..5]).expect("initialize through v6");
+        assert_eq!(schema_user_version(&conn).unwrap(), 6);
+        conn.execute_batch(
+            "INSERT INTO hub_state (key, value) VALUES ('enabled', '1'), ('rev', '17');
+             INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES ('m0', 'h', 't');",
+        )
+        .unwrap();
+        insert_memory_with_keywords(&conn, "m1", "2026-01-01T00:00:00+00:00", "[]");
+        let device_rows = hub_rows(&conn);
+        assert_eq!(device_rows.len(), 4, "{device_rows:?}");
+        let objects = |kind: &str| -> Vec<String> {
+            conn.prepare("SELECT name FROM sqlite_master WHERE type = ?1 ORDER BY name")
+                .unwrap()
+                .query_map(rusqlite::params![kind], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let triggers = objects("trigger");
+        let tables_before = objects("table");
+
+        init_schema(&conn, 4).expect("apply v7");
+        assert_eq!(schema_user_version(&conn).unwrap(), 7);
+        let added: Vec<String> = objects("table")
+            .into_iter()
+            .filter(|name| !tables_before.contains(name) && !name.starts_with("sqlite_"))
+            .collect();
+        assert_eq!(added, HUB_SERVER_TABLES);
+        assert!(hub_object_exists(&conn, "index", "idx_hub_uploads_group"));
+        assert_eq!(
+            objects("trigger"),
+            triggers,
+            "the migration adds no trigger"
+        );
+        assert_eq!(hub_rows(&conn), device_rows);
+        assert!(hub_server_rows(&conn).is_empty());
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('hub_groups') ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(columns, ["group_key", "memory_id"]);
+
+        // What the table definitions refuse and allow.
+        conn.execute_batch(
+            "INSERT INTO hub_devices (device_id, name, token_hash, created_at)
+                 VALUES ('d1', 'laptop', 'hash', 't');
+             INSERT INTO hub_uploads (device_id, origin_id, rev, state, group_key, content,
+                                      received_at)
+                 VALUES ('d1', 'o1', 3, 'held', 'g', 'text', 't');
+             INSERT INTO hub_uploads (device_id, origin_id, rev, state, received_at, removed_at)
+                 VALUES ('d1', 'o2', 4, 'forgotten', 't', 't');
+             INSERT INTO hub_upload_contributors
+                 VALUES ('d1', 'o1', 'codex', 'app', 'hook', 't', 't');
+             INSERT INTO hub_groups (group_key, memory_id) VALUES ('g', 'mem');
+             INSERT INTO hub_audit (at, device_id, origin_id, action, rev)
+                 VALUES ('t', 'd1', 'o2', 'forget', 4);
+             INSERT INTO hub_audit (at, device_id, action) VALUES ('t', 'd1', 'add');",
+        )
+        .expect("rows the schema allows");
+        for refused in [
+            // An unknown state.
+            "INSERT INTO hub_uploads (device_id, origin_id, rev, state, received_at)
+                 VALUES ('d1', 'o3', 1, 'gone', 't')",
+            // Held without text.
+            "INSERT INTO hub_uploads (device_id, origin_id, rev, state, received_at)
+                 VALUES ('d1', 'o3', 1, 'held', 't')",
+            // Removed with text.
+            "INSERT INTO hub_uploads (device_id, origin_id, rev, state, content, received_at)
+                 VALUES ('d1', 'o3', 1, 'withdrawn', 'text', 't')",
+            // A second device under the same name, and under the same token.
+            "INSERT INTO hub_devices (device_id, name, token_hash, created_at)
+                 VALUES ('d2', 'laptop', 'other', 't')",
+            "INSERT INTO hub_devices (device_id, name, token_hash, created_at)
+                 VALUES ('d2', 'desk', 'hash', 't')",
+            // A second group on the same memory.
+            "INSERT INTO hub_groups (group_key, memory_id) VALUES ('g2', 'mem')",
+        ] {
+            assert!(conn.execute(refused, []).is_err(), "{refused}");
+        }
+        let rows = hub_server_rows(&conn);
+        assert_eq!(rows.len(), 7, "{rows:?}");
+
+        // A second run of the body, and a replay through the open path
+        // with the version wound back, keep every row.
+        create_hub_server_tables(&conn).expect("second run of the migration body");
+        assert_eq!(hub_server_rows(&conn), rows);
+        set_schema_user_version(&conn, 6).unwrap();
+        init_schema(&conn, 4).expect("re-apply v7");
+        assert_eq!(schema_user_version(&conn).unwrap(), 7);
+        assert_eq!(hub_server_rows(&conn), rows);
+        assert_eq!(hub_rows(&conn), device_rows);
+        assert_eq!(objects("trigger"), triggers);
     }
 
     fn hub_object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
@@ -4978,7 +5213,10 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
             assert!(!hub_object_exists(&conn, "table", table));
 
             init_schema(&conn, 4).expect("second open");
-            assert_eq!(schema_user_version(&conn).unwrap(), 6);
+            assert_eq!(
+                schema_user_version(&conn).unwrap(),
+                max_known_schema_version(MIGRATIONS)
+            );
             for name in ["hub_state", "hub_outbox", "hub_sent"] {
                 assert!(hub_object_exists(&conn, "table", name), "{table}: {name}");
             }

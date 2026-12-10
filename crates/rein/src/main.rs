@@ -345,6 +345,28 @@ enum HubAction {
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
     },
+    /// Make this database a hub that receives what devices push
+    Server {
+        #[command(subcommand)]
+        action: HubServerAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubServerAction {
+    /// Make this (new, empty) database a hub; refused where `rein hub enable` was used
+    Enable,
+    /// Take the hub role off this database; refused while it holds devices or uploads
+    Disable {
+        /// Also remove what the hub holds (not available yet)
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Show whether this database is a hub and what it holds
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -654,6 +676,15 @@ async fn main() -> anyhow::Result<()> {
                 HubAction::Push { dry_run, limit } => {
                     commands::handle_hub_push(&store, &config, dry_run, limit)?
                 }
+                HubAction::Server { action } => match action {
+                    HubServerAction::Enable => commands::handle_hub_server_enable(&store, &config)?,
+                    HubServerAction::Disable { purge } => {
+                        commands::handle_hub_server_disable(&store, purge)?
+                    }
+                    HubServerAction::Status { json } => {
+                        commands::handle_hub_server_status(&store, json)?
+                    }
+                },
             }
         }
         Some(Commands::Gui { action }) => match action {
@@ -804,6 +835,32 @@ mod tests {
                 limit: Some(25)
             }
         ));
+        let server = |args: &[&str]| match parse(args) {
+            HubAction::Server { action } => action,
+            _ => panic!("{args:?} did not parse as a hub server command"),
+        };
+        assert!(matches!(
+            server(&["rein", "hub", "server", "enable"]),
+            HubServerAction::Enable
+        ));
+        assert!(matches!(
+            server(&["rein", "hub", "server", "disable"]),
+            HubServerAction::Disable { purge: false }
+        ));
+        assert!(matches!(
+            server(&["rein", "hub", "server", "disable", "--purge"]),
+            HubServerAction::Disable { purge: true }
+        ));
+        assert!(matches!(
+            server(&["rein", "hub", "server", "status"]),
+            HubServerAction::Status { json: false }
+        ));
+        assert!(matches!(
+            server(&["rein", "hub", "server", "status", "--json"]),
+            HubServerAction::Status { json: true }
+        ));
+        assert!(Cli::try_parse_from(["rein", "hub", "server"]).is_err());
+        assert!(Cli::try_parse_from(["rein", "hub", "server", "enable", "--purge"]).is_err());
         // The hub URL is required, and `rein sync` stays what it was.
         assert!(Cli::try_parse_from(["rein", "hub", "enable"]).is_err());
         assert!(Cli::try_parse_from(["rein", "hub"]).is_err());

@@ -536,6 +536,43 @@ pub fn handle_hub_status(
     Ok(())
 }
 
+// The `rein hub server` handlers: what they do and every line of text is
+// in `rein::hub::server`. A refusal is printed as it is, any other failure
+// as a fixed sentence with the kind of the error (`server::render_failure`).
+
+pub fn handle_hub_server_enable(
+    store: &store::SqliteStore,
+    config: &ReinConfig,
+) -> anyhow::Result<()> {
+    let outcome = match rein::hub::server::enable(store, config) {
+        Ok(outcome) => outcome,
+        Err(error) => anyhow::bail!(rein::hub::server::render_failure("server enable", &error)),
+    };
+    print!("{}", outcome.render());
+    Ok(())
+}
+
+pub fn handle_hub_server_disable(store: &store::SqliteStore, purge: bool) -> anyhow::Result<()> {
+    if let Err(error) = rein::hub::server::disable(store, purge) {
+        anyhow::bail!(rein::hub::server::render_failure("server disable", &error));
+    }
+    print!("{}", rein::hub::server::DISABLED_TEXT);
+    Ok(())
+}
+
+pub fn handle_hub_server_status(store: &store::SqliteStore, json: bool) -> anyhow::Result<()> {
+    let status = match rein::hub::server::status(store) {
+        Ok(status) => status,
+        Err(error) => anyhow::bail!(rein::hub::server::render_failure("server status", &error)),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        print!("{}", status.render());
+    }
+    Ok(())
+}
+
 /// Prints the report. A push that did not succeed
 /// (`rein::hub::admin::push_succeeded`: any result but `ok`, `busy` or
 /// `dry_run`) is returned as an error, which makes the process exit with 1.

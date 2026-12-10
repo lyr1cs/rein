@@ -20,6 +20,7 @@ pub mod outbox;
 #[allow(clippy::large_enum_variant)]
 pub mod protocol;
 pub mod push;
+pub mod server;
 pub mod state;
 
 #[cfg(test)]

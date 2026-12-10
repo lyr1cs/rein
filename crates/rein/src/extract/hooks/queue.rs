@@ -2055,11 +2055,11 @@ fn persist_full_job(
     Ok(memories)
 }
 
-fn queue_path(config: &ReinConfig) -> std::path::PathBuf {
+pub(crate) fn queue_path(config: &ReinConfig) -> std::path::PathBuf {
     project_scoped_path(config, "memory_queue")
 }
 
-fn inflight_path(config: &ReinConfig) -> std::path::PathBuf {
+pub(crate) fn inflight_path(config: &ReinConfig) -> std::path::PathBuf {
     project_scoped_path(config, "memory_queue_inflight")
 }
 
@@ -2158,7 +2158,7 @@ fn cleanup_spawn_marker_path(config: &ReinConfig) -> std::path::PathBuf {
     project_scoped_path(config, "cleanup_worker_spawn")
 }
 
-fn dedup_queue_path(config: &ReinConfig) -> std::path::PathBuf {
+pub(crate) fn dedup_queue_path(config: &ReinConfig) -> std::path::PathBuf {
     project_scoped_path(config, "dedup_queue")
 }
 
@@ -2196,6 +2196,30 @@ fn project_scoped_path(config: &ReinConfig, prefix: &str) -> std::path::PathBuf 
     let queue_dir = base.join("queue").join(&db_tag);
     let _ = std::fs::create_dir_all(&queue_dir);
     queue_dir.join(format!("{prefix}.jsonl"))
+}
+
+/// How many jobs wait in, or were claimed from, the four file queues of
+/// this config's database (memory, cleanup, dedup, merge refinement): the
+/// non-blank lines of each queue file and of its inflight file. A file that
+/// does not exist holds none; one that cannot be read is an error. Reads
+/// only (the queue directory itself is created when missing, as by every
+/// path helper here). Session buffers that were not flushed into the queue
+/// yet are not counted.
+pub(crate) fn pending_job_lines(config: &ReinConfig) -> anyhow::Result<usize> {
+    let mut lines = 0;
+    for path in [
+        queue_path(config),
+        inflight_path(config),
+        cleanup_queue_path(config),
+        cleanup_inflight_path(config),
+        dedup_queue_path(config),
+        dedup_inflight_path(config),
+        merge_refinement_queue_path(config),
+        merge_refinement_inflight_path(config),
+    ] {
+        lines += count_jsonl_lines_checked(&path)?;
+    }
+    Ok(lines)
 }
 
 fn count_jsonl_lines_checked(path: &std::path::Path) -> anyhow::Result<usize> {
