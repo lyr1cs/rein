@@ -19,6 +19,11 @@ use crate::store::SqliteStore;
 use crate::types::error::ReinResult;
 use rusqlite::{Connection, OptionalExtension};
 
+/// `hub_sent.content_hash` of an id the hub may hold: an upsert for it was
+/// handed to a request and no answer for it has been recorded since. No
+/// real hash has this value (a real one is 64 hex digits).
+pub const MAYBE_HASH: &str = "?";
+
 /// One `hub_outbox` row as read by [`pending`].
 pub struct Pending {
     pub memory_id: String,
@@ -47,7 +52,11 @@ pub enum Resolution {
     Defer,
 }
 
-/// What `hub_sent` says about one id.
+/// What `hub_sent` says about one id. `Held` carries the hash of the last
+/// acknowledged upsert, or [`MAYBE_HASH`] when an upsert went out whose
+/// answer was never recorded: the hub may hold the id, with content this
+/// device cannot name. Every decision treats that as held with a hash that
+/// equals no computed one.
 enum Sent {
     Held(String),
     Tombstone,
@@ -57,6 +66,10 @@ enum Sent {
 impl Sent {
     fn is_held(&self) -> bool {
         matches!(self, Sent::Held(_))
+    }
+
+    fn is_maybe(&self) -> bool {
+        matches!(self, Sent::Held(hash) if hash == MAYBE_HASH)
     }
 }
 
@@ -476,11 +489,34 @@ fn draw(conn: &Connection, draw_rev: bool) -> ReinResult<u64> {
     }
 }
 
+/// The `rev` for an upsert of `memory_id`, and in the same transaction the
+/// record that the hub may hold the id from now on ([`MAYBE_HASH`]): the
+/// item is about to be put on the wire, and whether it arrives is not
+/// something the device always learns. A hash recorded earlier is replaced
+/// too, because the hub may now hold the newer version. Settling an
+/// acknowledged upsert puts the real hash back.
+fn draw_for_upsert(conn: &Connection, memory_id: &str, draw_rev: bool) -> ReinResult<u64> {
+    if !draw_rev {
+        return Ok(0);
+    }
+    in_transaction(conn, || {
+        let rev = state::next_rev(conn)?;
+        conn.execute(
+            "INSERT INTO hub_sent (memory_id, content_hash, sent_at)
+             VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT(memory_id) DO UPDATE SET content_hash = excluded.content_hash",
+            rusqlite::params![memory_id, MAYBE_HASH],
+        )?;
+        Ok(rev)
+    })
+}
+
 /// The decision table for one pending entry. Reads only, except that with
-/// `draw_rev` an item to be sent takes the next value of the `rev` counter
-/// (one statement of its own; do not call inside a transaction that may roll
-/// back). Without `draw_rev` the counter is untouched and `rev` is 0, for a
-/// dry run.
+/// `draw_rev` an item to be sent takes the next value of the `rev` counter,
+/// and an upsert also records, in the same short transaction, that the hub
+/// may hold the id ([`draw_for_upsert`]). Do not call with `draw_rev` inside
+/// a transaction that may roll back. Without `draw_rev` nothing is written
+/// and `rev` is 0, for a dry run.
 pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<Resolution> {
     let conn = store.conn();
     let id = p.memory_id.as_str();
@@ -556,7 +592,7 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
 
     let item = PushItem::Upsert {
         origin_id: p.memory_id.clone(),
-        rev: draw(conn, draw_rev)?,
+        rev: draw_for_upsert(conn, id, draw_rev)?,
         content_hash: hash.clone(),
         supersedes: replaced.clone(),
         topic: row.topic,
@@ -604,6 +640,18 @@ fn mark_removed(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Makes sure `memory_id` has an outbox row, without moving one it has.
+fn keep_entry(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+         SELECT ?1, COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1,
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE NOT EXISTS (SELECT 1 FROM hub_outbox WHERE memory_id = ?1)",
+        rusqlite::params![memory_id],
+    )?;
+    Ok(())
+}
+
 /// Records the outcome of one entry in one transaction.
 ///
 /// For an entry that was sent, `answer` is the hub's status for it: `None`
@@ -643,7 +691,16 @@ pub fn settle(
                     rusqlite::params![id, hash],
                 )?;
                 for old in replaced {
-                    mark_removed(conn, old)?;
+                    if sent_state(conn, old)?.is_maybe() {
+                        // An upsert for `old` may still be on its way. The
+                        // hub dropped the id through this item's
+                        // `supersedes`, but only an item for `old` itself
+                        // carries a `rev` the late one cannot pass: keep
+                        // the record and let its own entry send that.
+                        keep_entry(conn, old)?;
+                    } else {
+                        mark_removed(conn, old)?;
+                    }
                 }
             }
             Resolution::Withdraw { .. } => mark_removed(conn, id)?,
@@ -1287,7 +1344,11 @@ mod tests {
         let r = resolve(&store, &p, true).unwrap();
         for answer in [None, Some(PushStatus::Rejected)] {
             settle(&store, &p, &r, answer).unwrap();
-            assert_eq!(sent_rows(&store), 0);
+            assert_eq!(
+                sent(&store, &first).as_deref(),
+                Some(MAYBE_HASH),
+                "resolved for sending: the hub may hold it"
+            );
             assert_eq!(seq_of(&store, &first), Some(p.seq));
         }
         let order: Vec<String> = pending(&store, 10)
@@ -1317,6 +1378,74 @@ mod tests {
             assert_eq!(seq_of(&store, &first), None);
             set_content(&store, &first, "first, edited");
         }
+    }
+
+    #[test]
+    fn an_id_the_hub_may_hold_counts_as_held_in_every_row() {
+        let store = enabled_store();
+        // Missing: forget when flagged, withdraw otherwise.
+        set_sent(&store, "gone", MAYBE_HASH);
+        let p = queue(&store, "gone", true, &[]);
+        assert_eq!(kind(&resolve(&store, &p, false).unwrap()), "forget");
+        let p = queue(&store, "gone", false, &[]);
+        assert_eq!(kind(&resolve(&store, &p, false).unwrap()), "withdraw");
+        // Not live: withdraw; deferred while another entry lists it.
+        let old = ltm(&store, "old");
+        let new = stm(&store, "new");
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET superseded_by = ?2 WHERE id = ?1",
+                rusqlite::params![old, new],
+            )
+            .unwrap();
+        set_sent(&store, &old, MAYBE_HASH);
+        let p = queue(&store, &old, false, &[]);
+        assert_eq!(kind(&resolve(&store, &p, false).unwrap()), "withdraw");
+        let lister = queue(&store, &new, false, &[&old]);
+        assert_eq!(kind(&resolve(&store, &p, false).unwrap()), "defer");
+        // Listed: it goes into the survivor's `supersedes`.
+        let r = resolve(&store, &lister, true).unwrap();
+        let item = item_json(&new, &r).unwrap();
+        assert_eq!(ids(&item, "supersedes"), vec![old.clone()]);
+        assert_eq!(sent(&store, &new).as_deref(), Some(MAYBE_HASH));
+        // Acknowledged: the survivor gets its hash; the replaced id keeps
+        // its record and its entry, which then sends a withdraw of its own.
+        settle(&store, &lister, &r, Some(PushStatus::Stored)).unwrap();
+        assert_eq!(
+            sent(&store, &new),
+            item["content_hash"].as_str().map(String::from)
+        );
+        assert_eq!(sent(&store, &old).as_deref(), Some(MAYBE_HASH));
+        assert_eq!(seq_of(&store, &old), Some(p.seq), "its entry did not move");
+        let r = resolve(&store, &p, true).unwrap();
+        assert_eq!(kind(&r), "withdraw");
+        settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
+        assert_eq!(sent(&store, &old).as_deref(), Some(""));
+        // A replaced id without an entry gets one.
+        set_sent(&store, "stray", MAYBE_HASH);
+        let lister = queue(&store, &new, false, &["stray"]);
+        let r = resolve(&store, &lister, true).unwrap();
+        settle(&store, &lister, &r, Some(PushStatus::Unchanged)).unwrap();
+        assert!(seq_of(&store, "stray").is_some());
+        assert_eq!(sent(&store, "stray").as_deref(), Some(MAYBE_HASH));
+
+        // Live and short-term: eligible because the hub may hold it, and
+        // sent whatever its text, since no hash equals the reserved value.
+        let short = stm(&store, "short term");
+        set_sent(&store, &short, MAYBE_HASH);
+        let p = entry(&store, &short);
+        assert_eq!(kind(&resolve(&store, &p, false).unwrap()), "upsert");
+        // A dry resolve wrote nothing.
+        let fresh = ltm(&store, "fresh");
+        let p = entry(&store, &fresh);
+        assert_eq!(kind(&resolve(&store, &p, false).unwrap()), "upsert");
+        assert_eq!(sent(&store, &fresh), None);
+        // The forget note sees it as held.
+        store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
+        set_sent(&store, &fresh, MAYBE_HASH);
+        note_forgotten(store.conn(), &fresh);
+        assert!(entry(&store, &fresh).forgotten);
     }
 
     // ── notes ───────────────────────────────────────────────────────────

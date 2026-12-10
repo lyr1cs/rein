@@ -675,8 +675,26 @@ mod tests {
             .unwrap()
     }
 
+    /// Held with the hash of an acknowledged upsert.
     fn held(store: &SqliteStore, id: &str) -> bool {
-        sent(store, id).is_some_and(|hash| !hash.is_empty())
+        sent(store, id).is_some_and(|hash| !hash.is_empty() && hash != outbox::MAYBE_HASH)
+    }
+
+    /// Sent to the hub, with no answer recorded for it.
+    fn maybe(store: &SqliteStore, id: &str) -> bool {
+        sent(store, id).as_deref() == Some(outbox::MAYBE_HASH)
+    }
+
+    /// Rows that record an acknowledged upsert.
+    fn held_rows(store: &SqliteStore) -> i64 {
+        store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM hub_sent WHERE content_hash NOT IN ('', ?1)",
+                rusqlite::params![outbox::MAYBE_HASH],
+                |r| r.get(0),
+            )
+            .unwrap()
     }
 
     fn sent_rows(store: &SqliteStore) -> i64 {
@@ -955,7 +973,7 @@ mod tests {
         let seq_after = seq_of(&store, &b).unwrap();
         assert!(seq_after > seq_before && seq_after > top_before);
         assert!(held(&store, &a) && held(&store, &c));
-        assert_eq!(sent(&store, &b), None);
+        assert!(maybe(&store, &b), "refused, yet it was on the wire");
     }
 
     fn assert_nothing_settled(
@@ -977,7 +995,11 @@ mod tests {
         );
         assert_eq!(report.remaining, ids.len());
         assert_eq!(outbox_ids(store), ids);
-        assert_eq!(sent_rows(store), 0);
+        assert_eq!(held_rows(store), 0);
+        assert!(
+            ids.iter().all(|id| maybe(store, id)),
+            "every item handed to a request may have reached the hub"
+        );
         assert_eq!(last_result(store).as_deref(), Some(result));
     }
 
@@ -1042,7 +1064,7 @@ mod tests {
         assert_eq!(singles.len(), 3);
         assert_eq!(singles, items(&seen[0]), "the same items, the same revs");
         assert!(held(&store, &a) && held(&store, &c));
-        assert_eq!(sent(&store, &b), None);
+        assert!(maybe(&store, &b));
         assert_eq!(outbox_ids(&store), [b.clone()]);
         assert!(seq_of(&store, &b).unwrap() > seq_before);
     }
@@ -1058,7 +1080,7 @@ mod tests {
         assert_eq!((report.rejected, report.remaining), (1, 1));
         assert_eq!(stub.requests().len(), 1);
         assert!(seq_of(&store, &id).unwrap() > seq_before);
-        assert_eq!(sent(&store, &id), None);
+        assert!(maybe(&store, &id));
     }
 
     #[test]
@@ -1122,7 +1144,7 @@ mod tests {
         );
         assert_eq!(stub.requests().len(), 1, "not sent again in the same push");
         assert!(held(&store, &a));
-        assert_eq!(sent(&store, &b), None);
+        assert!(maybe(&store, &b));
         assert_eq!(
             seq_of(&store, &b),
             Some(seq_before),
@@ -1159,7 +1181,7 @@ mod tests {
             (0, 0, 1)
         );
         assert_eq!(seq_of(&store, &id), Some(seq_before));
-        assert_eq!(sent_rows(&store), 0);
+        assert!(maybe(&store, &id));
     }
 
     // ── an answer must be for the item and the op that were sent ────────
@@ -1221,7 +1243,7 @@ mod tests {
             let report = push(&store);
             assert_left_as_it_was(&store, &id, seq_before, &report);
             assert_eq!(report.remaining, 1, "{status}");
-            assert_eq!(sent(&store, &id), None, "{status}");
+            assert!(maybe(&store, &id), "{status}");
             assert_eq!(stub.requests().len(), 1, "{status}: not sent again");
         }
     }
@@ -1252,7 +1274,7 @@ mod tests {
         let seq_before = seq_of(&store, &id).unwrap();
         let report = push(&store);
         assert_left_as_it_was(&store, &id, seq_before, &report);
-        assert_eq!(sent(&store, &id), None);
+        assert!(maybe(&store, &id));
     }
 
     #[test]
@@ -1809,6 +1831,320 @@ mod tests {
             (2, 1, 3)
         );
         assert_eq!(hub_tables(&store), before);
+    }
+
+    // ── an answer that never came ───────────────────────────────────────
+
+    /// Ways a request reaches the hub while the device learns nothing.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Lost {
+        /// The hub answers after the client gave up.
+        Timeout,
+        /// 2xx with a body that is not an answer.
+        Garbage,
+        /// The item is not in the results.
+        Missing,
+        /// A status the item's op cannot have.
+        WrongStatus,
+        /// An answer echoing another `rev`.
+        OtherRev,
+    }
+
+    const LOST: [Lost; 5] = [
+        Lost::Timeout,
+        Lost::Garbage,
+        Lost::Missing,
+        Lost::WrongStatus,
+        Lost::OtherRev,
+    ];
+
+    /// A stub that loses the answer in the given way while `losing` is set
+    /// and accepts everything otherwise.
+    fn losing_stub(shape: Lost) -> (StubServer, Arc<Mutex<bool>>) {
+        let losing = Arc::new(Mutex::new(false));
+        let losing_in_stub = Arc::clone(&losing);
+        let stub = StubServer::start_with(move |req| {
+            if !*losing_in_stub.lock().unwrap() {
+                return accept(req);
+            }
+            match shape {
+                Lost::Timeout => {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    accept(req)
+                }
+                Lost::Garbage => (200, "<html>gateway</html>".to_string()),
+                Lost::Missing => (200, r#"{"protocol":1,"results":[]}"#.to_string()),
+                Lost::WrongStatus => answer(req, |item| {
+                    Some(if item["op"] == "upsert" {
+                        "removed"
+                    } else {
+                        "stored"
+                    })
+                }),
+                Lost::OtherRev => {
+                    let results: Vec<Value> = items(req)
+                        .iter()
+                        .map(|item| {
+                            json!({
+                                "origin_id": item["origin_id"],
+                                "status": "stored",
+                                "rev": item["rev"].as_u64().unwrap() + 1,
+                            })
+                        })
+                        .collect();
+                    (200, json!({"protocol": 1, "results": results}).to_string())
+                }
+            }
+        });
+        (stub, losing)
+    }
+
+    /// One push whose answer is lost. Returns the items the stub received
+    /// in it.
+    fn lost_push(
+        store: &SqliteStore,
+        stub: &StubServer,
+        losing: &Arc<Mutex<bool>>,
+        shape: Lost,
+    ) -> Vec<Value> {
+        let before = stub.requests().len();
+        *losing.lock().unwrap() = true;
+        let transport = Transport {
+            timeout: std::time::Duration::from_millis(150),
+            ..Transport::for_test()
+        };
+        let quick = Settings {
+            transport,
+            ..settings()
+        };
+        let report = run_push_with(store, &config(), PushOptions::default(), quick).unwrap();
+        assert_eq!(
+            (report.upserted, report.withdrawn, report.forgotten),
+            (0, 0, 0),
+            "{shape:?}: nothing was acknowledged"
+        );
+        *losing.lock().unwrap() = false;
+        let seen = stub.requests();
+        assert_eq!(seen.len(), before + 1, "{shape:?}: the hub got the request");
+        items(&seen[before])
+    }
+
+    /// The items of every request after the first `skip` ones.
+    fn items_after(stub: &StubServer, skip: usize) -> Vec<Value> {
+        stub.requests()[skip..].iter().flat_map(items).collect()
+    }
+
+    fn rev_of(item: &Value) -> u64 {
+        item["rev"].as_u64().unwrap()
+    }
+
+    /// A long-term memory whose first upsert reached the hub unanswered.
+    /// Returns the store, the stub, the id and the `rev` of the lost upsert.
+    fn unanswered_upsert(shape: Lost) -> (SqliteStore, StubServer, String, u64) {
+        let (stub, losing) = losing_stub(shape);
+        let store = hub_store(&stub.url);
+        let m = ltm(&store, "sent, never acknowledged");
+        let lost = lost_push(&store, &stub, &losing, shape);
+        assert_eq!(lost.len(), 1, "{shape:?}");
+        assert_eq!(
+            (lost[0]["op"].as_str(), lost[0]["origin_id"].as_str()),
+            (Some("upsert"), Some(m.as_str()))
+        );
+        assert_eq!(
+            sent(&store, &m).as_deref(),
+            Some(outbox::MAYBE_HASH),
+            "{shape:?}: the hub may hold it"
+        );
+        assert_eq!(outbox_ids(&store), [m.clone()], "{shape:?}");
+        let rev = rev_of(&lost[0]);
+        (store, stub, m, rev)
+    }
+
+    #[test]
+    fn a_memory_forgotten_after_a_lost_answer_is_forgotten_at_the_hub() {
+        for shape in LOST {
+            let (store, stub, m, lost_rev) = unanswered_upsert(shape);
+            outbox::note_forgotten(store.conn(), &m);
+            store.delete(&m).unwrap();
+            let report = push(&store);
+            assert_eq!((report.result, report.forgotten), ("ok", 1), "{shape:?}");
+            let now = items_after(&stub, 1);
+            assert_eq!(now.len(), 1, "{shape:?}: {now:?}");
+            assert_eq!(now[0]["op"], "forget", "{shape:?}");
+            assert_eq!(now[0]["origin_id"], m.as_str());
+            assert!(rev_of(&now[0]) > lost_rev, "{shape:?}");
+            assert_eq!(sent(&store, &m), None);
+            assert!(outbox_ids(&store).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_memory_deleted_after_a_lost_answer_is_withdrawn() {
+        for shape in LOST {
+            let (store, stub, m, lost_rev) = unanswered_upsert(shape);
+            store.delete(&m).unwrap();
+            let report = push(&store);
+            assert_eq!((report.result, report.withdrawn), ("ok", 1), "{shape:?}");
+            let now = items_after(&stub, 1);
+            assert_eq!(now.len(), 1, "{shape:?}: {now:?}");
+            assert_eq!(now[0]["op"], "withdraw", "{shape:?}");
+            assert_eq!(now[0]["origin_id"], m.as_str());
+            assert!(rev_of(&now[0]) > lost_rev, "{shape:?}");
+            assert_eq!(sent(&store, &m), None);
+            assert!(outbox_ids(&store).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_memory_superseded_after_a_lost_answer_is_listed_by_its_successor() {
+        for shape in LOST {
+            let (store, stub, m, lost_rev) = unanswered_upsert(shape);
+            let n = stm(&store, "the successor");
+            store.mark_superseded(&m, &n).unwrap();
+            let report = push(&store);
+            assert_eq!(report.result, "ok", "{shape:?}");
+            let now = items_after(&stub, 1);
+            let upsert = now
+                .iter()
+                .find(|i| i["op"] == "upsert")
+                .unwrap_or_else(|| panic!("{shape:?}: no upsert in {now:?}"));
+            assert_eq!(upsert["origin_id"], n.as_str(), "{shape:?}");
+            assert_eq!(upsert["supersedes"], json!([m]), "{shape:?}");
+            // The lost upsert may still arrive: the old id also gets an
+            // item of its own, with a `rev` above the lost one.
+            let own: Vec<&Value> = now
+                .iter()
+                .filter(|i| i["origin_id"] == m.as_str())
+                .collect();
+            assert_eq!(own.len(), 1, "{shape:?}: {now:?}");
+            assert_eq!(own[0]["op"], "withdraw", "{shape:?}");
+            assert!(rev_of(own[0]) > lost_rev, "{shape:?}");
+            assert_eq!(now.len(), 2, "{shape:?}: {now:?}");
+            assert!(held(&store, &n), "{shape:?}");
+            assert_eq!(sent(&store, &m).as_deref(), Some(""), "{shape:?}");
+            assert!(outbox_ids(&store).is_empty(), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn an_unchanged_memory_is_sent_again_after_a_lost_answer() {
+        for shape in LOST {
+            let (store, stub, m, lost_rev) = unanswered_upsert(shape);
+            let report = push(&store);
+            assert_eq!((report.result, report.upserted), ("ok", 1), "{shape:?}");
+            let now = items_after(&stub, 1);
+            assert_eq!(now.len(), 1, "{shape:?}: {now:?}");
+            assert_eq!(now[0]["op"], "upsert", "{shape:?}");
+            assert_eq!(now[0]["origin_id"], m.as_str());
+            assert!(rev_of(&now[0]) > lost_rev, "{shape:?}");
+            assert!(held(&store, &m), "{shape:?}");
+            assert_eq!(
+                sent(&store, &m).as_deref(),
+                now[0]["content_hash"].as_str(),
+                "{shape:?}: settled to the real hash"
+            );
+            assert!(outbox_ids(&store).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_lost_upsert_that_replaced_another_gets_a_higher_rev_when_it_is_undone() {
+        for shape in LOST {
+            let (stub, losing) = losing_stub(shape);
+            let store = hub_store(&stub.url);
+            let m = ltm(&store, "held, then replaced");
+            assert_eq!(push(&store).upserted, 1);
+            let m_hash = sent(&store, &m).unwrap();
+            let n = stm(&store, "the replacement");
+            store.mark_superseded(&m, &n).unwrap();
+
+            let lost = lost_push(&store, &stub, &losing, shape);
+            assert_eq!(lost.len(), 1, "{shape:?}: {lost:?}");
+            assert_eq!(lost[0]["origin_id"], n.as_str());
+            assert_eq!(lost[0]["supersedes"], json!([m]));
+            let lost_rev = rev_of(&lost[0]);
+            assert_eq!(sent(&store, &n).as_deref(), Some(outbox::MAYBE_HASH));
+            assert_eq!(sent(&store, &m), Some(m_hash), "{shape:?}: still held");
+
+            // The replacement is deleted, the old memory is live again.
+            store.delete(&n).unwrap();
+            assert!(store.get(&m).unwrap().superseded_by.is_none());
+            let report = push(&store);
+            assert_eq!(report.result, "ok", "{shape:?}");
+            let now = items_after(&stub, 2);
+            let for_n: Vec<&Value> = now
+                .iter()
+                .filter(|i| i["origin_id"] == n.as_str())
+                .collect();
+            assert_eq!(for_n.len(), 1, "{shape:?}: {now:?}");
+            assert_eq!(for_n[0]["op"], "withdraw", "{shape:?}");
+            assert!(rev_of(for_n[0]) > lost_rev, "{shape:?}");
+            let for_m: Vec<&Value> = now
+                .iter()
+                .filter(|i| i["origin_id"] == m.as_str())
+                .collect();
+            assert_eq!(for_m.len(), 1, "{shape:?}: {now:?}");
+            assert_eq!(for_m[0]["op"], "upsert", "{shape:?}");
+            assert!(rev_of(for_m[0]) > lost_rev, "{shape:?}");
+            assert!(held(&store, &m), "{shape:?}");
+            assert_eq!(sent(&store, &n), None, "{shape:?}");
+            assert!(outbox_ids(&store).is_empty(), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn an_unanswered_withdraw_or_forget_keeps_what_the_hub_holds() {
+        for shape in LOST {
+            let (stub, losing) = losing_stub(shape);
+            let store = hub_store(&stub.url);
+            let deleted = ltm(&store, "to delete");
+            let forgotten = ltm(&store, "to forget");
+            assert_eq!(push(&store).upserted, 2);
+            let hashes = [sent(&store, &deleted), sent(&store, &forgotten)];
+            store.delete(&deleted).unwrap();
+            outbox::note_forgotten(store.conn(), &forgotten);
+            store.delete(&forgotten).unwrap();
+
+            let lost = lost_push(&store, &stub, &losing, shape);
+            assert_eq!(lost.len(), 2, "{shape:?}");
+            assert_eq!(
+                [sent(&store, &deleted), sent(&store, &forgotten)],
+                hashes,
+                "{shape:?}: still recorded as held"
+            );
+            let report = push(&store);
+            assert_eq!(
+                (report.withdrawn, report.forgotten),
+                (1, 1),
+                "{shape:?}: both are sent again"
+            );
+            let again = items_after(&stub, 2);
+            for item in &again {
+                let before = lost
+                    .iter()
+                    .find(|i| i["origin_id"] == item["origin_id"])
+                    .unwrap();
+                assert_eq!(item["op"], before["op"], "{shape:?}");
+                assert!(rev_of(item) > rev_of(before), "{shape:?}");
+            }
+            assert_eq!(sent_rows(&store), 0);
+            assert!(outbox_ids(&store).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_dry_run_does_not_record_that_the_hub_may_hold_anything() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let id = ltm(&store, "only looked at");
+        let opts = PushOptions {
+            dry_run: true,
+            max_items: None,
+        };
+        let report = run_push_with(&store, &config(), opts, settings()).unwrap();
+        assert_eq!((report.result, report.upserted), ("dry_run", 1));
+        assert_eq!(sent(&store, &id), None);
+        assert_eq!(sent_rows(&store), 0);
     }
 
     // ── logs ────────────────────────────────────────────────────────────
