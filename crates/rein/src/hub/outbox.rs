@@ -19,9 +19,29 @@ use crate::store::SqliteStore;
 use crate::types::error::ReinResult;
 use rusqlite::{Connection, OptionalExtension};
 
-/// `hub_sent.content_hash` of an id the hub may hold: an upsert for it was
-/// handed to a request and no answer for it has been recorded since. No
-/// real hash has this value (a real one is 64 hex digits).
+/// `hub_sent.content_hash` of an id the hub may hold: the device cannot say
+/// whether the hub holds it, or with what content. No real hash has this
+/// value (a real one is 64 hex digits). An id gets it in four ways:
+///
+/// - an item for the id itself was drawn for a request (an upsert, or a
+///   withdraw of a memory whose row still exists) and no acknowledgement
+///   of an item for the id has been recorded since;
+/// - a survivor's upsert that names the id in `supersedes` was drawn for a
+///   request, and was then rejected, answered `stale` or not answered. No
+///   item of the id's own need ever have been sent. The id stays deferred
+///   while the survivor is live and its row pending, the survivor's next
+///   upsert names it again (as `unsettled`), and once that is acknowledged
+///   the id sends a `withdraw` of its own; if the survivor stops being live
+///   first, the id sends that `withdraw` at once, or its own upsert when it
+///   is live again itself;
+/// - the hub acknowledged a survivor's upsert and named the id in
+///   `not_removed` ([`settle_with`]): the id sends its own `withdraw` once
+///   no live row lists it;
+/// - the `rev` counter was repaired ([`mark_held_as_maybe`]): the id is
+///   sent again, as an upsert when it is live and a `withdraw` otherwise.
+///
+/// A draw's mark is taken back when its item is never sent
+/// ([`restore_marks`]).
 pub const MAYBE_HASH: &str = "?";
 
 /// One `hub_outbox` row as read by [`pending`].
@@ -40,8 +60,9 @@ pub struct Pending {
 pub enum Resolution {
     /// Send the memory. `hash` is what `hub_sent` holds afterwards;
     /// `replaced` are the ids listed in the item's `supersedes`. Those of
-    /// them the hub only may have held when this was resolved (an upsert or
-    /// a withdraw of their own had gone unanswered) are in `unsettled`:
+    /// them the hub only may have held when this was resolved (they were
+    /// [`MAYBE_HASH`] already: an item of their own, or an earlier upsert
+    /// naming them, had been sent and not acknowledged) are in `unsettled`:
     /// they need an item of their own after this one is acknowledged.
     Upsert {
         item: Box<PushItem>,
@@ -78,10 +99,10 @@ pub struct Drawn {
 }
 
 /// What `hub_sent` says about one id. `Held` carries the hash of the last
-/// acknowledged upsert, or [`MAYBE_HASH`] when an upsert went out whose
-/// answer was never recorded: the hub may hold the id, with content this
-/// device cannot name. Every decision treats that as held with a hash that
-/// equals no computed one.
+/// acknowledged upsert, or [`MAYBE_HASH`] when the hub may hold the id,
+/// with content this device cannot name (see there for how an id gets
+/// that). Every decision treats that as held with a hash that equals no
+/// computed one.
 enum Sent {
     Held(String),
     Tombstone,
@@ -927,11 +948,17 @@ fn resolve_marking(
 
     // A replaced id the hub holds waits for the live memory that lists it,
     // whose upsert removes it at the hub in the same step as the new text
-    // arrives. It waits for as long as that row is pending, whatever
-    // happens to the upsert meanwhile: the hub keeping the older text is
-    // better than the hub holding neither. A forgotten id is never
-    // deferred: its `forget` must reach the hub, and a survivor's upsert
-    // leaves it out (see `replaced` below).
+    // arrives. It waits for as long as that row is pending and its memory
+    // live, whatever happens to the upsert meanwhile: the hub keeping the
+    // older text is better than the hub holding neither. It stops waiting
+    // as soon as no live row lists it: the listing row settled, or the
+    // lister's memory stopped being live. That includes an id whose own
+    // row is gone (a consolidation's source, a deleted tip listed by its
+    // resurrected predecessor): deleted and held does not mean withdrawn
+    // while a live row lists it. `listed` is the walk's view of this
+    // ([`Listed`]). A forgotten id is never deferred: its `forget` must
+    // reach the hub, and a survivor's upsert leaves it out (see `replaced`
+    // below).
     if !live && !p.forgotten && sent.is_held() && listed.lists(conn, id)? {
         return Ok(Resolution::Defer);
     }
@@ -1078,6 +1105,10 @@ fn keep_entry(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
 /// `unchanged` and `removed` apply the outcome. `Nothing` is applied whatever
 /// `answer` is, `Defer` never. The outbox row is deleted only while it still
 /// has the `seq` that was read, so an entry marked again meanwhile stays.
+///
+/// This form takes every id an acknowledged upsert listed for removed (or
+/// kept for an item of its own, when it was `unsettled`). The push uses
+/// [`settle_with`], which also hears which of them the hub did not remove.
 pub fn settle(
     store: &SqliteStore,
     p: &Pending,
@@ -1094,11 +1125,13 @@ pub fn settle(
 /// applied for the id. A replaced id named there is not taken for removed:
 /// its `hub_sent` row says [`MAYBE_HASH`] (it stays that, or becomes it),
 /// and its outbox row is marked dirty with a fresh `seq`, created when
-/// missing. With the upsert's own row settled no live row lists the id any
-/// more, so its entry sends a `withdraw` of its own in the next push, and
-/// the hub's `stale` answer to that raises the counter above the `rev` the
-/// hub has for the id. Ids in `not_removed` that the upsert did not list
-/// are ignored, and so is all of it for anything but an acknowledged
+/// missing. When this settle deletes the upsert's own row and no other
+/// live row lists the id, its entry sends a `withdraw` of its own in the
+/// next push, and the hub's `stale` answer to that raises the counter to
+/// the `rev` the hub has for the id. When the upsert's row was marked
+/// again meanwhile it stays and still lists the id, which then waits for
+/// that row's next upsert. Ids in `not_removed` that the upsert did not
+/// list are ignored, and so is all of it for anything but an acknowledged
 /// upsert.
 pub fn settle_with(
     store: &SqliteStore,

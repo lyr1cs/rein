@@ -51,7 +51,10 @@ pub struct PushOptions {
 /// `deferred` is how many entries were left waiting for a successor's
 /// upsert, `remaining` how many rows the outbox holds afterwards. In a dry
 /// run the first three count what would be sent and `unchanged` and
-/// `rejected` stay 0.
+/// `rejected` stay 0. A dry run and a push report the same `deferred` only
+/// while no row that lists a deferred id settles in that push: a push
+/// resolves the deferred rows again after it settled something and counts
+/// those still waiting; a dry run settles nothing and counts them all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushReport {
     pub upserted: usize,
@@ -556,10 +559,17 @@ impl<'a> Pusher<'a> {
         // A second look at the deferred rows, once: a row that listed them
         // may have been settled in this push (a survivor's upsert that was
         // accepted, or a lister that needed no upsert), and then they are
-        // resolved like any other entry. Nothing else frees them: a
-        // survivor that was rejected, unanswered, unresolvable or not sent
-        // keeps its row, and they keep waiting for it. Without a settled
-        // row nothing can have changed for them.
+        // resolved like any other entry. Nothing this push does frees them
+        // otherwise: a survivor that was rejected, unanswered, unresolvable
+        // or not sent keeps its row, and they keep waiting for it.
+        //
+        // Without a settled row this push has changed nothing for them, and
+        // the look is skipped. Another connection can have: it can
+        // deprecate, delete or supersede a lister while this push runs,
+        // after which the id no longer has to wait. That is not looked for
+        // here; the id stays deferred in this push and the next one
+        // resolves it. The same holds for a change made after the second
+        // look worked out which ids are listed.
         if self.stopped.is_some() || !self.settled_any {
             self.report.deferred = deferred.len();
             return Ok(());
@@ -878,6 +888,10 @@ impl<'a> Pusher<'a> {
     /// `rev` is the one the hub already has for the id, not an echo: the
     /// counter is raised to it, the item is not settled, and its entry
     /// moves to the tail, so the next push sends it with a higher `rev`.
+    ///
+    /// The `not_removed` of every answer that counts for an id is passed on
+    /// when the id's upsert is settled ([`outbox::settle_with`]): the
+    /// listed ids the hub kept get an item of their own.
     fn apply(&mut self, sent: &[&Queued], answer: &PushResponse) -> ReinResult<()> {
         let sent_revs: std::collections::HashMap<&str, Option<u64>> = sent
             .iter()
