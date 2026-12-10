@@ -1597,6 +1597,13 @@ fn s14_a_forget_is_answered_before_its_scrub_which_then_runs_on_its_own() {
         }),
     );
 
+    // A connection that stays open, as a server's pool keeps some: when
+    // the last connection to a database closes, SQLite empties the
+    // write-ahead log by itself, and this test's own looks at the
+    // database would do the scrub's work for it.
+    let stays_open = w.hub.store();
+    let hub_dir = stays_open.db_path().parent().unwrap().to_path_buf();
+
     w.a.forget(&id);
     let report = w.a.push();
     assert_eq!(report.forgotten, 1, "{report:?}");
@@ -1615,8 +1622,35 @@ fn s14_a_forget_is_answered_before_its_scrub_which_then_runs_on_its_own() {
         "deleted, and not yet out of the segment's files"
     );
 
+    let files_with_the_word = || -> Vec<String> {
+        let mut found = Vec::new();
+        let mut walk = vec![hub_dir.clone()];
+        while let Some(dir) = walk.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk.push(path);
+                } else if std::fs::read(&path)
+                    .is_ok_and(|bytes| bytes.windows(10).any(|window| window == b"zebrafinch"))
+                {
+                    found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        found
+    };
+    assert!(
+        !files_with_the_word().is_empty(),
+        "before the scrub the word is still in a file of the hub"
+    );
+
     release.send(()).unwrap();
     w.hub.wait_for_the_scrub();
+    assert_eq!(
+        files_with_the_word(),
+        Vec::<String>::new(),
+        "after the scrub no file of the hub holds the word"
+    );
     assert_eq!(index.term_doc_freq("zebrafinch").unwrap(), 0);
     assert_eq!(
         w.hub.rows(
@@ -1625,6 +1659,7 @@ fn s14_a_forget_is_answered_before_its_scrub_which_then_runs_on_its_own() {
         )[0][0],
         "0"
     );
+    drop(stays_open);
     w.hub.assert_verified();
 }
 

@@ -813,16 +813,15 @@ pub(crate) fn push_unavailable() -> BoxedResponse {
 }
 
 /// How many pushes one database has applied at a time, over all devices:
-/// one fewer than the threads the runtime serves requests on (the
-/// machine's available parallelism), and at least one. A push is applied
-/// on the thread that serves it and keeps it for as long as its items
-/// take, so this leaves a thread for every other request.
+/// as many as the machine has cores (its available parallelism), since a
+/// push is applied on the thread that serves it and keeps a core busy for
+/// as long as its items take; and two at least, so that on a machine with
+/// one core two devices that push at the same moment are both served.
 pub(crate) fn most_pushes_in_flight() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
-        .saturating_sub(1)
-        .max(1)
+        .max(2)
 }
 
 /// The pushes being applied now, as `(database, device)`.

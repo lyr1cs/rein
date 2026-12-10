@@ -241,8 +241,8 @@ at `POST /api/sync/push`. See "Running A Hub" in
     connections per client if that matters. The table of all limits is under
     [HTTP timeouts and the connection limit](02b-remote-mcp-deployment.md#http-timeouts-and-the-connection-limit).
 - What an enrolled device can make the hub do: one push per device is applied
-  at a time, and at most one fewer than the machine has cores over all
-  devices; a request holds at most 16384 items and 1 MiB. Within that a
+  at a time, and at most as many as the machine has cores (two at least) over
+  all devices; a request holds at most 16384 items and 1 MiB. Within that a
   device can write any number of upload records and removal records: every
   id an upload names in `supersedes`, and every id it withdraws or forgets,
   leaves a record even when the hub never held that id, and only the size of

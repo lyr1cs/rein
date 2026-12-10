@@ -175,7 +175,7 @@ result and stay pending on the device.
 | `413` | The body is over the REST body limit. |
 | `408` | The body did not arrive within 60 seconds. |
 | `400` | The body is not a push request, `protocol` is not 1, or `items` holds more than 16384 items. |
-| `503` | The token could not be looked up; as many token lookups as run at once (eight) were already running; the device has a push in flight, or the hub is applying as many pushes as it takes at a time (one fewer than the machine has cores, at least one); a hub table is missing. Nothing was applied. (A database that is not a hub knows no token and answers `401`; its `503` needs the role to go between the lookup and the handler.) |
+| `503` | The token could not be looked up; as many token lookups as run at once (eight) were already running; the device has a push in flight, or the hub is applying as many pushes as it takes at a time (as many as the machine has cores, two at least); a hub table is missing. Nothing was applied. (A database that is not a hub knows no token and answers `401`; its `503` needs the role to go between the lookup and the handler.) |
 | `500` | A failure inside the server; fixed text. |
 
 Request limits: the body is capped by the REST body limit (1 MiB unless

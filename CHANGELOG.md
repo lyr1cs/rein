@@ -61,9 +61,10 @@ Config schema unchanged.
   reverse proxy in front needs an upstream idle timeout below 100 seconds.
 - **The HTTP server has a connection limit**, taken from the process's
   open-file limit (`ulimit -n`) less what the process itself needs; further
-  clients wait in the listener's queue. The number is logged at start. A
-  server with many long-lived MCP streams on a low limit (256 by default
-  under launchd) may need the limit raised.
+  clients wait in the listener's queue. The number is logged at start:
+  about 20 connections at a limit of 256 (launchd's default), about 210 at
+  1024. A server with many long-lived MCP streams on a low limit needs the
+  limit raised.
 - A connection that ends with an error is logged at DEBUG, not WARN, and
   REST failures inside the server log their error text at DEBUG with a fixed
   WARN line.

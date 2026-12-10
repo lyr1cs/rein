@@ -1412,12 +1412,16 @@ long as it takes, which the MCP event stream and `/api/recall_stream` rely on.
 process may have open (the soft limit, `ulimit -n`; 256 by default for a
 process started by launchd on macOS, usually 1024 on Linux) and subtracts
 what the rest of the process needs: what is open when it starts to accept,
-three per pooled database connection (at most 12 connections), the 74 files
-of the full-text index that can be open at once while it is rebuilt, and two
-for the vector index. What is left is the number of connections it serves at
-a time: about 100 at a limit of 256. It logs the number at start
-(`connections served at a time`). When the limit leaves nothing, it serves
-one connection at a time and logs a warning with the numbers. Each open MCP event stream, each idle
+three per database connection that is not a request's own (at most 12 pooled
+ones and the 8 that look device tokens up), the 74 files of the full-text
+index that can be open at once while it is rebuilt, and two for the vector
+index. What is left is divided by four, because a connection is a socket
+and, while a request of it is handled, a database connection of three files:
+about 20 connections at a limit of 256, about 210 at 1024. It logs the number
+at start (`connections served at a time`). When the limit leaves nothing, it
+serves one connection at a time and logs a warning with the numbers. An
+HTTP/2 connection with several requests in flight at once opens a database
+connection for each; the limit does not count those. Each open MCP event stream, each idle
 keep-alive connection and each idle HTTP/2 connection counts for as long as it
 is open. Raise the open-file limit of the service (`ulimit -n` in its start
 script, `LimitNOFILE=` in a systemd unit, `SoftResourceLimits` /
@@ -1433,9 +1437,10 @@ before rein does, that is, in under 100 seconds: a proxy that reuses a
 connection rein is just closing gets a reset, and answers its client 502 for
 a request it cannot repeat. Caddy keeps idle upstream connections for two
 minutes by default, so set `transport http { keepalive 90s }` in its
-`reverse_proxy` block (Recipe C shows it). nginx only keeps upstream
-connections when the `upstream` block has a `keepalive` directive, and then
-for 60 seconds by default (`keepalive_timeout` there), which is fine. The
+`reverse_proxy` block (Recipe C shows it; the default is from Caddy's
+documentation of `reverse_proxy`). nginx as configured in Recipe C opens a
+connection per request; if you add an `upstream` block with `keepalive`,
+check that its `keepalive_timeout` is below 100 seconds. The
 proxy holds one connection to rein per request in flight plus its idle pool,
 so the connection limit above bounds the proxy's pool, not the number of
 clients behind it.

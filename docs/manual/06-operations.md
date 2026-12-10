@@ -1620,8 +1620,11 @@ For maintainers; the names are those in `crates/rein/src/hub/`.
   config file: the switch (`enabled`), `ever_enabled`, the hub URL,
   `allow_http`, `push_after_gc`, the canonical `db_path` the switch was
   enabled for, the last push time and result, `last_reconcile_at`,
-  `healed_at` (the marker of a recreated table), the `rev` counter, and on a
-  hub database `role` (see "Running A Hub"). A
+  `healed_at` (the marker of a recreated table), the `rev` counter,
+  `request_limit` and `slow_item_at` (what a request that got no answer in
+  time left, see "Push results"), and on a hub database `role` and the
+  records of index and scrub work that is still to do (`reindex:<memory id>`,
+  `scrub_pending`; see "Running A Hub"). A
   value that is not text reads as missing (`state::get`); the counter has its
   own test for what can be read, and whether hub sync was ever used is decided
   by `state::ever_enabled` alone (an `ever_enabled` row with any value but the
@@ -1884,8 +1887,8 @@ prints are the two arguments of `rein hub upload forget`.
   serve requests, at most eight at a time. A push that arrives while all eight
   are busy is answered 503; a push without something of a token's form is
   refused without the database being opened.
-- One push per device is applied at a time, and over all devices at most one
-  fewer than the machine has cores (at least one). A push beyond either is
+- One push per device is applied at a time, and over all devices at most as
+  many as the machine has cores, and two at least. A push beyond either is
   answered 503 and applies nothing. A device sends one request at a time, so
   its own pushes never meet the first bound.
 - A device that is answered 503 stops that push. Nothing retries on a timer:
@@ -1923,7 +1926,9 @@ prints are the two arguments of `rein hub upload forget`.
   4. On the device: `rein hub enable --hub <url> --reset`. A plain `rein hub
      enable` uploads only what was pending, because the device still believes
      the hub holds the rest.
-  5. On the device: `rein hub push`, and check that it ends `ok`.
+  5. On the device: `rein hub push`, until it ends `ok` and `rein hub status`
+     shows nothing pending. (Purging before everything is uploaded again
+     removes, until it is, the memories only this device had uploaded.)
   6. On the hub: `rein hub device purge <old name>`.
 
   Until step 6 the uploads of the old device id stay at the hub and stay

@@ -1765,39 +1765,51 @@ pub(crate) async fn accept_loop<A, F, Fut>(
 
 /// How many connections the server has open at a time, from the number
 /// of file descriptors the process may have open (`descriptor_limit`,
-/// the soft `RLIMIT_NOFILE`): each connection is one descriptor, and what
-/// the rest of the process needs is taken off first:
+/// the soft `RLIMIT_NOFILE`). What the rest of the process needs is taken
+/// off first:
 ///
 /// - `open_now`: what is open when the server starts to accept (standard
 ///   streams, the listener, the log, what the runtime holds);
-/// - three per pooled database connection (`pooled_connections`): the
-///   database file, its write-ahead log and its shared-memory file;
+/// - three per database connection that is not a request's own
+///   (`other_connections`: the pooled ones, and the read-only ones that
+///   look device tokens up): the database file, its write-ahead log and
+///   its shared-memory file;
 /// - `index_files`: the files of the full-text index that are open at
 ///   once while it is written
 ///   (`store::tantivy_fts::descriptors_while_writing`);
 /// - two for the vector index, which is read and written as a whole.
+///
+/// What is left is divided by [`DESCRIPTORS_PER_CONNECTION`].
 ///
 /// `None` when the limit leaves nothing: the caller then serves one
 /// connection at a time and says so.
 pub(crate) fn connection_cap(
     descriptor_limit: u64,
     open_now: u64,
-    pooled_connections: u64,
+    other_connections: u64,
     index_files: u64,
 ) -> Option<usize> {
     let reserve = open_now
-        .saturating_add(pooled_connections.saturating_mul(3))
+        .saturating_add(other_connections.saturating_mul(3))
         .saturating_add(index_files)
         .saturating_add(2);
-    let left = descriptor_limit
-        .checked_sub(reserve)
-        .filter(|left| *left > 0)?;
+    let connections = descriptor_limit.checked_sub(reserve)? / DESCRIPTORS_PER_CONNECTION;
+    if connections == 0 {
+        return None;
+    }
     Some(
-        usize::try_from(left)
+        usize::try_from(connections)
             .unwrap_or(usize::MAX)
             .min(tokio::sync::Semaphore::MAX_PERMITS),
     )
 }
+
+/// What one connection can hold open at once: its socket, and, while a
+/// request of it is being handled, the store that request opens (a
+/// database connection of its own: the database file, its write-ahead log
+/// and its shared-memory file). An HTTP/2 connection that has several
+/// requests in flight at once holds more; that is not counted.
+pub(crate) const DESCRIPTORS_PER_CONNECTION: u64 = 4;
 
 /// The soft limit on open file descriptors of this process; `None` when
 /// it cannot be read or there is none.
@@ -1838,20 +1850,21 @@ fn connection_cap_for() -> usize {
         return tokio::sync::Semaphore::MAX_PERMITS;
     };
     let open_now = open_descriptors().unwrap_or(limit / 2);
-    let pooled = crate::store::pool::default_pool_size()
-        + crate::store::pool::default_feedback_queue_pool_size();
+    let other_connections = crate::store::pool::default_pool_size()
+        + crate::store::pool::default_feedback_queue_pool_size()
+        + crate::mcp::device_push::MAX_DEVICE_LOOKUPS;
     let index_files = crate::store::tantivy_fts::descriptors_while_writing();
     let cap = connection_cap(
         limit,
         open_now,
-        u64::try_from(pooled).unwrap_or(u64::MAX),
+        u64::try_from(other_connections).unwrap_or(u64::MAX),
         u64::try_from(index_files).unwrap_or(u64::MAX),
     );
     cap.unwrap_or_else(|| {
         tracing::warn!(
             limit,
             open_now,
-            pooled_connections = pooled,
+            other_connections,
             index_files,
             "the open-file limit of this process leaves no descriptor for connections: one \
              connection is served at a time. Raise the limit (`ulimit -n`)"
@@ -3531,7 +3544,8 @@ rein_update: props[content,id,importance] req[content,id]";
                 stream,
                 service,
                 HttpTimeouts {
-                    first_request: std::time::Duration::from_millis(300),
+                    // Long, so that a busy machine has time to answer a ping.
+                    first_request: std::time::Duration::from_secs(10),
                     header_read: std::time::Duration::from_millis(300),
                 },
             )
@@ -3553,14 +3567,13 @@ rein_update: props[content,id,importance] req[content,id]";
 
     #[test]
     fn the_connection_cap_is_what_the_descriptor_limit_leaves() {
-        // 256 descriptors, 20 open, 12 pooled connections, 74 index files.
-        assert_eq!(
-            connection_cap(256, 20, 12, 74),
-            Some(256 - 20 - 36 - 74 - 2)
-        );
-        // A limit that leaves nothing.
-        assert_eq!(connection_cap(132, 20, 12, 74), None);
-        assert_eq!(connection_cap(133, 20, 12, 74), Some(1));
+        // 256 descriptors, 20 open, 20 other database connections, 74
+        // index files: 100 are left, four per connection.
+        assert_eq!(connection_cap(256, 20, 20, 74), Some(25));
+        // A limit that leaves less than one connection's worth.
+        assert_eq!(connection_cap(159, 20, 20, 74), None);
+        assert_eq!(connection_cap(160, 20, 20, 74), Some(1));
+        assert_eq!(connection_cap(100, 20, 20, 74), None);
         assert_eq!(connection_cap(0, 0, 0, 0), None);
         // A huge limit is as many permits as a semaphore can hold.
         assert_eq!(
@@ -3570,13 +3583,15 @@ rein_update: props[content,id,importance] req[content,id]";
         // What this build reserves leaves a usable number at the lowest
         // limit a service usually starts with (256, launchd's default),
         // with as much open at start as a server has (a few dozen).
-        let pooled = crate::store::pool::default_pool_size()
-            + crate::store::pool::default_feedback_queue_pool_size();
+        let other = crate::store::pool::default_pool_size()
+            + crate::store::pool::default_feedback_queue_pool_size()
+            + crate::mcp::device_push::MAX_DEVICE_LOOKUPS;
         let index_files = crate::store::tantivy_fts::descriptors_while_writing();
-        let at_256 = connection_cap(256, 40, pooled as u64, index_files as u64);
+        let at_256 = connection_cap(256, 40, other as u64, index_files as u64);
         assert!(
-            at_256.is_some_and(|cap| cap >= 64),
-            "{at_256:?} connections at a limit of 256 ({pooled} pooled, {index_files} index files)"
+            at_256.is_some_and(|cap| cap >= 16),
+            "{at_256:?} connections at a limit of 256 ({other} other connections, \
+             {index_files} index files)"
         );
         // This process: a limit that can be read gives a cap within it.
         if let Some(limit) = descriptor_limit() {
