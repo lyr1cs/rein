@@ -800,8 +800,8 @@ fn op_fixture(op: &str, a: &str, b: &str) -> Option<serde_json::Value> {
 const ALLOWED_ON_A_HUB: [(&str, &str); 13] = [
     (
         "gc",
-        "decay writes `strength` only; the prune deletes nothing on a hub; the adaptive \
-         pipeline returns at its gate; the vector backfill that follows on a hub writes \
+        "decay writes `strength` only; the prune deletes nothing on a hub and its concept \
+         prune writes no memory row there; the adaptive pipeline returns at its gate; the vector backfill that follows on a hub writes \
          vector rows and no memory row",
     ),
     (
@@ -820,7 +820,8 @@ const ALLOWED_ON_A_HUB: [(&str, &str); 13] = [
     ),
     (
         "dedup_concepts",
-        "merges concepts; a hub's memories carry no concept ids to rewrite",
+        "merges concepts; on a hub it leaves every memory row as it is \
+         (`concept_maintenance_writes_no_memory_row_on_a_hub`)",
     ),
     ("memoir_create", "writes the concept graph, not memories"),
     (
@@ -939,4 +940,80 @@ async fn the_qmd_import_is_refused_on_a_hub() {
         result.is_err_and(|e| e.to_string().contains(HUB_REFUSES_WRITE)),
         "migrate_from_qmd"
     );
+}
+
+/// M9: the two concept maintenance paths that a hub still runs
+/// (`dedup_concepts`, and the concept prune inside `gc`) rewrite
+/// `memories.concept_ids` on an ordinary database. On a hub they leave
+/// every memory row as it is, also one that names a concept, which no hub
+/// code writes.
+#[test]
+fn concept_maintenance_writes_no_memory_row_on_a_hub() {
+    for hub in [true, false] {
+        let (store, a, b) = fixture(hub);
+        let conn = store.conn();
+        conn.execute_batch(
+            "INSERT INTO memoirs (id, name, created_at, updated_at) VALUES ('m', 'm', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+             INSERT INTO concepts (id, memoir_id, name, definition, created_at, updated_at)
+             VALUES ('c-keep', 'm', 'adaptive-engine', 'the longer definition', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
+                    ('c-dupe', 'm', 'Adaptive Engine', 'short', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+        // A spelling of the stored arrays that only a rewrite changes.
+        conn.execute(
+            "UPDATE memories SET concept_ids = '[ \"c-dupe\" ]' WHERE id = ?1",
+            [&a],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE memories SET concept_ids = '[ ]' WHERE id = ?1",
+            [&b],
+        )
+        .unwrap();
+        // A concept the prune removes: low confidence, and its one source
+        // was recalled often and never opened.
+        conn.execute(
+            "INSERT INTO concepts (id, memoir_id, name, definition, source_memory_ids,
+                                   confidence, created_at, updated_at)
+             VALUES ('c-weak', 'm', 'weak', 'd', json_array(?1), 0.1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+            [&b],
+        )
+        .unwrap();
+        for _ in 0..6 {
+            store.record_recall_hit(std::slice::from_ref(&b));
+        }
+        let memories = |store: &SqliteStore| -> Vec<String> {
+            snapshot(store)
+                .into_iter()
+                .filter(|row| row.starts_with("m|"))
+                .collect()
+        };
+        let before = memories(&store);
+
+        assert_eq!(store.dedup_concepts().unwrap(), (1, 1));
+        assert_eq!(store.prune_low_quality_concepts().unwrap(), 1);
+        let concepts: Vec<String> = snapshot(&store)
+            .into_iter()
+            .filter(|row| row.starts_with("c|"))
+            .collect();
+        assert_eq!(concepts, ["c|adaptive-engine"], "hub: {hub}");
+
+        if hub {
+            assert_eq!(memories(&store), before, "no memory row was written");
+        } else {
+            // What the two do on an ordinary database.
+            let ids = |id: &str| -> String {
+                store
+                    .conn()
+                    .query_row(
+                        "SELECT concept_ids FROM memories WHERE id = ?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(ids(&a), "[ \"c-keep\" ]");
+            assert_eq!(ids(&b), "[]");
+        }
+    }
 }

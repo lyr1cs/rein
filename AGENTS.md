@@ -462,7 +462,7 @@ docker-compose.yml   # One-command deployment
   - No embedding runs in the request path. Vectors come from `backfill_missing_vec_rows` at server start and after `rein gc` on a hub (`server/vectors.rs`); it must never change a memory row.
   - No trigger on `memories` names a hub server table, and nothing recreates a missing one: ordinary memory writes must work without them.
   - `rein hub server verify` must stay clean after any sequence of pushes, operator commands, `rein gc` and backfills.
-  - INFO/WARN logs of the hub code and errors returned to callers carry no memory id, device token, agent label, memory text or path. (The vector backfill is the shared one in `search/warmup.rs`, which names a memory id in the WARN for a row it could not read or write.)
+  - INFO/WARN logs of the hub code and errors returned to callers carry no memory id, device token, agent label, memory text or path. That holds for the code a hub shares too: the vector backfill in `search/warmup.rs`, the migration lock in `store/schema.rs` and the pool fallback in `ReinConfig::open_store` write a fixed sentence at WARN and the id, path or error text at DEBUG.
   - An operator command that refuses changes nothing; the scrub setup, which writes the full-text index's delete mode into the database, runs only once the database is known to be a hub.
 - Single-memory deletion (`SqliteStore::delete`, `rein_forget`, CLI delete) wraps row delete + JSON-array ref cleanup (`concept.source_memory_ids`, `memory.related_ids`, `episodes.memory_ids`) in one `BEGIN IMMEDIATE` so partial failure rolls back atomically
 - CJK lexical dedup uses `jieba-rs` word segmentation plus character bigrams

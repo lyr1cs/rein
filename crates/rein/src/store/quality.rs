@@ -339,7 +339,15 @@ impl SqliteStore {
                     );
                     pruned += 1;
 
+                    // Not on a hub: a memory row there is derived from its
+                    // uploads and written by nothing else, and carries no
+                    // concept id to take out.
+                    let memories_are_derived =
+                        !matches!(crate::hub::server::is_hub(&self.conn), Ok(false));
                     for mid in &concept.source_memory_ids {
+                        if memories_are_derived {
+                            break;
+                        }
                         if let Ok(mut mem) = self.get(mid) {
                             mem.concept_ids.retain(|cid| cid != &concept.id);
                             let json = serde_json::to_string(&mem.concept_ids).unwrap_or_default();

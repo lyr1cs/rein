@@ -301,16 +301,20 @@ pub fn render_list(devices: &[DeviceInfo]) -> String {
     }
     let mut out = String::new();
     for device in devices {
+        // A name is checked when a device is added; the row is printed as
+        // it is stored all the same, and a stored value is not trusted to
+        // be printable.
+        let printable = super::printable;
         let state = match &device.revoked_at {
-            Some(at) => format!("revoked {at}"),
+            Some(at) => format!("revoked {}", printable(at)),
             None => "active".to_string(),
         };
         out.push_str(&format!(
             "{}  {}  added {}  last push {}\n",
-            device.name,
+            printable(&device.name),
             state,
-            device.created_at,
-            device.last_push_at.as_deref().unwrap_or("never"),
+            printable(&device.created_at),
+            printable(device.last_push_at.as_deref().unwrap_or("never")),
         ));
     }
     out
@@ -864,6 +868,20 @@ mod tests {
         assert!(text.contains("rein keys set REIN_HUB_TOKEN"), "{text}");
 
         assert_eq!(render_list(&[]), "No devices.\n");
+        // M2: a stored name is printed with its control characters escaped.
+        let odd = DeviceInfo {
+            device_id: "01J0000000000000000000000B".into(),
+            name: "desk\u{1b}[2J\nlaptop  active".into(),
+            created_at: "t".into(),
+            last_push_at: None,
+            revoked_at: None,
+        };
+        let listed = render_list(&[odd]);
+        assert_eq!(listed.lines().count(), 1, "{listed:?}");
+        assert!(
+            listed.starts_with("desk\\u{1b}[2J\\u{a}laptop  active  active"),
+            "{listed:?}"
+        );
         let devices = [
             DeviceInfo {
                 device_id: "01J0000000000000000000000A".into(),

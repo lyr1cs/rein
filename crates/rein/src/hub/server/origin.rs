@@ -151,8 +151,12 @@ fn origin_in_snapshot(store: &SqliteStore, memory_id: &str) -> ReinResult<Origin
 }
 
 impl OriginReport {
-    /// What `rein hub origin` prints.
+    /// What `rein hub origin` prints. Every value a device supplied, and
+    /// every stored value next to it, goes through `printable`: the upload
+    /// id, the agent, the project and the origin are whatever the device
+    /// sent, within the lengths the hub accepts.
     pub fn render(&self) -> String {
+        use super::printable;
         let mut devices: Vec<&str> = self.uploads.iter().map(|u| u.device_id.as_str()).collect();
         devices.dedup();
         let mut out = format!(
@@ -173,23 +177,23 @@ impl OriginReport {
             if last_device != Some(upload.device_id.as_str()) {
                 last_device = Some(upload.device_id.as_str());
                 let state = match &upload.device_revoked_at {
-                    Some(at) => format!("revoked {at}"),
+                    Some(at) => format!("revoked {}", printable(at)),
                     None => "active".to_string(),
                 };
                 out.push_str(&format!(
                     "\nDevice {} (id {}, {state})\n",
-                    upload.device_name.as_deref().unwrap_or("(no device row)"),
-                    upload.device_id,
+                    printable(upload.device_name.as_deref().unwrap_or("(no device row)")),
+                    printable(&upload.device_id),
                 ));
             }
             out.push_str(&format!(
                 "  upload {}, revision {}, received {}\n    written {} and last changed {} on \
                  the device\n",
-                upload.origin_id,
+                printable(&upload.origin_id),
                 upload.rev,
-                upload.received_at,
-                upload.created_at,
-                upload.updated_at
+                printable(&upload.received_at),
+                printable(&upload.created_at),
+                printable(&upload.updated_at)
             ));
             if upload.contributors.is_empty() {
                 out.push_str("    no contributor recorded\n");
@@ -199,16 +203,16 @@ impl OriginReport {
                     if text.is_empty() {
                         unknown.to_string()
                     } else {
-                        text.to_string()
+                        printable(text)
                     }
                 };
                 out.push_str(&format!(
                     "    agent {}, project {} [{}], first seen {}, last seen {}\n",
                     or(&who.agent, "(unknown)"),
                     or(&who.project, "(unknown)"),
-                    who.origin,
-                    who.first_seen,
-                    who.last_seen
+                    printable(&who.origin),
+                    printable(&who.first_seen),
+                    printable(&who.last_seen)
                 ));
             }
         }
@@ -566,5 +570,65 @@ mod tests {
         assert!(report
             .render()
             .contains("No upload record stands behind it"));
+    }
+
+    /// M2: what a device supplied is printed so that it cannot move the
+    /// cursor, start a line of its own or reorder the text around it.
+    #[test]
+    fn device_supplied_text_is_printed_with_its_control_characters_escaped() {
+        let hub = hub();
+        let origin_id = "id\u{1b}[2J\nDevice forged (id x, active)";
+        let item = with_contributors(
+            upsert(origin_id, 1, TEXT, "x"),
+            vec![WireContributor {
+                agent: "agent\rback".into(),
+                project: "proj\u{202e}tcej\u{7}".into(),
+                origin: "hook\n  upload forged".into(),
+                first_seen: T1.into(),
+                last_seen: T1.into(),
+            }],
+        );
+        hub.push(&hub.laptop, vec![item]);
+        let clean = with_contributors(
+            upsert("plain", 2, TEXT, "x"),
+            vec![WireContributor {
+                agent: "agent".into(),
+                project: "proj".into(),
+                origin: "hook".into(),
+                first_seen: T1.into(),
+                last_seen: T1.into(),
+            }],
+        );
+        hub.push(&hub.desk, vec![clean]);
+        let report = origin(&hub.store, &memory_id(&hub, TEXT)).unwrap();
+        // The report itself holds what was stored.
+        assert!(report.uploads.iter().any(|u| u.origin_id == origin_id));
+        let text = report.render();
+        assert!(
+            text.chars().all(|c| c == '\n' || !c.is_control()),
+            "{text:?}"
+        );
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        // One line per upload and contributor, as for plain values: the
+        // forged lines did not become lines.
+        let lines = |needle: &str| {
+            text.lines()
+                .filter(|l| l.trim_start().starts_with(needle))
+                .count()
+        };
+        assert_eq!(lines("Device "), 2, "{text}");
+        assert_eq!(lines("upload "), 2, "{text}");
+        for shown in [
+            "upload id\\u{1b}[2J\\u{a}Device forged (id x, active), revision 1",
+            "agent agent\\u{d}back, project proj\\u{202e}tcej\\u{7} [hook\\u{a}  upload forged]",
+        ] {
+            assert!(text.contains(shown), "{shown}:\n{text}");
+        }
+        // A backslash a device sent is told apart from an escape.
+        assert_eq!(super::super::printable("a\\u{1b}b"), "a\\\\u{1b}b");
+        assert_eq!(
+            super::super::printable("plain text, 记忆 ü"),
+            "plain text, 记忆 ü"
+        );
     }
 }

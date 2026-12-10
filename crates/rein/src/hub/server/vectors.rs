@@ -399,4 +399,61 @@ mod tests {
         assert_eq!(hub.rows(), before);
         hub.assert_verified();
     }
+
+    /// Runs `body` and returns what it logged at INFO and above.
+    fn logged<T>(body: impl FnOnce() -> T) -> (T, String) {
+        let captured = crate::hub::tests::Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // A second dispatcher keeps the statements enabled for this thread
+        // (see the note in the hub push tests).
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let out = tracing::dispatcher::with_default(&capture, body);
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        (out, log)
+    }
+
+    /// M4: what the backfill logs about a memory it could not give a
+    /// vector names no memory: no id, no text, no path.
+    #[test]
+    fn the_backfill_logs_no_memory_id_text_or_path() {
+        let hub = hub();
+        hub.three_notes();
+        let (_, all) = hub.unvectored_and_all();
+        // One text the provider refuses on its own, and vectors of the
+        // wrong size for the rest.
+        let refusing = EmbedderKind::Mock(
+            MockEmbedder::always(DIMS, vec![0.25; DIMS]).rejecting_texts_containing("Thursdays"),
+        );
+        let wrong_size = EmbedderKind::Mock(MockEmbedder::always(DIMS, vec![0.25; DIMS + 1]));
+        let (reports, log) = logged(|| {
+            let store = hub.store();
+            let first = backfill_with(&store, &hub.config, Some(&wrong_size));
+            let second = backfill_with(&store, &hub.config, Some(&refusing));
+            (first, second)
+        });
+        assert_eq!(reports.0.errors, 3, "{:?}", reports.0);
+        assert!(
+            reports.1.errors + reports.1.unembeddable > 0,
+            "{:?}",
+            reports.1
+        );
+        assert!(log.contains("WARN"), "something was reported: {log}");
+        for id in &all {
+            assert!(!log.contains(id.as_str()), "a memory id: {log}");
+        }
+        for text in [
+            "Thursdays",
+            "VPN",
+            "hub.db",
+            hub.dir.path().to_str().unwrap(),
+        ] {
+            assert!(!log.contains(text), "{text}: {log}");
+        }
+    }
 }

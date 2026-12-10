@@ -730,6 +730,41 @@ pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDi
     })
 }
 
+/// `text` as a hub command prints it when a device supplied it (an upload
+/// id, an agent, a project): every control character, the Unicode line and
+/// paragraph separators, and the characters that reorder or hide text
+/// (bidirectional controls, zero-width characters, the byte order mark)
+/// are written as `\u{..}`, and a backslash as two, so that what is shown
+/// cannot move the cursor, start a line or pass for something else.
+/// Nothing is changed in what is stored, and `--json` output is not
+/// touched: JSON escapes control characters itself.
+pub(crate) fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = c.is_control()
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{feff}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{e0000}'..='\u{e007f}'
+            );
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if hidden {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// What a `rein hub server` command reports for a failure: its own refusals
 /// ([`SERVER_REFUSALS`]) as they are, and for anything else what
 /// [`crate::hub::admin::render_failure`] says, a fixed sentence with the

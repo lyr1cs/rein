@@ -425,7 +425,10 @@ pub async fn backfill_missing_vec_rows(
                 // Deleted or retired since the scan: nothing to fill.
                 Ok(None) => continue,
                 Err(e) => {
-                    tracing::warn!(id, "warmup: failed to read memory: {e}");
+                    // The id, and an error that can quote stored text or
+                    // name a path, at DEBUG only.
+                    tracing::debug!(id, error = %e, "warmup: failed to read memory");
+                    tracing::warn!("warmup: a memory could not be read for its vector");
                     fill_errors += 1;
                     continue;
                 }
@@ -443,9 +446,13 @@ pub async fn backfill_missing_vec_rows(
                         Ok(true) => report.backfilled_from_cache += 1,
                         Ok(false) => report.revalidation_skipped += 1,
                         Err(e) => {
-                            tracing::warn!(
+                            tracing::debug!(
                                 id,
-                                "warmup: failed to restore vector row from cache: {e}"
+                                error = %e,
+                                "warmup: failed to restore vector row from cache"
+                            );
+                            tracing::warn!(
+                                "warmup: a vector row could not be restored from the cache"
                             );
                             fill_errors += 1;
                         }
@@ -502,12 +509,17 @@ pub async fn backfill_missing_vec_rows(
                 }
                 Err(failure) => {
                     if per_memory_log {
-                        // Id and size only: the text itself stays out of logs.
-                        tracing::warn!(
+                        // Size only: the id and the provider's error, which
+                        // can quote the request, at DEBUG; the text itself
+                        // stays out of logs.
+                        tracing::debug!(
                             id,
+                            error = %failure.error,
+                            "warmup: memory could not be embedded"
+                        );
+                        tracing::warn!(
                             chars = text.chars().count(),
-                            "warmup: memory could not be embedded: {}",
-                            failure.error
+                            "warmup: a memory could not be embedded"
                         );
                     }
                     fill_errors += 1;
@@ -518,8 +530,8 @@ pub async fn backfill_missing_vec_rows(
                 let _ = crate::embed::unembeddable::clear(store.conn(), id);
             }
             if embedding.len() != dims {
+                tracing::debug!(id, "warmup: embedding of the wrong size");
                 tracing::warn!(
-                    id,
                     got = embedding.len(),
                     expected = dims,
                     "warmup: provider returned an embedding of the wrong size"
@@ -528,7 +540,8 @@ pub async fn backfill_missing_vec_rows(
                 continue;
             }
             if let Err(e) = EmbedCache::put(store.conn(), text, &model, &embedding) {
-                tracing::warn!(id, "warmup: failed to cache embedding: {e}");
+                tracing::debug!(id, error = %e, "warmup: failed to cache embedding");
+                tracing::warn!("warmup: an embedding could not be cached");
             }
             match write_validated_row(
                 store,
@@ -541,7 +554,8 @@ pub async fn backfill_missing_vec_rows(
                 Ok(true) => report.embedded += 1,
                 Ok(false) => report.revalidation_skipped += 1,
                 Err(e) => {
-                    tracing::warn!(id, "warmup: failed to insert vector row: {e}");
+                    tracing::debug!(id, error = %e, "warmup: failed to insert vector row");
+                    tracing::warn!("warmup: a vector row could not be written");
                     fill_errors += 1;
                 }
             }
@@ -565,17 +579,19 @@ pub async fn backfill_missing_vec_rows(
         }
         match crate::embed::unembeddable::record_fingerprint(store.conn(), id, fingerprint) {
             Ok(()) => {
-                // Id and size only: the text itself stays out of logs.
+                // Size only; the id at DEBUG, and in the database under
+                // `unembeddable:<id>`. The text itself stays out of logs.
+                tracing::debug!(id, "warmup: the embedding provider refuses this memory");
                 tracing::warn!(
-                    id,
                     chars,
-                    "warmup: the embedding provider refuses this memory; it stays full-text \
+                    "warmup: the embedding provider refuses a memory; it stays full-text \
                      only until its text or the embedding model changes"
                 );
                 report.unembeddable += 1;
             }
             Err(e) => {
-                tracing::warn!(id, "warmup: failed to record the refusal: {e}");
+                tracing::debug!(id, error = %e, "warmup: failed to record the refusal");
+                tracing::warn!("warmup: a provider's refusal could not be recorded");
                 fill_errors += 1;
             }
         }

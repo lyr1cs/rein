@@ -875,7 +875,11 @@ impl MigrationLock {
         let file = match std::fs::File::create(&lock_path) {
             Ok(f) => f,
             Err(e) => {
-                tracing::warn!("migration lock: create {lock_path} failed: {e}");
+                // The path of the database at DEBUG only.
+                tracing::debug!(lock_path, error = %e, "migration lock: create failed");
+                tracing::warn!(
+                    "migration lock: the lock file next to the database could not be created"
+                );
                 return Self::Failed;
             }
         };
@@ -884,10 +888,12 @@ impl MigrationLock {
             use std::os::unix::io::AsRawFd;
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             if rc != 0 {
-                tracing::warn!(
-                    "migration flock(LOCK_EX) failed: {}",
-                    std::io::Error::last_os_error()
+                tracing::debug!(
+                    lock_path,
+                    error = %std::io::Error::last_os_error(),
+                    "migration flock(LOCK_EX) failed"
                 );
+                tracing::warn!("migration lock: the lock file could not be locked");
                 return Self::Failed;
             }
             Self::Held(file)
@@ -5619,6 +5625,44 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
             1,
             "{log}"
         );
+    }
+
+    /// M4: a migration lock that cannot be created is reported without
+    /// the path of the database.
+    #[cfg(unix)]
+    #[test]
+    fn a_migration_lock_that_cannot_be_created_is_logged_without_its_path() {
+        use std::os::unix::fs::PermissionsExt;
+        init_sqlite_vec();
+        let dir = tempfile::TempDir::new().unwrap();
+        let inner = dir.path().join("zq-private-dir");
+        std::fs::create_dir(&inner).unwrap();
+        let db = inner.join("memories.db");
+        drop(Connection::open(&db).unwrap());
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let conn =
+            Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let captured = crate::hub::tests::Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let failed = tracing::dispatcher::with_default(&capture, || {
+            matches!(MigrationLock::acquire(&conn), MigrationLock::Failed)
+        });
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            failed,
+            "the lock file cannot be created in a read-only directory"
+        );
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN"), "{log}");
+        assert!(!log.contains("zq-private-dir"), "{log}");
+        assert!(!log.contains("memories.db"), "{log}");
     }
 
     // ── v8: the full-text delete of the `memories` triggers ──────────────

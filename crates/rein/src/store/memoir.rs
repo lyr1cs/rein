@@ -656,6 +656,8 @@ impl SqliteStore {
 
         let mut groups_merged = 0usize;
         let mut concepts_removed = 0usize;
+        // Fails safe: a database that cannot say is treated as a hub.
+        let memories_are_derived = !matches!(crate::hub::server::is_hub(self.conn()), Ok(false));
 
         self.conn()
             .execute_batch("SAVEPOINT dedup_concepts")
@@ -768,14 +770,19 @@ impl SqliteStore {
                         "UPDATE OR IGNORE concept_links SET target_id = ?1 WHERE target_id = ?2",
                         rusqlite::params![canonical.id, dupe.id],
                     )?;
-                    // Update memory concept_ids references (parameterized)
-                    let old_ref = format!("\"{}\"", dupe.id);
-                    let new_ref = format!("\"{}\"", canonical.id);
+                    // Update memory concept_ids references (parameterized).
+                    // Not on a hub: a memory row there is derived from
+                    // its uploads and written by nothing else, and
+                    // carries no concept id to repoint.
                     let like_pat = format!("%{}%", dupe.id);
-                    self.conn().execute(
-                        "UPDATE memories SET concept_ids = REPLACE(concept_ids, ?1, ?2) WHERE concept_ids LIKE ?3",
-                        rusqlite::params![old_ref, new_ref, like_pat],
-                    )?;
+                    if !memories_are_derived {
+                        let old_ref = format!("\"{}\"", dupe.id);
+                        let new_ref = format!("\"{}\"", canonical.id);
+                        self.conn().execute(
+                            "UPDATE memories SET concept_ids = REPLACE(concept_ids, ?1, ?2) WHERE concept_ids LIKE ?3",
+                            rusqlite::params![old_ref, new_ref, like_pat],
+                        )?;
+                    }
                     // Episodes reference concepts in a JSON array as well;
                     // repoint the duplicate to the canonical and collapse the
                     // double membership that creates when the episode already

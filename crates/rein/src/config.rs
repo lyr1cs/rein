@@ -2603,9 +2603,14 @@ impl ReinConfig {
         match pool_for_path(&db_path) {
             Ok(pool) => Ok(store.with_pool(pool)),
             Err(err) => {
-                tracing::warn!(
+                // The path of the database, and an error that can name
+                // it, at DEBUG only.
+                tracing::debug!(
                     db_path = %db_path.display(),
                     err = %err,
+                    "open_store pool initialization failed"
+                );
+                tracing::warn!(
                     "open_store pool initialization failed; falling back to single connection"
                 );
                 Ok(store)
