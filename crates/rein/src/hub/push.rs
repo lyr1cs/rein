@@ -38,8 +38,10 @@ pub struct PushOptions {
 /// What one push did.
 ///
 /// `upserted`, `withdrawn` and `forgotten` count the items of each kind the
-/// hub accepted (`stored`, `removed` or `stale`); `unchanged` counts the
-/// upserts it answered with `unchanged`; `rejected` the items it refused.
+/// hub accepted (`stored` or `removed`); `unchanged` counts the upserts it
+/// answered with `unchanged`; `rejected` the items it refused; `stale` the
+/// items it answered with `stale`, which stay pending and are sent again
+/// with a higher `rev`.
 /// `deferred` is how many entries were left waiting for a successor's
 /// upsert, `remaining` how many rows the outbox holds afterwards. In a dry
 /// run the first three count what would be sent and `unchanged` and
@@ -51,6 +53,7 @@ pub struct PushReport {
     pub forgotten: usize,
     pub unchanged: usize,
     pub rejected: usize,
+    pub stale: usize,
     pub deferred: usize,
     pub remaining: usize,
     /// `ok`, `unauthorized`, `unreachable`, `protocol`, `config`, `busy`,
@@ -66,6 +69,7 @@ impl PushReport {
             forgotten: 0,
             unchanged: 0,
             rejected: 0,
+            stale: 0,
             deferred: 0,
             remaining: 0,
             result,
@@ -205,6 +209,7 @@ pub(crate) fn run_push_with(
         forgotten = report.forgotten,
         unchanged = report.unchanged,
         rejected = report.rejected,
+        stale = report.stale,
         deferred = report.deferred,
         remaining = report.remaining,
         "hub push finished"
@@ -321,7 +326,8 @@ impl Queued {
 
 /// Whether `status` is one the hub can give for what was sent: an upsert is
 /// `stored` or `unchanged`, a withdraw or a forget is `removed`, and any of
-/// them can be `stale` or `rejected`.
+/// them can be `stale` (not applied: the hub has a `rev` at or above the
+/// item's) or `rejected`.
 fn can_answer(resolution: &Resolution, status: PushStatus) -> bool {
     match (resolution, status) {
         (Resolution::Nothing | Resolution::Defer, _) => false,
@@ -528,6 +534,11 @@ impl Pusher<'_> {
     /// echoes a `rev` other than the one sent for its id in this request:
     /// it answers some other item and takes no part in the "named twice"
     /// rule.
+    ///
+    /// `stale` is the exception to the echo rule and is not success. Its
+    /// `rev` is the one the hub already has for the id, not an echo: the
+    /// counter is raised to it, the item is not settled, and its entry
+    /// moves to the tail, so the next push sends it with a higher `rev`.
     fn apply(&mut self, sent: &[&Queued], answer: &PushResponse) -> ReinResult<()> {
         let sent_revs: std::collections::HashMap<&str, Option<u64>> = sent
             .iter()
@@ -535,11 +546,14 @@ impl Pusher<'_> {
             .collect();
         let mut statuses: std::collections::HashMap<&str, Option<PushStatus>> =
             std::collections::HashMap::new();
+        let mut hub_rev: Option<u64> = None;
         for result in &answer.results {
             let Some(sent_rev) = sent_revs.get(result.origin_id.as_str()) else {
                 continue;
             };
-            if result.rev.is_some() && result.rev != *sent_rev {
+            if result.status == PushStatus::Stale {
+                hub_rev = hub_rev.max(result.rev);
+            } else if result.rev.is_some() && result.rev != *sent_rev {
                 continue;
             }
             statuses
@@ -551,6 +565,9 @@ impl Pusher<'_> {
                 })
                 .or_insert(Some(result.status));
         }
+        if let Some(rev) = hub_rev {
+            state::raise_rev(self.store.conn(), rev)?;
+        }
         for queued in sent {
             let Some(Some(status)) = statuses.get(queued.pending.memory_id.as_str()).copied()
             else {
@@ -561,6 +578,11 @@ impl Pusher<'_> {
             }
             if status == PushStatus::Rejected {
                 self.reject(queued)?;
+                continue;
+            }
+            if status == PushStatus::Stale {
+                outbox::reseq(self.store, &queued.pending)?;
+                self.report.stale += 1;
                 continue;
             }
             outbox::settle(
@@ -861,8 +883,7 @@ mod tests {
 
         set_content(&store, &edited, "edited text");
         store.delete(&deleted).unwrap();
-        outbox::note_forgotten(store.conn(), &forgotten);
-        store.delete(&forgotten).unwrap();
+        store.delete_forgetting(&forgotten).unwrap();
 
         let report = push(&store);
         assert_eq!(report.result, "ok");
@@ -891,18 +912,6 @@ mod tests {
         assert_ne!(sent(&store, &edited).unwrap(), old_hash);
         assert_eq!(sent(&store, &deleted), None);
         assert_eq!(sent(&store, &forgotten), None);
-    }
-
-    #[test]
-    fn a_stale_answer_settles_like_stored() {
-        let stub = StubServer::start_with(|req| answer(req, |_| Some("stale")));
-        let store = hub_store(&stub.url);
-        let id = ltm(&store, "the hub has something newer");
-        let report = push(&store);
-        assert_eq!(report.result, "ok");
-        assert_eq!(report.upserted, 1);
-        assert!(outbox_ids(&store).is_empty());
-        assert!(held(&store, &id));
     }
 
     #[test]
@@ -1235,7 +1244,8 @@ mod tests {
 
     #[test]
     fn an_answer_for_another_rev_is_ignored() {
-        for status in ["stored", "unchanged", "stale", "rejected"] {
+        // `stale` is not in this list: its `rev` is the hub's own.
+        for status in ["stored", "unchanged", "rejected"] {
             let stub = echoing_stub(status, 1);
             let store = hub_store(&stub.url);
             let id = ltm(&store, "answered for another rev");
@@ -1294,8 +1304,7 @@ mod tests {
             let forgotten = ltm(&store, "to forget");
             assert_eq!(push(&store).upserted, 2);
             store.delete(&deleted).unwrap();
-            outbox::note_forgotten(store.conn(), &forgotten);
-            store.delete(&forgotten).unwrap();
+            store.delete_forgetting(&forgotten).unwrap();
             let seqs = [
                 seq_of(&store, &deleted).unwrap(),
                 seq_of(&store, &forgotten).unwrap(),
@@ -1322,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_and_rejected_answer_any_op() {
+    fn rejected_and_stale_answer_any_op_and_neither_settles() {
         let status = Arc::new(Mutex::new("stored"));
         let status_in_stub = Arc::clone(&status);
         let stub = StubServer::start_with(move |req| {
@@ -1334,13 +1343,17 @@ mod tests {
         let forgotten = ltm(&store, "to forget");
         assert_eq!(push(&store).upserted, 2);
         store.delete(&deleted).unwrap();
-        outbox::note_forgotten(store.conn(), &forgotten);
-        store.delete(&forgotten).unwrap();
+        store.delete_forgetting(&forgotten).unwrap();
 
         *status.lock().unwrap() = "rejected";
         let report = push(&store);
         assert_eq!((report.rejected, report.remaining), (2, 2));
         *status.lock().unwrap() = "stale";
+        let report = push(&store);
+        assert_eq!((report.withdrawn, report.forgotten), (0, 0));
+        assert_eq!((report.stale, report.rejected, report.remaining), (2, 0, 2));
+        assert!(held(&store, &deleted) && held(&store, &forgotten));
+        *status.lock().unwrap() = "removed";
         let report = push(&store);
         assert_eq!((report.withdrawn, report.forgotten), (1, 1));
         assert!(outbox_ids(&store).is_empty());
@@ -1773,8 +1786,7 @@ mod tests {
         let edited = ltm(&store, "sent, then edited");
         assert_eq!(push(&store).upserted, 3);
         store.delete(&gone).unwrap();
-        outbox::note_forgotten(store.conn(), &forgotten);
-        store.delete(&forgotten).unwrap();
+        store.delete_forgetting(&forgotten).unwrap();
         set_content(&store, &edited, "edited");
         ltm(&store, "new");
         // Resolves to nothing; a real push would drop its row.
@@ -1964,8 +1976,7 @@ mod tests {
     fn a_memory_forgotten_after_a_lost_answer_is_forgotten_at_the_hub() {
         for shape in LOST {
             let (store, stub, m, lost_rev) = unanswered_upsert(shape);
-            outbox::note_forgotten(store.conn(), &m);
-            store.delete(&m).unwrap();
+            store.delete_forgetting(&m).unwrap();
             let report = push(&store);
             assert_eq!((report.result, report.forgotten), ("ok", 1), "{shape:?}");
             let now = items_after(&stub, 1);
@@ -2102,8 +2113,7 @@ mod tests {
             assert_eq!(push(&store).upserted, 2);
             let hashes = [sent(&store, &deleted), sent(&store, &forgotten)];
             store.delete(&deleted).unwrap();
-            outbox::note_forgotten(store.conn(), &forgotten);
-            store.delete(&forgotten).unwrap();
+            store.delete_forgetting(&forgotten).unwrap();
 
             let lost = lost_push(&store, &stub, &losing, shape);
             assert_eq!(lost.len(), 2, "{shape:?}");
@@ -2145,6 +2155,138 @@ mod tests {
         assert_eq!((report.result, report.upserted), ("dry_run", 1));
         assert_eq!(sent(&store, &id), None);
         assert_eq!(sent_rows(&store), 0);
+    }
+
+    // ── rev after a restore, and `stale` ────────────────────────────────
+
+    #[test]
+    fn a_restored_backup_draws_revs_above_those_used_after_it_was_taken() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir, &stub.url);
+        let kept = ltm(&store, "in the backup, forgotten after the restore");
+        let edited = ltm(&store, "edited after the backup");
+        assert_eq!(push(&store).upserted, 2);
+
+        // The backup, as a consistent copy at another path.
+        let copy_dir = tempfile::tempdir().unwrap();
+        let copy_path = copy_dir.path().join("memories.db");
+        store
+            .conn()
+            .execute(
+                "VACUUM INTO ?1",
+                rusqlite::params![copy_path.to_str().unwrap()],
+            )
+            .unwrap();
+
+        // The original goes on and uses ten more revs.
+        for n in 0..10 {
+            set_content(&store, &edited, &format!("edit number {n}"));
+            assert_eq!(push(&store).upserted, 1);
+        }
+        let used: u64 = all_items(&stub).iter().map(rev_of).max().unwrap();
+        // Draws can run ahead of the clock by one per draw; let it pass.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let copy = SqliteStore::new(&copy_path, "test-model", 3072).unwrap();
+        let canonical = std::fs::canonicalize(&copy_path).unwrap();
+        state::set(copy.conn(), state::KEY_DB_PATH, canonical.to_str().unwrap()).unwrap();
+        assert!(held(&copy, &kept));
+        copy.delete_forgetting(&kept).unwrap();
+        let before = stub.requests().len();
+        let report = push(&copy);
+        assert_eq!((report.result, report.forgotten), ("ok", 1));
+        let forget: Vec<Value> = items_after(&stub, before)
+            .into_iter()
+            .filter(|i| i["op"] == "forget")
+            .collect();
+        assert_eq!(forget.len(), 1);
+        assert_eq!(forget[0]["origin_id"], kept.as_str());
+        assert!(
+            rev_of(&forget[0]) > used,
+            "the restored copy drew {} although {used} was already used",
+            rev_of(&forget[0])
+        );
+    }
+
+    /// Far above any clock value this test can see.
+    const HUB_REV: u64 = 5_000_000_000_000_000;
+
+    /// Answers `stale` with the hub's own `rev` to every item whose `rev`
+    /// is not above it, and accepts the others.
+    fn stale_stub() -> StubServer {
+        StubServer::start_with(|req| {
+            let results: Vec<Value> = items(req)
+                .iter()
+                .map(|item| {
+                    if rev_of(item) > HUB_REV {
+                        let status = if item["op"] == "upsert" {
+                            "stored"
+                        } else {
+                            "removed"
+                        };
+                        json!({"origin_id": item["origin_id"], "status": status, "rev": item["rev"]})
+                    } else {
+                        json!({"origin_id": item["origin_id"], "status": "stale", "rev": HUB_REV})
+                    }
+                })
+                .collect();
+            (200, json!({"protocol": 1, "results": results}).to_string())
+        })
+    }
+
+    #[test]
+    fn a_stale_answer_raises_the_counter_and_the_item_is_sent_again() {
+        let stub = stale_stub();
+        let store = hub_store(&stub.url);
+        let upserted = ltm(&store, "the hub says it has something newer");
+        let forgotten = "forgotten-id-the-hub-holds";
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES (?1, 'h', 't')",
+                rusqlite::params![forgotten],
+            )
+            .unwrap();
+        outbox::note_forgotten(store.conn(), forgotten);
+        let later = ltm(&store, "queued behind them");
+        let seqs = [
+            seq_of(&store, &upserted).unwrap(),
+            seq_of(&store, forgotten).unwrap(),
+        ];
+        let top = seq_of(&store, &later).unwrap();
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(
+            (report.upserted, report.forgotten, report.rejected),
+            (0, 0, 0),
+            "stale is not success"
+        );
+        assert_eq!((report.stale, report.remaining), (3, 3));
+        let first = all_items(&stub);
+        assert!(first.iter().all(|i| rev_of(i) < HUB_REV));
+        // Still pending, behind everything that was there.
+        assert!(seq_of(&store, &upserted).unwrap() > seqs[0].max(top));
+        assert!(seq_of(&store, forgotten).unwrap() > seqs[1].max(top));
+        assert!(maybe(&store, &upserted));
+        assert_eq!(sent(&store, forgotten).as_deref(), Some("h"));
+        let counter: u64 = state::get(store.conn(), state::KEY_REV)
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(counter >= HUB_REV, "{counter}");
+
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.forgotten), (2, 1));
+        let second = items_after(&stub, 1);
+        assert_eq!(second.len(), 3);
+        assert!(second.iter().all(|i| rev_of(i) > HUB_REV), "{second:?}");
+        assert!(held(&store, &upserted) && held(&store, &later));
+        assert_eq!(sent(&store, forgotten), None);
+        assert!(outbox_ids(&store).is_empty());
     }
 
     // ── logs ────────────────────────────────────────────────────────────

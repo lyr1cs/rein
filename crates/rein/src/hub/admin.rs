@@ -324,13 +324,14 @@ pub fn render_push(report: &PushReport) -> String {
         )
     } else {
         format!(
-            "  upserted {}, withdrawn {}, forgotten {}, unchanged {}, rejected {}, deferred {}, \
-             remaining {}\n",
+            "  upserted {}, withdrawn {}, forgotten {}, unchanged {}, rejected {}, stale {}, \
+             deferred {}, remaining {}\n",
             report.upserted,
             report.withdrawn,
             report.forgotten,
             report.unchanged,
             report.rejected,
+            report.stale,
             report.deferred,
             report.remaining
         )
@@ -1091,7 +1092,7 @@ mod tests {
         assert_eq!(
             render_push(&off),
             "hub push: disabled\n  upserted 0, withdrawn 0, forgotten 0, unchanged 0, rejected 0, \
-             deferred 0, remaining 0\n  hub sync is off; `rein hub enable --hub <url>` switches \
+             stale 0, deferred 0, remaining 0\n  hub sync is off; `rein hub enable --hub <url>` switches \
              it on\n"
         );
 

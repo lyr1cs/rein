@@ -1283,10 +1283,10 @@ impl OpsRuntime {
     pub fn forget(&self, params: ForgetParams) -> ReinResult<ForgetOutput> {
         let id = params.id.clone();
         self.with_store(|store| {
-            // Hub outbox: flag the id before the row is gone, so the push
-            // sends `forget` and not a plain withdraw. Never fails.
-            crate::hub::outbox::note_forgotten(store.conn(), &id);
-            store.delete(&id)?;
+            // Hub outbox: the id is flagged as forgotten in the delete's own
+            // transaction, so the push sends `forget` and not a plain
+            // withdraw, whatever another process does in between.
+            store.delete_forgetting(&id)?;
             Ok(ForgetOutput {
                 id: id.clone(),
                 deleted: true,
@@ -1805,10 +1805,10 @@ mod tests {
         assert_eq!(after.content, legacy_content);
     }
 
-    /// The forget op flags a memory the hub holds before deleting it, so the
-    /// push sends `forget`; one the hub never had is flagged too but sends
-    /// nothing; and a delete that fails leaves a live row that the
-    /// push treats like any other.
+    /// The forget op flags a memory the hub holds in the transaction that
+    /// deletes it, so the push sends `forget`; one the hub never had is
+    /// flagged too but sends nothing; and a delete that fails takes the
+    /// flag back with it.
     #[test]
     fn forget_flags_a_memory_the_hub_holds_before_deleting_it() {
         use crate::hub::outbox::{pending, resolve, settle, Resolution};
@@ -1889,14 +1889,106 @@ mod tests {
             })
             .expect_err("the delete is refused");
         assert!(store.get(&refused).is_ok(), "the row is still there");
-        let p = entry(&refused).expect("the note was written before the delete");
-        assert!(p.forgotten);
         assert!(
-            matches!(
-                resolve(&store, &p, false).expect("resolve"),
-                Resolution::Nothing
-            ),
-            "live and unchanged: nothing is sent, and no forget"
+            entry(&refused).is_none(),
+            "the flag is written in the delete's transaction and went with it"
         );
+    }
+
+    /// Hub sync enabled on the runtime's database, three long-term
+    /// memories the hub has acknowledged. Returns a second connection.
+    fn hub_with_held_memories(
+        runtime: &OpsRuntime,
+        texts: &[&str],
+    ) -> (crate::store::SqliteStore, Vec<String>) {
+        use crate::hub::outbox::{pending, resolve, settle};
+        use crate::hub::protocol::PushStatus;
+        use crate::hub::state;
+        let store = runtime.config().open_store().expect("open store");
+        state::set(store.conn(), state::KEY_ENABLED, "1").expect("enable");
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").expect("ever enabled");
+        let mut ids = Vec::new();
+        for text in texts {
+            let memory = crate::ops::build_memory(
+                runtime.config(),
+                "hub".to_string(),
+                text.to_string(),
+                crate::types::Importance::Medium,
+                vec![],
+                crate::types::Source::Manual,
+            );
+            let id = store.store(memory).expect("store");
+            store
+                .conn()
+                .execute(
+                    "UPDATE memories SET layer = 'LTM' WHERE id = ?1",
+                    rusqlite::params![id],
+                )
+                .expect("promote");
+            ids.push(id);
+        }
+        for p in pending(&store, 100).expect("pending") {
+            let r = resolve(&store, &p, true).expect("resolve");
+            settle(&store, &p, &r, Some(PushStatus::Stored)).expect("settle");
+        }
+        (store, ids)
+    }
+
+    /// What a push in another process does with everything that is pending:
+    /// resolve, then settle what needs no send. Returns the kinds of items
+    /// it would send for `id`.
+    fn other_process_pass(other: &crate::store::SqliteStore, id: &str) -> Vec<&'static str> {
+        use crate::hub::outbox::{pending, resolve, settle, Resolution};
+        let mut kinds = Vec::new();
+        for p in pending(other, 100).expect("pending") {
+            let r = resolve(other, &p, false).expect("resolve");
+            match &r {
+                Resolution::Nothing => settle(other, &p, &r, None).expect("settle"),
+                Resolution::Forget { .. } if p.memory_id == id => kinds.push("forget"),
+                Resolution::Withdraw { .. } if p.memory_id == id => kinds.push("withdraw"),
+                Resolution::Upsert { .. } if p.memory_id == id => kinds.push("upsert"),
+                _ => {}
+            }
+        }
+        kinds
+    }
+
+    /// A push on another connection, before the forget or after it, never
+    /// turns the forget into a withdraw: the flag and the delete are one
+    /// transaction, so it sees both or neither.
+    #[test]
+    fn a_push_on_another_connection_never_turns_a_forget_into_a_withdraw() {
+        let (runtime, _tmp) = runtime_with_empty_db();
+        let (store, ids) = hub_with_held_memories(&runtime, &["first", "second"]);
+        let other = runtime.config().open_store().expect("second connection");
+
+        // The other push runs first: nothing is pending for the memory.
+        assert!(other_process_pass(&other, &ids[0]).is_empty());
+        runtime
+            .forget(ForgetParams { id: ids[0].clone() })
+            .expect("forget");
+        assert_eq!(other_process_pass(&other, &ids[0]), ["forget"]);
+
+        // The other push runs after the forget committed.
+        runtime
+            .forget(ForgetParams { id: ids[1].clone() })
+            .expect("forget");
+        assert_eq!(other_process_pass(&other, &ids[1]), ["forget"]);
+        assert_eq!(other_process_pass(&store, &ids[1]), ["forget"]);
+    }
+
+    /// Forgetting an id whose row is already gone (pruned, say) while the
+    /// hub still holds it: the op reports that there is no such memory, and
+    /// the hub is told to forget it all the same.
+    #[test]
+    fn forgetting_an_id_whose_row_is_gone_still_reaches_the_hub() {
+        let (runtime, _tmp) = runtime_with_empty_db();
+        let (store, ids) = hub_with_held_memories(&runtime, &["pruned later"]);
+        store.delete(&ids[0]).expect("pruned without a forget");
+        assert_eq!(other_process_pass(&store, &ids[0]), ["withdraw"]);
+        runtime
+            .forget(ForgetParams { id: ids[0].clone() })
+            .expect_err("no such memory any more");
+        assert_eq!(other_process_pass(&store, &ids[0]), ["forget"]);
     }
 }

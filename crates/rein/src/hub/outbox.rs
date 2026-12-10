@@ -244,12 +244,15 @@ pub fn note_resurrected(conn: &Connection, victim: &str, predecessor: &str) {
     }
 }
 
-/// The user is forgetting `memory_id`. When the hub holds it, or held it
-/// before it was withdrawn, or the id merely has an outbox row (its first
-/// upsert may be in flight), flag its outbox row so the push sends `forget`
-/// if the hub turns out to have it. Call before the delete, on the same
-/// connection. A flag on a memory that is still live afterwards (the delete
-/// failed) is ignored by [`resolve`] and goes when the row settles.
+/// The user is forgetting `memory_id`. When the hub holds or may hold it,
+/// or held it before it was withdrawn, or the id merely has an outbox row,
+/// flag its outbox row so the push sends `forget` if the hub turns out to
+/// have it. The `forget` op calls this through
+/// `SqliteStore::delete_forgetting`, inside the transaction that deletes the
+/// row, so the flag and the delete are seen together or not at all. The
+/// write itself is one statement: the row never exists without its flag or
+/// with a placeholder `seq`. A flag on a memory that is live (set outside
+/// that transaction) is ignored by [`resolve`] and goes when the row settles.
 ///
 /// Same contract as [`note_superseded`].
 pub fn note_forgotten(conn: &Connection, memory_id: &str) {
@@ -267,9 +270,11 @@ pub fn note_forgotten(conn: &Connection, memory_id: &str) {
                 return Ok(());
             }
         }
-        mark_dirty(conn, memory_id)?;
         conn.execute(
-            "UPDATE hub_outbox SET forgotten = 1 WHERE memory_id = ?1",
+            "INSERT INTO hub_outbox (memory_id, seq, forgotten, enqueued_at)
+             VALUES (?1, COALESCE((SELECT MAX(seq) FROM hub_outbox), 0) + 1, 1,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT(memory_id) DO UPDATE SET seq = excluded.seq, forgotten = 1",
             rusqlite::params![memory_id],
         )?;
         Ok(())
@@ -655,8 +660,9 @@ fn keep_entry(conn: &Connection, memory_id: &str) -> rusqlite::Result<()> {
 /// Records the outcome of one entry in one transaction.
 ///
 /// For an entry that was sent, `answer` is the hub's status for it: `None`
-/// (missing from the response) and `Rejected` leave everything as it is;
-/// any other status applies the outcome. `Nothing` is applied whatever
+/// (missing from the response), `Rejected` and `Stale` leave everything as
+/// it is (`stale` means the hub did not apply the item); `stored`,
+/// `unchanged` and `removed` apply the outcome. `Nothing` is applied whatever
 /// `answer` is, `Defer` never. The outbox row is deleted only while it still
 /// has the `seq` that was read, so an entry marked again meanwhile stays.
 pub fn settle(
@@ -667,7 +673,7 @@ pub fn settle(
 ) -> ReinResult<()> {
     let accepted = matches!(
         answer,
-        Some(PushStatus::Stored | PushStatus::Unchanged | PushStatus::Removed | PushStatus::Stale)
+        Some(PushStatus::Stored | PushStatus::Unchanged | PushStatus::Removed)
     );
     match r {
         Resolution::Defer => return Ok(()),
@@ -812,6 +818,15 @@ mod tests {
                 |r| r.get(0),
             )
             .optional()
+            .unwrap()
+    }
+
+    /// The value the `rev` counter holds: the last one drawn.
+    fn current_rev(store: &SqliteStore) -> u64 {
+        state::get(store.conn(), state::KEY_REV)
+            .unwrap()
+            .expect("a rev was drawn")
+            .parse()
             .unwrap()
     }
 
@@ -1097,7 +1112,7 @@ mod tests {
         let r = resolve(&store, &p, true).unwrap();
         assert_eq!(
             item_json("gone", &r).unwrap(),
-            json!({"op": "forget", "origin_id": "gone", "rev": 1})
+            json!({"op": "forget", "origin_id": "gone", "rev": current_rev(&store)})
         );
         settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
         assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
@@ -1122,7 +1137,7 @@ mod tests {
         let r = resolve(&store, &p, true).unwrap();
         assert_eq!(
             item_json("gone", &r).unwrap(),
-            json!({"op": "withdraw", "origin_id": "gone", "rev": 1})
+            json!({"op": "withdraw", "origin_id": "gone", "rev": current_rev(&store)})
         );
         settle(&store, &p, &r, Some(PushStatus::Removed)).unwrap();
         assert_eq!((sent_rows(&store), outbox_len(&store)), (0, 0));
@@ -1219,7 +1234,7 @@ mod tests {
         let item = item_json(&id, &r).unwrap();
         assert_eq!(op(&item), "upsert");
         assert_eq!(item["origin_id"], json!(id));
-        assert_eq!(item["rev"], json!(1));
+        assert_eq!(item["rev"], json!(current_rev(&store)));
         assert_eq!(
             ids(&item, "supersedes"),
             vec![held_here.clone(), "held-gone".to_string()]
@@ -1369,15 +1384,16 @@ mod tests {
         reseq(&store, &p).unwrap();
         assert_eq!(seq_of(&store, &first), moved);
         assert_eq!(pending(&store, 1).unwrap().len(), 1, "limit applies");
-        // `stale` and `unchanged` settle like `stored`.
-        for answer in [PushStatus::Stale, PushStatus::Unchanged] {
-            let p = entry(&store, &first);
-            let r = resolve(&store, &p, true).unwrap();
-            settle(&store, &p, &r, Some(answer)).unwrap();
-            assert!(sent(&store, &first).is_some_and(|h| !h.is_empty()));
-            assert_eq!(seq_of(&store, &first), None);
-            set_content(&store, &first, "first, edited");
-        }
+        // `stale` settles nothing: the hub did not apply the item.
+        let p = entry(&store, &first);
+        let r = resolve(&store, &p, true).unwrap();
+        settle(&store, &p, &r, Some(PushStatus::Stale)).unwrap();
+        assert_eq!(sent(&store, &first).as_deref(), Some(MAYBE_HASH));
+        assert_eq!(seq_of(&store, &first), Some(p.seq));
+        // `unchanged` settles like `stored`.
+        settle(&store, &p, &r, Some(PushStatus::Unchanged)).unwrap();
+        assert!(sent(&store, &first).is_some_and(|h| h.len() == 64));
+        assert_eq!(seq_of(&store, &first), None);
     }
 
     #[test]
@@ -1690,10 +1706,97 @@ mod tests {
         assert_eq!(sent(&store, &loser).as_deref(), Some(""));
     }
 
-    /// What the `forget` op does: the note, then the delete.
+    /// What the `forget` op does: the note and the delete, one transaction.
     fn forget(store: &SqliteStore, id: &str) {
-        note_forgotten(store.conn(), id);
-        store.delete(id).unwrap();
+        store.delete_forgetting(id).unwrap();
+    }
+
+    /// The flag and the delete are one transaction: another connection
+    /// looking while it is open sees neither, and a delete that fails takes
+    /// the flag back.
+    #[test]
+    fn the_forget_flag_and_the_delete_are_one_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memories.db");
+        let store = SqliteStore::new(&path, "test-model", 3072).unwrap();
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
+        let id = ltm(&store, "held");
+        let refused = ltm(&store, "held, delete refused");
+        drain(&store);
+        let other = SqliteStore::new(&path, "test-model", 3072).unwrap();
+
+        // Mid-transaction: the note is written, the row not yet deleted.
+        let mut seen_inside = None;
+        store
+            .delete_in_transaction(
+                &id,
+                |conn| {
+                    note_forgotten(conn, &id);
+                    assert!(!conn.is_autocommit(), "inside the delete's transaction");
+                    let flagged: bool = conn
+                        .query_row(
+                            "SELECT forgotten FROM hub_outbox WHERE memory_id = ?1",
+                            rusqlite::params![id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert!(flagged, "this connection sees its own write");
+                    seen_inside =
+                        Some((pending(&other, 10).unwrap().len(), other.get(&id).is_ok()));
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            seen_inside,
+            Some((0, true)),
+            "the other connection sees no flag and the row still there"
+        );
+        // After the commit it sees both, and resolves to a forget.
+        assert!(other.get(&id).is_err());
+        let p = entry(&other, &id);
+        assert!(p.forgotten);
+        assert_eq!(kind(&resolve(&other, &p, false).unwrap()), "forget");
+
+        // A delete that fails rolls the flag back.
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_delete BEFORE DELETE ON memories
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        assert!(store.delete_forgetting(&refused).is_err());
+        assert!(store.get(&refused).is_ok());
+        assert!(pending_entry(&store, &refused).unwrap().is_none());
+        store
+            .conn()
+            .execute_batch("DROP TRIGGER refuse_delete")
+            .unwrap();
+
+        // The note is one statement: flag and seq arrive together, on a
+        // new row and on an existing one.
+        set_sent(&store, "gone-1", "h");
+        note_forgotten(store.conn(), "gone-1");
+        let first = entry(&store, "gone-1");
+        assert!(first.forgotten && first.seq > 0);
+        mark_dirty(store.conn(), &refused).unwrap();
+        let before = entry(&store, &refused);
+        note_forgotten(store.conn(), &refused);
+        let after = entry(&store, &refused);
+        assert!(after.forgotten && after.seq > before.seq);
+
+        // A row already gone: the flag is kept, the caller is told.
+        set_sent(&store, "pruned", "h");
+        assert!(matches!(
+            store.delete_forgetting("pruned"),
+            Err(ReinError::NotFound(_))
+        ));
+        assert!(entry(&store, "pruned").forgotten);
+        // The plain delete of a missing row writes nothing.
+        assert!(store.delete("never-there").is_err());
+        assert!(pending_entry(&store, "never-there").unwrap().is_none());
     }
 
     #[test]
@@ -2442,15 +2545,13 @@ mod tests {
         revs.extend(drain(&store).iter().map(|i| i["rev"].as_u64().unwrap()));
         store.delete(&second).unwrap();
         revs.extend(drain(&store).iter().map(|i| i["rev"].as_u64().unwrap()));
-        assert_eq!(revs, vec![1, 2, 3, 4]);
+        assert_eq!(revs.len(), 4);
+        assert!(revs.windows(2).all(|pair| pair[0] < pair[1]), "{revs:?}");
         // A dry resolve draws nothing.
         set_content(&store, &first, "first, edited twice");
         let p = entry(&store, &first);
         let r = resolve(&store, &p, false).unwrap();
         assert_eq!(item_json(&first, &r).unwrap()["rev"], json!(0));
-        assert_eq!(
-            state::get(store.conn(), state::KEY_REV).unwrap().as_deref(),
-            Some("4")
-        );
+        assert_eq!(current_rev(&store), revs[3]);
     }
 }

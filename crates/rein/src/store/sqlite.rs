@@ -1458,40 +1458,7 @@ impl MemoryStore for SqliteStore {
     }
 
     fn delete(&self, id: &str) -> ReinResult<()> {
-        // Wrap the delete + cross-reference cleanup in a single transaction so a
-        // partial failure cannot leave concept.source_memory_ids / memory.related_ids /
-        // episodes.memory_ids pointing at a non-existent memory.
-        self.conn.execute("BEGIN IMMEDIATE", [])?;
-        let result: ReinResult<()> = (|| {
-            clean_memory_refs(&self.conn, id)?;
-            let rows = self
-                .conn
-                .execute("DELETE FROM memories WHERE id = ?1", rusqlite::params![id])?;
-            if rows == 0 {
-                return Err(ReinError::NotFound(format!("memory {id} not found")));
-            }
-            // FTS cleanup handled by trigger; memory_canonical_state CASCADE.
-            // vec_memories is a vec0 virtual table with NO FK cascade — the comment
-            // that claimed otherwise was wrong. Failure here must abort the tx or
-            // we leave a ghost embedding that the vector channel will keep returning.
-            vec::delete_embedding(&self.conn, id)?;
-            Ok(())
-        })();
-
-        match result {
-            Ok(()) => {
-                self.conn.execute("COMMIT", [])?;
-                // Side indexes are fire-and-forget AFTER commit so their failure
-                // can't roll back successful DB deletion.
-                self.remove_from_tantivy(id);
-                self.remove_from_hnsw(id);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self.conn.execute("ROLLBACK", []);
-                Err(e)
-            }
-        }
+        self.delete_in_transaction(id, |_| {}, false)
     }
 
     fn search_fts(
@@ -3136,6 +3103,83 @@ impl SqliteStore {
             rusqlite::params![canonical_id],
         )?;
         Ok(())
+    }
+
+    /// Deletes a memory the user asked to forget. Like
+    /// [`MemoryStore::delete`], and in the same `BEGIN IMMEDIATE`
+    /// transaction, before the row goes, the hub outbox is told that the id
+    /// was forgotten (`hub::outbox::note_forgotten`). No other connection
+    /// can see the flag without the delete or the delete without the flag.
+    ///
+    /// When there is no such row the flag is still committed and `NotFound`
+    /// is returned: the hub may hold an id whose row was pruned earlier,
+    /// and it must be told to forget it.
+    pub fn delete_forgetting(&self, id: &str) -> ReinResult<()> {
+        self.delete_in_transaction(
+            id,
+            |conn| crate::hub::outbox::note_forgotten(conn, id),
+            true,
+        )
+    }
+
+    /// One `BEGIN IMMEDIATE` transaction: `before`, the cross-reference
+    /// cleanup, the row delete and the vector delete. Wrapping them means a
+    /// partial failure cannot leave concept.source_memory_ids /
+    /// memory.related_ids / episodes.memory_ids pointing at a non-existent
+    /// memory, and whatever `before` wrote is rolled back with a delete that
+    /// fails. With `keep_before_when_missing`, a missing row commits what
+    /// `before` wrote and still returns `NotFound`.
+    pub(crate) fn delete_in_transaction(
+        &self,
+        id: &str,
+        before: impl FnOnce(&Connection),
+        keep_before_when_missing: bool,
+    ) -> ReinResult<()> {
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let result: ReinResult<bool> = (|| {
+            before(&self.conn);
+            if keep_before_when_missing {
+                let exists: bool = self.conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM memories WHERE id = ?1)",
+                    rusqlite::params![id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Ok(false);
+                }
+            }
+            clean_memory_refs(&self.conn, id)?;
+            let rows = self
+                .conn
+                .execute("DELETE FROM memories WHERE id = ?1", rusqlite::params![id])?;
+            if rows == 0 {
+                return Err(ReinError::NotFound(format!("memory {id} not found")));
+            }
+            // FTS cleanup handled by trigger; memory_canonical_state CASCADE.
+            // vec_memories is a vec0 virtual table with NO FK cascade — the comment
+            // that claimed otherwise was wrong. Failure here must abort the tx or
+            // we leave a ghost embedding that the vector channel will keep returning.
+            vec::delete_embedding(&self.conn, id)?;
+            Ok(true)
+        })();
+
+        match result {
+            Ok(deleted) => {
+                self.conn.execute("COMMIT", [])?;
+                if !deleted {
+                    return Err(ReinError::NotFound(format!("memory {id} not found")));
+                }
+                // Side indexes are fire-and-forget AFTER commit so their failure
+                // can't roll back successful DB deletion.
+                self.remove_from_tantivy(id);
+                self.remove_from_hnsw(id);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                Err(e)
+            }
+        }
     }
 
     /// Mark an old memory as superseded by a new one.
