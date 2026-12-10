@@ -197,14 +197,46 @@ at `POST /api/sync/push`. See "Running A Hub" in
   GUI. Conversely the owner token, an OAuth bearer, a loopback peer and the
   `public` policy do not open the push route. The device is the one the token
   names; nothing in the request body can change it.
-- A valid device token is accepted under every `[server].auth` policy. Under
-  `loopback_only` this one route therefore takes requests from other machines.
+- A hub is served only under `[server].auth = "bearer_required"` or
+  `"oauth"`. On a hub database the HTTP server refuses to start under
+  `"loopback_only"` or `"public"`, and `rein doctor` reports such a
+  configuration as a failure: both trust a caller by where it connects from,
+  and behind a TLS proxy or tunnel on the same host every remote caller
+  connects from loopback. The check runs at server start; a database that is
+  made a hub while a server under one of the two policies is running stays
+  served by it until that server is restarted.
+- A request is applied item by item, and each item only while its device has
+  a row that is not revoked. A revoke therefore counts from the next item of a
+  request that is already being applied, and a purge after it is not undone by
+  that request.
 - There is no token rotation and no expiry: to replace a token, revoke the
   device and add a new one (a new name and a new device id). Revocation counts
   from the next request; nothing is cached.
 - Failed pushes are not locked out or rate limited; the 256-bit token is the
   defence. They are logged as one warning per peer and ten minutes, with a
-  count and no token.
+  count and no token; refusals from more peers than are counted one by one
+  (4096) are counted together and reported once per ten minutes.
+- What an anonymous caller can make the hub do is bounded: a push without
+  something of a token's form is refused without the database being opened; a
+  token is looked up through a read-only connection off the serving threads,
+  at most eight at once, and further pushes are answered 503 meanwhile; a
+  connection that sends no complete request head within 30 seconds is closed,
+  and a body that does not arrive within 60 seconds is answered 408.
+- The hub's vector backfill sends the text of its memories to the embedding
+  provider its configuration names (Gemini by default once a key is set), at
+  server start and at `rein gc`. Set `[embedding] provider = "none"` to keep
+  the text on the hub machine.
+- The memory of a group of uploads takes topic, summary, source and creation
+  time from the upload with the earliest creation time, which the device
+  states and the hub cannot check. Any enrolled device that holds a text can
+  therefore make its upload the one these come from. A hub's devices are all
+  its operator's.
+- `rein hub server disable --purge` removes every upload record, removal
+  records included, and every derived memory, without asking and without a
+  way back.
+- The text output of `rein hub origin` and `rein hub device list` escapes
+  control characters and characters that hide or reorder text in what a
+  device supplied.
 - Run the hub behind TLS and list its public host name in
   `[server].allowed_hosts`. Without TLS the token and all memory text are
   readable on the path.
@@ -212,8 +244,11 @@ at `POST /api/sync/push`. See "Running A Hub" in
   refused on it, so nothing but device uploads can put text there.
 - What a forget removes from a hub and what it cannot remove (the vector's
   bytes in the HNSW file until a rebuild, a cached vector keyed by a text
-  hash, identical text from another device, backups and file system remnants)
-  is listed in the manual section above. Forget is per device.
+  hash, identical text from another device, backups and file system remnants,
+  and the text in the Tantivy files while that index waits for a rebuild) is
+  listed in the manual section above. Forget is per device. An operator's
+  `rein hub upload forget` does not tell the device: the upload comes back
+  with the device's next change to the memory, including a new contributor.
 
 ## AGPL Network-Use Notice
 

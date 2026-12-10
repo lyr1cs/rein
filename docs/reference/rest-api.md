@@ -97,7 +97,9 @@ is the same route. The caller is a device, identified only by its token
 (`rein hub device add`) in `Authorization: Bearer <token>`. A cookie or
 `x-rein-token` is not read for it, and the owner token, an OAuth bearer, a
 loopback peer and the `public` policy do not open the route. The request also
-needs `x-rein-action: 1`.
+needs `x-rein-action: 1`. (A hub itself is served only under `[server].auth =
+"bearer_required"` or `"oauth"`; the server does not start on a hub database
+under `"loopback_only"` or `"public"`.)
 
 Request body (JSON, protocol version 1):
 
@@ -161,21 +163,34 @@ Response `200` (`Cache-Control: no-store`):
 
 `not_removed` names the ids of an upsert's `supersedes` that the hub kept
 because the upsert's `rev` is not above theirs. An item that failed inside the
-hub has no result; the device keeps it pending.
+hub has no result; the device keeps it pending. When an item finds the
+database held by another connection, the hub stops at it and answers `200`
+with the results of the items before it; the items from there on have no
+result and stay pending on the device.
 
 | Status | When |
 |---|---|
-| `401` | No token, or a malformed, unknown or revoked one. The body says nothing more. |
+| `401` | No token, or a malformed, unknown or revoked one: `{"error":"unauthorized"}`, the same under every auth policy and from any peer, answered before the policy's own decision. Also when the device was revoked or removed while its request was being applied; the items applied before that stay applied. |
 | `403` | The mutation marker is missing. |
 | `413` | The body is over the REST body limit. |
-| `400` | The body is not a push request, or `protocol` is not 1. |
-| `503` | The database is not a hub, lacks a hub table, or the token could not be looked up. |
+| `408` | The body did not arrive within 60 seconds. |
+| `400` | The body is not a push request, `protocol` is not 1, or `items` holds more than 16384 items. |
+| `503` | The database is not a hub, lacks a hub table, the token could not be looked up, or as many token lookups as run at once (eight) were already running. |
 | `500` | A failure inside the server; fixed text. |
+
+Request limits: the body is capped by the REST body limit (1 MiB unless
+`REIN_REST_MAX_BODY_BYTES` says otherwise) and `items` at 16384. A rein device
+puts at most 512 KiB and at most 500 items into one request, so it meets
+neither; a body limit set below 524288 bytes would refuse a device's full
+requests.
 
 Item limits: content 256 KiB, topic and summary 64 KiB each, a keyword 256
 bytes, a contributor field 256 bytes, `origin_id` 128 bytes; `importance` and
-`source` must be stored spellings and the times RFC 3339. See the manual,
-"Running A Hub".
+`source` must be stored spellings and the times RFC 3339 (a time whose UTC
+form has a year beyond 9999 is `invalid`). The number of keywords,
+contributors and `supersedes` of one item is not limited, only the body is: a
+device's memory can carry any number of them. See the manual, "Running A
+Hub".
 
 ## `/api/adaptive` ARS Acceleration Shape
 

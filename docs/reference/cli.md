@@ -30,9 +30,9 @@ commands and inventory-backed operation commands.
 | `rein gui on/off` | `on`, `off` | Manage the GUI service. |
 | `rein proxy on/off` | `on`, `off` | Manage the record-only proxy service. |
 | `rein hub enable/disable/status/push` | `enable --hub <url> [--allow-http] [--no-push-after-gc] [--moved \| --reset]`, `status [--json]`, `push [--dry-run] [--limit N]` | Push long-term memories to a rein hub. Off until enabled; the token is the secret `REIN_HUB_TOKEN`. |
-| `rein hub server enable/disable/status/verify` | `disable [--purge]`, `status [--json]`, `verify [--json]` | Make a new, empty database a hub that receives device pushes; take the role off (`--purge` removes every device, upload and derived memory, all devices revoked first); show counts; check every memory against its uploads (exit 1 when something differs). |
+| `rein hub server enable/disable/status/verify` | `disable [--purge]`, `status [--json]`, `verify [--json]` | Make a new, empty database a hub that receives device pushes; take the role off (`--purge` removes every device, upload record, removal record and derived memory, all devices revoked first; no confirmation, not reversible); show counts; check every memory against its uploads (exit 1 when something differs). |
 | `rein hub device add/list/revoke/purge` | `add <name>`, `list [--json]`, `revoke <name>`, `purge <name>` | On a hub: add a device and print its token once; list devices; refuse a device's token; remove everything a revoked device uploaded. |
-| `rein hub upload forget` | `<device> <origin_id>` | On a hub: forget one upload of a device. Its text goes, its id and revision stay. |
+| `rein hub upload forget` | `<device> <origin_id>` | On a hub: forget one upload of a device. Its text goes, its id and revision stay. The device is not told and uploads the memory again with its next change to it. |
 | `rein hub origin` | `<memory_id> [--json]` | On a hub: the devices, uploads, agents and projects behind one memory. |
 | `rein judge-calibrate-cron` | `--verbose` | Run the judge calibration cron over archived samples. |
 | `rein trust-measurement` | none | Show ARS release gate, eval gates, index consistency, background observability, and active-learning status. |

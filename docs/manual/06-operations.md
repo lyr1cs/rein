@@ -777,7 +777,8 @@ memory the hub reported as not removed in this push, see the end of the next
 paragraph). For each entry it either settles it
 without sending anything (nothing to say), leaves it waiting (`deferred`), or
 builds an item: an upload (`upsert`), a `withdraw` or a `forget`. Items are
-collected into requests of at most 512 KiB; a larger item is sent alone.
+collected into requests of at most 512 KiB and at most 500 items; a larger
+item is sent alone.
 `--limit` bounds the number of items handed to requests; entries that need no
 item do not count.
 
@@ -1011,18 +1012,22 @@ are never applied to the list.
 **A damaged queue entry.** The other columns of a queue entry are read
 tolerantly too, so one damaged row does not make its page unreadable. An
 entry whose sequence number or forgotten mark is of the wrong type (text or a
-BLOB where a whole number belongs, a fraction) is not looked at: the push
-moves it to the tail with a new sequence number, counts it in `errors` and
-ends as `partial`, and goes on with the entries around it. A damaged sequence
-number is repaired by that move, and the entry is handled like any other from
-then on: in the same push when the push moved it before it started its walk
-(a value that is text or a BLOB sorts above every number, so no page reaches
-it and the push looks for such entries first), in the next push otherwise. A
-forgotten mark
-that cannot be read stays as it is: nothing says what it was, so the entry is
-moved and counted again by every push until the row is repaired or removed by
-hand. An entry whose memory id is not text identifies nothing; the push
-deletes it and counts it in `errors`. A dry run counts such entries in
+BLOB where a whole number belongs, a fraction), or whose sequence number is
+above half the range of a whole number (no queue gets there; the next number
+after the largest one is no whole number any more, and every entry marked
+after it would be unreadable), is not looked at: the push moves it to the tail
+with a new sequence number, counts it in `errors` once and ends as `partial`,
+and goes on with the entries around it. The move repairs both values, and the
+entry is handled like any other from then on: in the same push when the push
+moved it before it started its walk (a value that is text or a BLOB sorts
+above every number, so no page reaches it and the push looks for such entries
+first), in the next push otherwise. A forgotten mark that cannot be read is
+written again from what the database still says: not forgotten while the
+memory has a row, forgotten once it has none. For a memory that is gone the
+mark only chooses between a withdraw and a forget at the hub, and the forget
+removes at least what the withdraw would. An entry whose memory id is not text
+identifies nothing; the push deletes it and counts it in `errors`. The push
+moves or deletes such a row only while it is still the row it read. A dry run counts such entries in
 `errors` and changes nothing. What this does not cover is a value that cannot
 be read outside the queue's own columns: an entry whose memory, record at the
 hub or contributors cannot be read is skipped as described under "What still
@@ -1669,7 +1674,8 @@ For maintainers; the names are those in `crates/rein/src/hub/`.
 - **Tests** talk only to a loopback stub started inside the test, through a
   client built without proxies; in the crate's unit tests
   `HubClient::push_body` refuses any other host.
-- **The hub side** is `crates/rein/src/hub/server/` (schema version 7:
+- **The hub side** is `crates/rein/src/hub/server/` (the tables of schema
+  version 7:
   `hub_devices`, `hub_uploads`, `hub_upload_contributors`, `hub_groups`,
   `hub_audit`): `mod.rs` (the role, `is_hub`, enable / disable / status /
   verify / diagnose), `devices.rs` (tokens), `derive.rs` (the pure function
@@ -1715,9 +1721,14 @@ rein hub enable --hub https://hub.example
 - **"The same fact" means identical text.** Two uploads belong to one memory
   exactly when their content is identical after leading and trailing
   whitespace is trimmed. There is no similarity threshold on a hub and no
-  merging of near-duplicates. The memory takes topic, summary and source from
-  the earliest upload of the group, the union of the keywords, the highest
-  importance and the union of the contributors.
+  merging of near-duplicates. The memory takes topic, summary, source and
+  creation time from the upload of the group with the earliest creation time,
+  as the device states it (the hub cannot check it), the union of the
+  keywords, the highest importance and the union of the contributors. So any
+  enrolled device that holds a text can make its own upload the one a memory
+  takes these from, by stating an earlier time. All devices of a hub are
+  enrolled by its operator; a hub is not a place for devices that do not
+  trust each other.
 - **Whether a database is a hub** is decided by the role setting `rein hub
   server enable` writes, or by any row in the device, upload or group tables.
   So a hub that loses its settings table still refuses ordinary writes while
@@ -1745,21 +1756,34 @@ failure.
 - `rein hub server disable` takes the role off. It is refused while the hub
   holds a device, an upload record or a group. `rein hub server disable
   --purge` first removes all of them and every derived memory, in one
-  transaction, and is refused while any device is not revoked. The audit rows
-  are kept. A memory that no group of uploads stood behind is left in place
+  transaction, and is refused while any device is not revoked. That includes
+  the records of withdrawn and forgotten uploads, so nothing is left that
+  would recognise a late upload as stale. It asks for no confirmation and
+  cannot be undone; the only way back is a backup. The audit rows are kept. A memory that no group of uploads stood behind is left in place
   and counted in the output; after the disable it is an ordinary memory.
 - `rein hub device add <name>` adds a device and prints its token. The name is
   1 to 32 characters out of `a-z`, `0-9` and `-`.
 - `rein hub device list [--json]` lists the devices, revoked ones included.
+  In the text output, here and in `rein hub origin`, a control character or a
+  character that hides or reorders text in something a device supplied (an
+  upload id, an agent, a project) is printed as an escape (`\u{1b}`), and a
+  backslash as two; `--json` carries the values as they are stored.
 - `rein hub device revoke <name>` makes the hub refuse the device's token from
-  the next request on. What the device uploaded stays.
+  the next request on, and from the next item of a request that is being
+  applied: each item is applied only while its device has a row that is not
+  revoked, asked inside the item's transaction. What the device uploaded
+  stays.
 - `rein hub device purge <name>` deletes every upload record of a revoked
   device, with and without text, and derives the affected memories again: a
   memory another device also uploaded stays, attributed to the remaining
   devices; the others are removed. It is refused for a device that is not
   revoked. It works in transactions of 200 uploads, so a purge that is
   interrupted has removed part of the uploads and can be run again. The
-  device's row and name stay.
+  device's row and name stay. A push of that device that was still being
+  applied when it was revoked stores nothing after the revoke, so a purge
+  that follows the revoke is not undone by it: the request stops at its next
+  item and is answered 401, and what it had stored before is removed by the
+  purge like every other upload.
 - `rein hub upload forget <device> <origin_id>` is the operator's forget of
   one upload; see "Forgetting on a hub".
 - `rein hub origin <memory_id> [--json]` shows who uploaded a memory; see the
@@ -1794,17 +1818,40 @@ prints are the two arguments of `rein hub upload forget`.
   push endpoint and nothing else: not the other `/api/*` routes, not `/mcp`,
   not the GUI. Nothing in a request's body can name the device; the token
   alone does.
-- The owner token, an OAuth bearer, a loopback peer and the `public` policy do
-  not open the push endpoint. Under every `[server].auth` policy a valid
-  device token does, including `loopback_only`: on a hub that policy accepts
-  pushes from other machines on this one path.
+- The owner token and an OAuth bearer do not open the push endpoint; a valid
+  device token does, from any peer.
+- **A hub is served under `[server].auth = "bearer_required"` (with
+  `REIN_HTTP_TOKEN`) or `"oauth"`, and under nothing else.** On a hub database
+  the HTTP server refuses to start under `"loopback_only"` or `"public"`, with
+  a sentence that says so, and `rein doctor` reports the same as a failure of
+  `hub_server`. Both policies trust a caller by where it connects from, and a
+  hub is reached through a TLS proxy or a tunnel on the same host: to the
+  server every caller behind it connects from loopback, so under either
+  policy every remote caller would have had the rights of a local one, and
+  read every memory of the hub. The check runs when the server
+  starts. If you make a database a hub while a server under one of the two
+  policies is running on it, that server keeps running until you restart it;
+  set the policy first.
 - Put TLS in front of the hub (a reverse proxy or a tunnel; see
   [Remote MCP Deployment](02b-remote-mcp-deployment.md)). The token and the
   memory text travel in the request. List the host name devices use in
   `[server].allowed_hosts`: without it the server answers only requests
   addressed to the host it listens on, and `rein doctor` notes it.
-- Revocation takes effect at the next request, also in a server that is
-  already running: no lookup is cached.
+- Revocation takes effect at the next request, and at the next item of a
+  request that is being applied, also in a server that is already running: no
+  lookup is cached.
+- A token is looked up through a read-only connection, off the threads that
+  serve requests, at most eight at a time. A push that arrives while all eight
+  are busy is answered 503 and the device tries again; a push without
+  something of a token's form is refused without the database being opened.
+- A device puts at most 512 KiB and at most 500 items into one request. So do
+  not set `REIN_REST_MAX_BODY_BYTES` below 524288 on a hub: every full request
+  of a device would be answered 413, and the device would fall back to
+  sending its items one by one.
+- The server closes a connection on which no complete request head arrived
+  within 30 seconds of the connect, an HTTP/1 connection that is idle for 100
+  seconds, and answers 408 for a request whose body has not arrived within 60
+  seconds.
 - There is no lockout. A token is 256 random bits; refused pushes are counted
   and logged as one warning per peer and ten minutes, without the token.
 - A revoked device's name is not free again. A device that was revoked and is
@@ -1816,11 +1863,24 @@ prints are the two arguments of `rein hub upload forget`.
   hub device purge <old name>`.
 
 A push is answered with 200 and one result per item. Other answers: 401 for a
-missing, malformed, unknown or revoked token; 403 without `x-rein-action: 1`;
-413 for a body over the REST body limit (1 MiB unless
-`REIN_REST_MAX_BODY_BYTES` says otherwise); 400 for a body that is not a push
-request or names another protocol version; 503 when the database is not a
-hub, lacks a hub table, or the token could not be looked up. An item the hub
+missing, malformed, unknown or revoked token, with one fixed JSON body under
+every policy and from any peer, and also for a request whose device was
+revoked or removed while it was applied (the items before that stay applied);
+403 without `x-rein-action: 1`; 413 for a body over the REST body limit (1 MiB
+unless `REIN_REST_MAX_BODY_BYTES` says otherwise); 408 for a body that did not
+arrive within 60 seconds; 400 for a body that is not a push request, names
+another protocol version, or holds more than 16384 items (a device sends at
+most 500); 503 when the database is not a hub, lacks a hub table, the token
+could not be looked up, or eight lookups were already running.
+
+A 200 does not always answer every item. An item that failed inside the hub
+has no result. And when an item finds the database held by another connection
+(a `rein gc`, a purge, another large request), the hub stops there instead of
+letting every further item wait as long again: it answers with the results up
+to that item, and the device keeps the rest pending and sends it with its next
+push. How many keywords, contributors or replaced ids one item carries is not
+limited, only the size of the body is: a device's memory can have any number
+of them. An item the hub
 rejects (`invalid` or `too_large`) changes nothing: the limits are 256 KiB of
 content, 64 KiB each of topic and summary, 256 bytes per keyword and per
 contributor field, and 128 bytes for the upload id.
@@ -1841,14 +1901,20 @@ revision, and leaves two `forget` rows.
 
 `rein hub upload forget <device> <origin_id>` does the same from the hub's
 side, for an active or a revoked device. It keeps the revision the record had
-and does not tell the device, which still has its memory: a later upload of
-that id (after an edit on the device, or after `rein hub enable --reset`) is
-accepted and audited as `reupload_after_forget`. The same happens after a
-device restores a backup from before a forget and resets. To keep a memory
-gone, forget it on the device.
+and does not tell the device, which still has its memory. So the upload comes
+back, accepted and audited as `reupload_after_forget`, as soon as the device
+sends that memory again, and the device does that whenever what it would send
+differs from what it last sent: after any change to the memory's text, topic,
+summary, keywords, importance or layer, and also when the memory gains a
+contributor, which happens without anyone editing it when another agent or
+another project on that device records the same fact. `rein hub enable
+--reset` sends everything again, and so does a device that restores a backup
+from before a forget and resets. An operator's forget is therefore a removal
+for now, not a block. To keep a memory gone, forget it on the device.
 
 Records of removed uploads are kept so that a late or repeated upload is
-recognised as stale. Nothing removes them but `rein hub device purge`.
+recognised as stale. Nothing removes them but `rein hub device purge` and
+`rein hub server disable --purge`.
 
 **What a forget removes.** After a forget (from a device, `rein hub upload
 forget`, `rein hub device purge`, or `rein hub server disable --purge`):
@@ -1860,9 +1926,28 @@ forget`, `rein hub device purge`, or `rein hub server disable --purge`):
   runs with `secure_delete`, so deleted content is overwritten with zeros;
 - the entries in the SQLite full-text index (FTS5 runs in its secure-delete
   mode on a hub);
-- the write-ahead log, which is checkpointed and truncated after the request;
+- the write-ahead log, which is checkpointed and truncated;
 - the document in the Tantivy index: the segments that held it are rewritten.
   This is what a forget costs; it grows with the index.
+
+The first four are done when the push is answered. The last two (the scrub)
+run right after the answer on the server, on a thread of their own, because
+rewriting index segments can take seconds; `rein hub upload forget`, `device
+purge` and `disable --purge` run them before they return. The scrub runs for
+a forget that was applied to an upload that held text or had been withdrawn,
+not for one that was stale or rejected, of an id the hub never saw, or of an
+upload that was forgotten already.
+
+**What is still to do is recorded in the database.** The transaction that
+changes a memory also records that its entries in Tantivy and HNSW are still
+to be brought up to date, and the transaction of a removal on request records
+that the scrub is still to run (rows in `hub_state`, `reindex:<memory id>` and
+`scrub_pending`; they hold no text). A record goes when its work is done. If
+the server is killed between a commit and the index work, or the scrub could
+not finish, the record stays, and the next push of any device, the next
+operator command that removes something, and the next server start do the
+work. Until then a removed memory can still be found by a search of the side
+indexes, and its text is still in their files.
 
 **What it does not remove.**
 
@@ -1875,14 +1960,30 @@ forget`, `rein hub device purge`, or `rein hub server disable --purge`):
 - Identical text that another device uploaded stays, as that device's upload.
 - Backups, file system snapshots, and whatever the storage keeps of
   overwritten or truncated blocks are outside rein's reach.
-- If another process holds the write-ahead log open, the truncation is left
-  to a later checkpoint.
+- If another connection is reading the database when the scrub runs, the
+  write-ahead log cannot be truncated then (the scrub waits a quarter of a
+  second for it). The scrub stays recorded and is tried again at the end of
+  every later push and removal command until the log was emptied.
+- If the Tantivy index is being rebuilt, or its writer stays locked by another
+  process for ten seconds, the document is not taken out and the segments are
+  not rewritten: the index is marked for a rebuild, and the text stays in its
+  files until that rebuild (at the next server start at the latest) or until
+  a later push finishes the recorded work, whichever comes first.
 
 ### Vectors on a hub
 
 A push runs no embedding. A derived memory gets its vector later, from the
 same backfill `rein warmup` uses: when a server starts, and after `rein gc` on
-a hub (the `Hub vectors:` line of its output, `hub_vectors` in JSON). Until
+a hub (the `Hub vectors:` line of its output, `hub_vectors` in JSON).
+
+**This sends the text of every new or changed hub memory to the embedding
+provider the hub's configuration names**: topic, summary and content, at
+server start and at `rein gc`. The default is `[embedding] provider =
+"google"`, which is used as soon as a Gemini key is configured; any other
+vendor named there gets the text instead. To keep the text on the hub
+machine, set `[embedding] provider = "none"` (or point it at a local
+OpenAI-compatible endpoint): the hub then has no vectors and its memories are
+found by full-text search only. Until
 then a new memory is found by full-text search only. The backfill writes
 vector rows and changes no memory. When an upload changes a memory's topic,
 summary or content, the old vector is dropped and the next backfill writes a
@@ -1898,7 +1999,9 @@ until the database is restored; ordinary memory writes do not depend on
 these tables); a lost role setting; the marker of
 a hub table that was recreated empty; memories that no group of uploads
 stands behind; groups without their memory or without uploads; and upload
-records of a device that has no row. It adds a note when
+records of a device that has no row. It fails, rather than warns, when the
+configuration resolves to `[server].auth = "loopback_only"` or `"public"` on a
+hub (see "Network and tokens"). It adds a note when
 `[server].allowed_hosts` names no host. The check counts; `rein hub server
 verify` compares content.
 
