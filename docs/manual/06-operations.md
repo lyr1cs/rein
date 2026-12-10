@@ -563,32 +563,44 @@ rein hub status
 rein hub push
 ```
 
-- `rein hub enable --hub <url> [--allow-http] [--no-push-after-gc]` switches it
-  on for the current database, records the settings in the database (not in
-  `config.toml`), marks every long-term memory and everything the hub already
-  holds for another look, and prints how many items are pending. The URL must
-  be `https://`; `http://` is accepted only for a loopback host or with
-  `--allow-http`. Running it again with the same hub is safe, and is how you
-  change the options. Running it with another hub (a different scheme, host or
-  port) makes the device forget what it believed the old hub holds and upload
-  everything to the new one; the old hub keeps what it had and is told nothing
-  more, including deletions that were still waiting to be sent.
+- `rein hub enable --hub <url> [--allow-http] [--no-push-after-gc] [--moved | --reset]`
+  switches it on for the current database, records the settings in the
+  database (not in `config.toml`), marks what has to be looked at (see
+  "What enable marks" below), and prints how many items are pending. The URL
+  must be `https://`; `http://` is accepted only for a loopback host or with
+  `--allow-http`. Running it again with the same URL is safe, and is how you
+  change the options. It does nothing while a push is running and says so.
+- **Changing the hub URL.** rein cannot tell from a URL whether it is the same
+  hub. When the URL differs from the recorded one in scheme, host, port or
+  base path, `rein hub enable` changes nothing and asks you to choose:
+  - `--moved` — the same hub is reachable at a new address. Everything the
+    device knows about what the hub holds, and everything waiting to be sent,
+    is kept.
+  - `--reset` — a different hub, or one whose data is gone. The device forgets
+    what it believed the hub holds and uploads everything again. Forgets and
+    withdrawals that were still waiting for the old hub are dropped, and the
+    command prints how many; the old hub keeps those memories and is told
+    nothing more. `--reset` with an unchanged URL is allowed and forces a full
+    upload.
 - `rein hub disable` switches it off. Nothing is deleted locally and nothing is
   sent; the hub's copy goes stale until the next `rein hub enable`.
 - `rein hub status [--json]` shows the switch, the hub's host name, whether the
-  token is set, how many items are pending, how many memories the hub holds,
-  how many were withdrawn, and the time and result of the last push. It never
-  prints the token or the rest of the URL.
+  token is set, how many items are pending, how many memories the hub holds or
+  may hold (`held`), how many were withdrawn, and the time and result of the
+  last push. It never prints the token or the rest of the URL.
 - `rein hub push [--dry-run] [--limit N]` sends what is pending and prints a
-  report. It exits with 1 unless the result is `ok`, `busy` (another push is
-  running) or `dry_run`. Other results: `unauthorized` (token missing or
-  refused), `unreachable`, `protocol`, `config` (unusable hub URL),
-  `wrong_database`, `lock_error`, `disabled`.
+  report. See "Push results" below for the results and the exit code.
 
 Unless you pass `--no-push-after-gc`, every `rein gc` run from the command line
-is followed by a push of at most 500 items. A push that fails there is logged
-as a warning and does not change what `rein gc` reports or its exit code;
-whatever was not sent stays pending. `rein doctor` has a `hub_sync` check.
+is followed by a push of at most 500 items. A push that fails there does not
+change what `rein gc` reports or its exit code, and whatever was not sent stays
+pending. It logs one warning, `hub push after gc did not complete`, with the
+result word; when the hub or the network stopped the push there is a second
+warning from the push itself, `hub push stopped`, with the same word. A request
+the hub refused and that is resent item by item, and an entry skipped because
+it could not be read locally, each log a warning of their own. None of them
+contains the URL, the token, a memory id or memory text. `rein doctor` has a `hub_sync`
+check.
 
 **The token.** The hub identifies the device by the bearer token in
 `REIN_HUB_TOKEN`. Store it with `rein keys set REIN_HUB_TOKEN` (or set it in
@@ -596,16 +608,93 @@ the process environment, which wins). Once it is set, `rein keys list` and
 `rein providers status` show it masked; the GUI cannot reveal it. While it is
 not set it is not listed anywhere — `rein hub status` and `rein doctor` say
 when an enabled hub is missing its token. `rein hub push --dry-run` checks the
-setup without sending anything.
+setup without sending anything. The token is never sent through a proxy when
+the hub is on a loopback address or `localhost`.
 
-**What is uploaded.** For each long-term memory, and for a memory that replaces
-one already uploaded: the memory text, topic, summary, keywords, importance,
-layer, source, and created/updated times; and for each contributor its agent
-label, its project identifier (derived from a git remote or a directory name),
-and its first-seen and last-seen times. Short-term memories that replace
-nothing, vectors and the internal `agent:` keywords are not uploaded. When you
-delete a memory the hub holds, the next push withdraws it there; when you
-forget one, the next push tells the hub to forget it.
+**What is uploaded.** A memory is eligible for upload when it is live (not
+superseded, not deprecated) and at least one of these holds: it is long-term;
+the hub holds it or may hold it; it replaces other memories (its successor
+role was recorded when it superseded, merged or outlived them). An eligible
+memory is sent when the hub does not hold exactly its current content, or when
+it replaces a memory the hub holds or may hold. For each memory sent: the memory
+text, topic, summary, keywords, importance, layer, source, and created/updated
+times; and for each contributor its agent label, its project identifier
+(derived from a git remote or a directory name), and its first-seen and
+last-seen times. Short-term memories that replace nothing and that the hub
+never held, vectors and the internal `agent:` keywords are not uploaded. When
+you delete a memory the hub holds or may hold, the next push withdraws it
+there; when you forget one, the next push tells the hub to forget it.
+
+**"May hold".** A request can reach the hub without the device ever seeing the
+answer (a timeout, a broken answer, the process being killed). So before a
+memory is put on the wire the device records that the hub may hold it, and
+replaces that with the acknowledged state only when a usable answer arrives.
+Until then a forget, a delete or a replacement of that memory is still sent to
+the hub, and an unchanged memory is simply sent again. The same is recorded
+for a memory that the request replaces or withdraws: if it is live again
+later, it is sent again.
+
+**Forgetting.** `rein forget` (and `rein_forget`, `DELETE /api/memories/{id}`)
+records the forget and deletes the memory in one database transaction, so a
+push running at the same moment cannot turn it into a plain withdrawal.
+Forgetting an id whose memory is already gone still reports "not found", and
+the hub is still told to forget it if it holds it.
+
+**Revisions.** Every item carries a `rev`: the larger of the last one plus one
+and the current time in milliseconds. It never goes down and never restarts. If
+you restore the database from a backup, the restored copy therefore keeps
+drawing above what was used after the backup was taken. The restored record of
+what the hub holds, however, is as old as the backup. Run `rein hub enable
+--hub <url> --reset` after restoring a backup, so that everything is uploaded
+again; without it a memory the hub dropped since the backup is not sent again.
+Even then, the device can only withdraw or forget at the hub what it has a
+record of sending: a memory first uploaded after the backup, and not uploaded
+again by the reset, stays at the hub when you later delete or forget it on the
+restored database. Remove such memories on the hub itself. For the same reason
+`--reset` against the hub you were already using leaves at that hub whatever
+the device no longer uploads (memories deleted since, and short-term
+successors).
+
+**Push results.** `rein hub push` exits with 0 for `ok`, `busy` (another push
+is running) and `dry_run` — except that an `ok` push in which the hub accepted
+nothing and rejected at least one item exits with 1. Every other result exits
+with 1:
+
+| Result | Meaning |
+|---|---|
+| `ok` | The push ran to its end. Items may still be pending: see the counts. |
+| `partial` | It ran to its end, but some entries could not be read locally and were skipped (`errors`). |
+| `unauthorized` | The token is missing, cannot be sent as a header, or the hub answered 401 / 403. The push stopped. |
+| `unreachable` | No connection, a timeout, or the hub answered 408, 429 or 5xx. The push stopped. |
+| `protocol` | The URL does not behave like a hub's push endpoint: a redirect, 404 or 405; a success answer that is not a push answer; or a request and its first item alone refused with the same status. The push stopped. |
+| `config` | The recorded hub URL is not usable. |
+| `wrong_database` | This is not the database file hub sync was enabled for. |
+| `lock_error` | The push lock next to the database could not be taken. |
+| `disabled` | Hub sync is off. |
+
+`rein hub status` and `rein doctor` can also show `error` as the last result: a
+push that failed on the local database.
+
+The counts in the report: `upserted`, `withdrawn`, `forgotten` and `unchanged`
+are what the hub accepted. The others stay pending and are retried by later
+pushes, behind everything else that is waiting: `rejected` (the hub refused the
+item, or refused a request that held only it), `stale` (the hub says it already
+has a newer revision of the item; the device raises its revision counter to the
+one the hub reports and sends the item again), `unanswered` (the item was sent
+and the answer did not cover it), `errors` (skipped locally) and `deferred`
+(a replaced memory waiting for its successor's upload).
+
+**What enable marks.** Every `rein hub enable` marks for another look: every
+live long-term memory; every memory the hub holds, may hold or was told to
+withdraw (this is what finds deletions, replacements and edits made while hub
+sync was disabled); and, for every long-term memory that was replaced, the
+live memory at the end of its chain of replacements, so a short-term successor
+of a long-term memory is uploaded even when the replacement happened before
+hub sync was ever enabled. One thing cannot be recovered: when memories were
+merged into a new one by consolidation before hub sync was ever enabled, the
+sources are gone and nothing records which memory replaced them, so a
+short-term result of such a consolidation is not uploaded until it becomes
+long-term.
 
 **If you never enable it.** Nothing is recorded for upload: the outbox stays
 empty, no key is listed and no file is created. Once `rein hub enable` has run,
