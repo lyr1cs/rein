@@ -72,6 +72,16 @@ pub struct PurgeOutcome {
     pub memories_kept: usize,
 }
 
+/// Sets the connection, and the database's full-text index, to leave no
+/// deleted text behind (`ingest::keep_no_deleted_text`), before anything is
+/// removed. Only on a hub: the setting of the full-text index is stored in
+/// the database, and a command that refuses must change nothing.
+fn overwrite_deleted_text(conn: &Connection) {
+    if matches!(super::is_hub(conn), Ok(true)) {
+        ingest::keep_no_deleted_text(conn);
+    }
+}
+
 /// A device's id and whether it is revoked, by its name.
 fn device_by_name(conn: &Connection, name: &str) -> ReinResult<Option<(String, bool)>> {
     Ok(conn
@@ -121,7 +131,7 @@ pub fn forget_upload(
     origin_id: &str,
 ) -> ReinResult<ForgetOutcome> {
     let conn = store.conn();
-    ingest::keep_no_deleted_text(conn);
+    overwrite_deleted_text(conn);
     let (outcome, changed) = in_transaction(conn, || {
         let Some((device_id, _revoked)) = device_by_name(conn, device)? else {
             return Err(refuse(NO_SUCH_DEVICE));
@@ -218,7 +228,7 @@ pub fn purge_device(
     name: &str,
 ) -> ReinResult<PurgeOutcome> {
     let conn = store.conn();
-    ingest::keep_no_deleted_text(conn);
+    overwrite_deleted_text(conn);
     let mut outcome = PurgeOutcome::default();
     // Per group the device had an upload in: whether its memory is still
     // there. A group can come up in more than one batch.
@@ -337,7 +347,7 @@ fn purge_batch(
 /// `rein hub server disable --purge`: see [`super::disable`].
 pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
     let conn = store.conn();
-    ingest::keep_no_deleted_text(conn);
+    overwrite_deleted_text(conn);
     let (purged, removed) = in_transaction(conn, || {
         let mut purged = super::HubPurge::default();
         let mut removed: Vec<String> = Vec::new();

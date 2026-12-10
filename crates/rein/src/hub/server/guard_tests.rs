@@ -510,6 +510,9 @@ fn file_config(hub: bool) -> (ReinConfig, tempfile::TempDir, String, String) {
     let mut config = ReinConfig::default();
     config.database.path = tmp.path().join("hub.db").to_string_lossy().into_owned();
     config.hooks.buffer_dir = tmp.path().join("buffer").to_string_lossy().into_owned();
+    // `gc` on a hub runs the vector backfill: no provider, whatever key
+    // the environment of a test run holds.
+    config.embedding.provider = "none".to_string();
     let store = config.open_store().unwrap();
     let (a, b) = fill(&store);
     if hub {
@@ -798,7 +801,8 @@ const ALLOWED_ON_A_HUB: [(&str, &str); 13] = [
     (
         "gc",
         "decay writes `strength` only; the prune deletes nothing on a hub; the adaptive \
-         pipeline returns at its gate",
+         pipeline returns at its gate; the vector backfill that follows on a hub writes \
+         vector rows and no memory row",
     ),
     (
         "feedback",

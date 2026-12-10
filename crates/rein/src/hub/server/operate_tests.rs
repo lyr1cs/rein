@@ -811,3 +811,40 @@ fn disable_with_purge_works_on_a_hub_that_holds_nothing_and_on_no_hub_at_all() {
     disable(&lost.store, true).unwrap();
     assert!(!is_hub(lost.store.conn()).unwrap());
 }
+
+/// A command that refuses changes nothing: not the full-text index's
+/// delete mode either, which is stored in the database.
+#[test]
+fn the_operators_commands_leave_a_database_that_is_not_a_hub_as_it_was() {
+    let store = SqliteStore::in_memory().unwrap();
+    let config = ReinConfig::default();
+    let fts_mode = |store: &SqliteStore| -> Option<i64> {
+        use rusqlite::OptionalExtension;
+        store
+            .conn()
+            .query_row(
+                "SELECT v FROM memories_fts_config WHERE k = 'secure-delete'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    };
+    let before = fts_mode(&store);
+    assert_ne!(before, Some(1));
+    assert_eq!(
+        refusal(forget_upload(&store, &config, "laptop", "o1")),
+        NO_SUCH_DEVICE
+    );
+    assert_eq!(fts_mode(&store), before, "upload forget");
+    assert_eq!(
+        refusal(purge_device(&store, &config, "laptop")),
+        NO_SUCH_DEVICE
+    );
+    assert_eq!(fts_mode(&store), before, "device purge");
+    assert_eq!(
+        disable(&store, true).unwrap().purged,
+        Some(HubPurge::default())
+    );
+    assert_eq!(fts_mode(&store), before, "disable --purge");
+}

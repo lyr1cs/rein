@@ -1520,7 +1520,8 @@ content:
 - Whenever a table was recreated, the same transaction writes the marker
   `healed_at` (the time) into `hub_state`. `rein doctor` warns while the
   marker exists, also on a database that never used hub sync; `rein hub
-  enable` removes it. No other command does.
+  enable` removes it, and on a hub database `rein hub server enable` does. No
+  other command does.
 - A recreated `hub_state` holds no settings, only that marker. Hub sync then
   counts as never enabled and is off, with no hub URL, and the revision
   counter starts again from the clock. Run `rein hub enable --hub <url>` to
@@ -1582,7 +1583,8 @@ For maintainers; the names are those in `crates/rein/src/hub/`.
   config file: the switch (`enabled`), `ever_enabled`, the hub URL,
   `allow_http`, `push_after_gc`, the canonical `db_path` the switch was
   enabled for, the last push time and result, `last_reconcile_at`,
-  `healed_at` (the marker of a recreated table), and the `rev` counter. A
+  `healed_at` (the marker of a recreated table), the `rev` counter, and on a
+  hub database `role` (see "Running A Hub"). A
   value that is not text reads as missing (`state::get`); the counter has its
   own test for what can be read, and whether hub sync was ever used is decided
   by `state::ever_enabled` alone (an `ever_enabled` row with any value but the
