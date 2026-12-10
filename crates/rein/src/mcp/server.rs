@@ -1017,44 +1017,91 @@ where
     }
 }
 
+// Per database file: called once by the next background warmup, after its
+// first settle of hub work and before the warmup itself, for the tests of
+// what happens around a warmup.
+#[cfg(test)]
+pub(crate) static BEFORE_WARMUP: std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 fn spawn_background_warmup(config: &ReinConfig) {
     let warmup_config = config.clone();
     // SqliteStore is not Send, so the entire warmup (including async embed)
     // runs on one thread with a dedicated current-thread runtime for the
     // async parts.
     spawn_detached_warmup(move || {
-        if let Ok(store) = warmup_config.open_store() {
-            // Drain any `pending_grayzone_jobs` rows left over from a crash
-            // between the store COMMIT and the file-queue enqueue in the
-            // previous session — before doing index warmup.
-            match store.drain_pending_grayzone_jobs(&warmup_config) {
-                Ok(count) if count > 0 => tracing::info!(
-                    "drained {count} pending grayzone jobs recovered from prior session"
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("pending grayzone drain failed: {e}"),
-            }
-            // Repair any session_artifacts orphaned by a crash between
-            // create_episode and link_session_artifact_episode in the
-            // previous session (B3 #18).
-            match store.repair_orphan_artifact_episode_links() {
-                Ok(count) if count > 0 => {
-                    tracing::info!("repaired {count} orphan session_artifact → episode links")
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("artifact-episode repair failed: {e}"),
-            }
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            if let Ok(rt) = rt {
-                rt.block_on(crate::search::warmup::warmup(&store, &warmup_config));
-            }
-        }
-        // After the warmup, whose rebuild would keep the indexes from being
-        // written: what a killed hub process left to do for them.
+        // Before the warmup, which can take minutes: what a killed hub
+        // process left to do for the side indexes and the scrub. What
+        // cannot be done now is handed to the background settle.
         crate::hub::server::ingest::settle_at_start(&warmup_config);
+        let warmed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            {
+                let hook = BEFORE_WARMUP
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&warmup_config.resolve_db_path());
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            warm_up(&warmup_config);
+        }));
+        // And again once the warmup is over, however it ended: while its
+        // rebuild ran the indexes could not be written, and what that left
+        // recorded would otherwise wait for the background settle's next
+        // try, up to a minute later.
+        crate::hub::server::ingest::settle_at_start(&warmup_config);
+        if let Err(panic) = warmed {
+            std::panic::resume_unwind(panic);
+        }
     });
+}
+
+/// The body of the background warmup, on the thread it was given.
+fn warm_up(warmup_config: &ReinConfig) {
+    if let Ok(store) = warmup_config.open_store() {
+        // Drain any `pending_grayzone_jobs` rows left over from a crash
+        // between the store COMMIT and the file-queue enqueue in the
+        // previous session — before doing index warmup.
+        match store.drain_pending_grayzone_jobs(warmup_config) {
+            Ok(count) if count > 0 => {
+                tracing::info!("drained {count} pending grayzone jobs recovered from prior session")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("pending grayzone drain failed: {e}"),
+        }
+        // Repair any session_artifacts orphaned by a crash between
+        // create_episode and link_session_artifact_episode in the
+        // previous session (B3 #18).
+        match store.repair_orphan_artifact_episode_links() {
+            Ok(count) if count > 0 => {
+                tracing::info!("repaired {count} orphan session_artifact → episode links")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("artifact-episode repair failed: {e}"),
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(rt) = rt {
+            rt.block_on(crate::search::warmup::warmup(&store, warmup_config));
+        }
+    }
+}
+
+/// What a start of the HTTP server does in the background for the
+/// database: the warmup when it is switched on, which settles the hub's
+/// recorded index and scrub work before and after itself
+/// ([`spawn_background_warmup`]), and that settle alone when it is not.
+fn start_background_work(config: &ReinConfig) {
+    if should_spawn_background_warmup(config, StartupSurface::Http) {
+        spawn_background_warmup(config);
+    } else {
+        let at_start = config.clone();
+        std::thread::spawn(move || crate::hub::server::ingest::settle_at_start(&at_start));
+    }
 }
 
 /// Start the MCP server over stdio.
@@ -1492,14 +1539,7 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
         anyhow::bail!(refusal);
     }
 
-    if should_spawn_background_warmup(&config, StartupSurface::Http) {
-        spawn_background_warmup(&config);
-    } else {
-        // No warmup, which would do it when it is through: what a killed
-        // hub process left to do for the side indexes and the scrub.
-        let at_start = config.clone();
-        std::thread::spawn(move || crate::hub::server::ingest::settle_at_start(&at_start));
-    }
+    start_background_work(&config);
     match startup_auth_policy_warning(auth_token.is_some(), &config, auth_policy) {
         Some(StartupAuthPolicyWarning::ExplicitTokenIgnored) => {
             tracing::warn!(
@@ -3376,6 +3416,114 @@ rein_update: props[content,id,importance] req[content,id]";
                     .expect_err("a hub is not served under this policy");
             assert_eq!(refused.to_string(), crate::hub::server::HUB_NEEDS_AUTH);
         }
+    }
+
+    // ── what a start does for a hub's recorded work ──────────────────
+
+    /// A hub database in `dir` with a scrub recorded as still to do, as a
+    /// process that was killed after a forget leaves it.
+    fn hub_with_recorded_work(dir: &tempfile::TempDir, warmup: bool) -> ReinConfig {
+        let mut config = ReinConfig::default();
+        config.database.path = dir.path().join("hub.db").to_string_lossy().into_owned();
+        config.hooks.buffer_dir = dir.path().join("buffer").to_string_lossy().into_owned();
+        config.embedding.provider = "none".to_string();
+        config.embedding.dimensions = 8;
+        config.server.background_warmup = warmup;
+        let store = config.open_store().unwrap();
+        crate::hub::server::enable(&store, &config).unwrap();
+        record_a_scrub(&config);
+        config
+    }
+
+    fn record_a_scrub(config: &ReinConfig) {
+        let store = config.open_store().unwrap();
+        crate::hub::state::set(
+            store.conn(),
+            crate::hub::server::ingest::KEY_SCRUB_PENDING,
+            "a-token-of-a-removal",
+        )
+        .unwrap();
+    }
+
+    fn recorded_work(config: &ReinConfig) -> crate::hub::server::ingest::Settled {
+        let store = config.open_store().unwrap();
+        crate::hub::server::ingest::pending(store.conn())
+    }
+
+    /// Waits until nothing is recorded any more; fails after ten seconds.
+    fn wait_until_settled(config: &ReinConfig, when: &str) {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !recorded_work(config).is_done() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the recorded work was not done {when}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A start without the background warmup settles what is recorded.
+    #[test]
+    fn a_start_without_warmup_settles_recorded_hub_work() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = hub_with_recorded_work(&dir, false);
+        assert!(recorded_work(&config).scrub_pending);
+        start_background_work(&config);
+        wait_until_settled(&config, "by a start without warmup");
+    }
+
+    /// A start with the background warmup settles what is recorded before
+    /// the warmup begins, which can take minutes, and again when it is
+    /// over.
+    #[test]
+    fn a_start_with_warmup_settles_recorded_hub_work_before_and_after_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = hub_with_recorded_work(&dir, true);
+        let (reached, was_reached) = std::sync::mpsc::channel::<()>();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        BEFORE_WARMUP.lock().unwrap().insert(
+            config.resolve_db_path(),
+            Box::new(move || {
+                let _ = reached.send(());
+                let _ = may_go_on.recv_timeout(std::time::Duration::from_secs(30));
+            }),
+        );
+        start_background_work(&config);
+        was_reached
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the warmup thread got as far as the warmup");
+        assert!(
+            recorded_work(&config).is_done(),
+            "settled before the warmup began"
+        );
+        // What could not be done while the warmup ran.
+        record_a_scrub(&config);
+        go_on.send(()).unwrap();
+        wait_until_settled(&config, "after the warmup");
+    }
+
+    /// A warmup that ends by a panic is followed by the settle all the
+    /// same.
+    #[test]
+    fn a_warmup_that_panics_is_still_followed_by_the_settle() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = hub_with_recorded_work(&dir, true);
+        let later = config.clone();
+        let (wrote, has_written) = std::sync::mpsc::channel::<()>();
+        BEFORE_WARMUP.lock().unwrap().insert(
+            config.resolve_db_path(),
+            Box::new(move || {
+                // What could not be done while the warmup ran.
+                record_a_scrub(&later);
+                let _ = wrote.send(());
+                panic!("a warmup that fails unexpectedly, for the test");
+            }),
+        );
+        start_background_work(&config);
+        has_written
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the warmup thread got as far as the warmup");
+        wait_until_settled(&config, "after a warmup that panicked");
     }
 
     // ── a client that connects and does not send ─────────────────────
