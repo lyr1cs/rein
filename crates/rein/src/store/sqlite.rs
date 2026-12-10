@@ -3116,14 +3116,27 @@ impl SqliteStore {
     /// and it must be told to forget it.
     ///
     /// When the flag cannot be written the forget fails as a whole: the
-    /// transaction is rolled back, the memory stays and the error is
-    /// returned. Deleting it anyway would send the hub a plain `withdraw`.
-    /// On a database that never enabled the hub there is no flag to write
-    /// and nothing of this can fail the delete.
+    /// transaction is rolled back, the memory stays, and what is returned
+    /// says that the hub outbox is the cause
+    /// (`hub::outbox::FORGET_NOTE_FAILED`, kind `Conflict`: the request
+    /// cannot be carried out in the state this database is in, and that
+    /// kind is the one whose text REST hands to the caller; a 5xx is
+    /// answered with a generic body). The database error itself can quote
+    /// what is stored and is logged at DEBUG only. Deleting the memory
+    /// anyway would send the hub a plain `withdraw`. This can only happen
+    /// once hub sync was enabled on the database: before that, and without
+    /// the `hub_state` table, there is no flag to write and the note cannot
+    /// fail the delete (a failure to read `hub_state` itself still does).
     pub fn delete_forgetting(&self, id: &str) -> ReinResult<()> {
         self.delete_in_transaction(
             id,
-            |conn| Ok(crate::hub::outbox::note_forgotten(conn, id)?),
+            |conn| {
+                crate::hub::outbox::note_forgotten(conn, id).map_err(|error| {
+                    tracing::debug!(error = %error, "hub outbox forget note failed");
+                    ReinError::Config(crate::hub::outbox::FORGET_NOTE_FAILED.into())
+                        .with_kind(crate::types::OpsErrorKind::Conflict)
+                })
+            },
             true,
         )
     }

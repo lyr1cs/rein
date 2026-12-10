@@ -294,7 +294,8 @@ fn push_checked(
 }
 
 /// The safety net under the outbox: when the last reconciliation is more
-/// than a day back ([`state::reconcile_due`]; never run counts as due),
+/// than a day back ([`state::reconcile_due`]; never run counts as due, and
+/// so does a stored time that is not text or not a time),
 /// runs the reconciliation `rein hub enable` runs ([`outbox::reconcile`]),
 /// which stores `now` as its time in the same transaction. What `rein hub
 /// enable` would find (a change made while the switch was off, a
@@ -303,17 +304,20 @@ fn push_checked(
 /// what an enable would not find stays unfound
 /// ([`outbox::mark_for_reconciliation`]).
 ///
+/// Called with the push lock held, which the marking relies on. It moves
+/// no row that is already pending: what it adds goes to the tail, behind
+/// everything that was waiting.
+///
 /// It sends nothing itself and does not count against `max_items`: the walk
-/// that follows settles a marked row that needs nothing without a request,
+/// that follows settles an added row that needs nothing without a request,
 /// as far as it gets. A push that reaches its item limit or is stopped
-/// leaves the marked rows behind it pending for a later push.
+/// leaves the rows behind it pending for a later push.
 /// A dry run does not get here.
 ///
-/// Never fails the push. When the stored time cannot be read or the
-/// reconciliation fails, its transaction is rolled back (no marks, no
-/// time), one WARN line says so, and the push goes on with what was
-/// pending; the next push tries again. The error is not logged: its text
-/// can quote what is stored.
+/// Never fails the push. When the reconciliation fails, its transaction is
+/// rolled back (no rows, no time), one WARN line says so, and the push goes
+/// on with what was pending; the next push tries again. The error is not
+/// logged: its text can quote what is stored.
 fn reconcile_if_due(store: &SqliteStore, now: chrono::DateTime<chrono::Utc>) {
     let reconciled = (|| -> ReinResult<()> {
         let last = state::get(store.conn(), state::KEY_LAST_RECONCILE_AT)?;
@@ -5869,8 +5873,9 @@ mod tests {
         state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
         let mut by_id = ids.clone();
         by_id.sort();
-        // The reconciliation marks in id order: the edits are the last
-        // three, behind 37 rows that need nothing.
+        // The rows a reconciliation adds share one `seq` and are walked in
+        // id order: the edits are the last three, behind 37 rows that need
+        // nothing.
         let edited = &by_id[37..];
         for id in edited {
             set_content(&store, id, "edited while disabled");
@@ -5897,10 +5902,10 @@ mod tests {
     }
 
     /// What a reconciliation costs when nothing is wrong: 5,000 long-term
-    /// memories, all held with their current hash. The push that
-    /// reconciles marks all of them, settles each as unchanged, sends no
-    /// request and ends `ok`. The figures are printed (`--nocapture`); no
-    /// time is asserted.
+    /// memories, all held with their current hash. The marking is three
+    /// statements; the push then settles each added row as unchanged,
+    /// sends no request, leaves `hub_sent` as it was and ends `ok`. The
+    /// time is printed (`--nocapture`) and not asserted.
     #[test]
     fn a_reconciliation_over_five_thousand_held_memories_sends_nothing() {
         const MEMORIES: usize = 5_000;
@@ -5913,8 +5918,7 @@ mod tests {
                 hub_store(&stub.url)
             };
             // One memory through the store, the others as copies of its
-            // row under ids of their own: 5,000 stores on a file take
-            // minutes, and the outbox trigger marks a copy all the same.
+            // row under ids of their own, written by one statement.
             let template = ltm(&store, "a long-term memory");
             let columns: Vec<String> = {
                 let mut stmt = store
@@ -5929,21 +5933,41 @@ mod tests {
                 names
             };
             let columns = columns.join(", ");
-            let copies = store
+            let copy = |first: usize, last: usize| {
+                let copies = store
+                    .conn()
+                    .execute(
+                        &format!(
+                            "WITH RECURSIVE n(i) AS
+                                 (SELECT ?2 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+                             INSERT INTO memories (id, {columns})
+                             SELECT printf('copy-%05d', i), {columns}
+                               FROM n, memories WHERE memories.id = ?1"
+                        ),
+                        rusqlite::params![template, first as i64, last as i64],
+                    )
+                    .unwrap();
+                assert_eq!(copies, last + 1 - first);
+            };
+            // The template and one copy are uploaded, which gives the hash
+            // the hub holds a copy with; the other copies are recorded as
+            // held with that hash, again by one statement.
+            copy(1, 1);
+            let report = push(&store);
+            assert_eq!((report.result, report.upserted), ("ok", 2));
+            let hash = sent(&store, "copy-00001").expect("uploaded");
+            assert_eq!(hash.len(), 64);
+            copy(2, MEMORIES - 1);
+            store
                 .conn()
                 .execute(
-                    &format!(
-                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
-                         INSERT INTO memories (id, {columns})
-                         SELECT printf('copy-%05d', i), {columns}
-                           FROM n, memories WHERE memories.id = ?1"
-                    ),
-                    rusqlite::params![template, (MEMORIES - 1) as i64],
+                    "INSERT INTO hub_sent (memory_id, content_hash, sent_at)
+                     SELECT id, ?1, 't' FROM memories
+                      WHERE id LIKE 'copy-%' AND id <> 'copy-00001'",
+                    rusqlite::params![hash],
                 )
                 .unwrap();
-            assert_eq!(copies, MEMORIES - 1);
-            let report = push(&store);
-            assert_eq!((report.result, report.upserted), ("ok", MEMORIES));
+            store.conn().execute("DELETE FROM hub_outbox", []).unwrap();
             assert_eq!(held_rows(&store), MEMORIES as i64);
             // Every `hub_sent` row: id, hash and time.
             let sent_table = |store: &SqliteStore| -> Vec<(String, String, String)> {
@@ -5963,34 +5987,269 @@ mod tests {
             let sent_before = sent_table(&store);
             assert_eq!(sent_before.len(), MEMORIES);
 
-            // A push with nothing pending and no reconciliation, to compare.
-            let idle = std::time::Instant::now();
-            assert_eq!(push(&store).result, "ok");
-            let idle = idle.elapsed();
-
             reconcile_is_due(&store);
             let (requests, runs) = (stub.requests().len(), reconciles());
             let marks = outbox::MARK_STATEMENTS.with(std::cell::Cell::get);
+            let statements = outbox::RECONCILE_STATEMENTS.with(std::cell::Cell::get);
             let started = std::time::Instant::now();
             let report = push(&store);
             let elapsed = started.elapsed();
             let marks = outbox::MARK_STATEMENTS.with(std::cell::Cell::get) - marks;
+            let statements = outbox::RECONCILE_STATEMENTS.with(std::cell::Cell::get) - statements;
 
             assert_eq!(report.result, "ok");
             assert_eq!(stub.requests().len(), requests, "no request");
             assert_eq!(reconciles(), runs + 1, "the push reconciled");
-            assert_eq!(marks, 2 * MEMORIES, "two statements for each id");
+            assert_eq!(statements, 3, "the marking, whatever the number of ids");
+            assert_eq!(marks, 0, "no id was marked one by one");
             assert_eq!(
                 (report.upserted, report.unchanged, report.remaining),
                 (0, 0, 0)
             );
+            assert_eq!(report.errors + report.deferred, 0);
             assert!(outbox_ids(&store).is_empty());
             assert_eq!(sent_table(&store), sent_before, "`hub_sent` is untouched");
             eprintln!(
                 "reconciliation push over {MEMORIES} held memories ({}): {elapsed:?}, \
-                 {marks} marking statements, 0 requests; a push with nothing to do: {idle:?}",
+                 {statements} marking statements, 0 requests",
                 if on_file { "file" } else { "in memory" }
             );
         }
+    }
+
+    // ── a reconciliation and what is already pending ────────────────────
+
+    /// Gives the outbox rows of `ids` the seqs 1, 2, … in that order.
+    fn walk_in_this_order(store: &SqliteStore, ids: &[String]) {
+        for (n, id) in ids.iter().enumerate() {
+            let changed = store
+                .conn()
+                .execute(
+                    "UPDATE hub_outbox SET seq = ?2 WHERE memory_id = ?1",
+                    rusqlite::params![id, n as i64 + 1],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+    }
+
+    /// A forget that was waiting before a reconciliation goes out with the
+    /// first push after it, also when that push may send fewer items than
+    /// the reconciliation adds: it is not put behind them.
+    #[test]
+    fn a_forget_enqueued_before_a_reconciliation_is_sent_first() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let mut ids: Vec<String> = (0..8)
+            .map(|n| ltm(&store, &format!("memory {n}")))
+            .collect();
+        ids.sort();
+        assert_eq!(push(&store).upserted, 8);
+        // A backlog only a reconciliation finds: edits while the switch
+        // was off. Seven of them, all with ids below the forgotten one.
+        state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+        for id in &ids[..7] {
+            set_content(&store, id, "edited while disabled");
+        }
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        let forgotten = ids[7].clone();
+        store.delete_forgetting(&forgotten).unwrap();
+        assert_eq!(outbox_ids(&store), [forgotten.clone()]);
+        reconcile_is_due(&store);
+
+        let (requests, runs) = (stub.requests().len(), reconciles());
+        let report = push_limited(&store, 2);
+        assert_eq!(reconciles(), runs + 1, "the push reconciled");
+        let items = items_after(&stub, requests);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(
+            (items[0]["op"].as_str(), items[0]["origin_id"].as_str()),
+            (Some("forget"), Some(forgotten.as_str())),
+            "the forget leads: {items:?}"
+        );
+        assert_eq!((report.forgotten, report.upserted), (1, 1));
+        assert_eq!(sent(&store, &forgotten), None);
+        assert_eq!(report.remaining, 6);
+    }
+
+    /// Items the hub keeps rejecting were moved to the tail. A
+    /// reconciliation leaves them there: the next push spends its items on
+    /// what was waiting ahead of them.
+    #[test]
+    fn rejected_items_do_not_return_to_the_head_after_a_reconciliation() {
+        let bad = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bad_in_stub = Arc::clone(&bad);
+        let stub = StubServer::start_with(move |req| {
+            let bad = bad_in_stub.lock().unwrap().clone();
+            answer(req, |item| {
+                let id = item["origin_id"].as_str().unwrap_or_default();
+                Some(if bad.iter().any(|b| b == id) {
+                    "rejected"
+                } else {
+                    "stored"
+                })
+            })
+        });
+        let store = hub_store(&stub.url);
+        let mut ids: Vec<String> = (0..6)
+            .map(|n| ltm(&store, &format!("memory {n}")))
+            .collect();
+        ids.sort();
+        // The three lowest ids are the ones the hub never takes; they are
+        // walked first.
+        let (rejected, others) = ids.split_at(3);
+        *bad.lock().unwrap() = rejected.to_vec();
+        walk_in_this_order(&store, &ids);
+        let first = push_limited(&store, 3);
+        assert_eq!((first.rejected, first.upserted), (3, 0));
+        assert_eq!(first.result, "not_accepted");
+
+        reconcile_is_due(&store);
+        let (requests, runs) = (stub.requests().len(), reconciles());
+        let second = push_limited(&store, 3);
+        assert_eq!(reconciles(), runs + 1, "the push reconciled");
+        let mut sent_ids: Vec<String> = items_after(&stub, requests)
+            .iter()
+            .map(|item| item["origin_id"].as_str().unwrap().to_string())
+            .collect();
+        sent_ids.sort();
+        assert_eq!(sent_ids, others, "the budget went to the others");
+        assert_eq!((second.rejected, second.upserted), (0, 3));
+        assert_eq!(second.result, "ok");
+        let mut left = outbox_ids(&store);
+        left.sort();
+        assert_eq!(left, rejected);
+    }
+
+    /// A push that ends before it holds the lock does not reconcile,
+    /// however long ago the last reconciliation was.
+    #[test]
+    fn a_push_that_ends_before_the_lock_does_not_reconcile() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        type Arrange = fn(&SqliteStore);
+        let cases: [(&str, bool, Arrange); 6] = [
+            ("disabled", false, |store| {
+                state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+            }),
+            ("wrong_database", true, |store| {
+                state::set(store.conn(), state::KEY_DB_PATH, "/somewhere/else.db").unwrap();
+            }),
+            ("config", false, |store| {
+                state::set(store.conn(), state::KEY_HUB_URL, "").unwrap();
+            }),
+            ("unauthorized", false, |_| {}),
+            ("busy", true, |_| {}),
+            ("lock_error", true, |_| {}),
+        ];
+        for (expected, on_file, arrange) in cases {
+            let case_dir = tempfile::tempdir_in(dir.path()).unwrap();
+            let store = if on_file {
+                file_store(&case_dir, &stub.url)
+            } else {
+                hub_store(&stub.url)
+            };
+            // Something only a reconciliation would mark.
+            let id = ltm(&store, "held");
+            assert_eq!(push(&store).upserted, 1);
+            state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+            set_content(&store, &id, "edited while disabled");
+            state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+            arrange(&store);
+            let lock = database_lock_path(store.db_path(), PUSH_LOCK_SUFFIX);
+            let _holder = match expected {
+                "busy" => {
+                    SingleFlightLock::try_acquire(&lock, std::time::SystemTime::now()).unwrap()
+                }
+                "lock_error" => {
+                    let _ = std::fs::remove_file(&lock);
+                    std::fs::create_dir(&lock).unwrap();
+                    None
+                }
+                _ => None,
+            };
+            let long_ago = reconcile_is_due(&store);
+            let (requests, runs) = (stub.requests().len(), reconciles());
+            let used = if expected == "unauthorized" {
+                settings_without_a_token()
+            } else {
+                settings()
+            };
+            let report = run_push_with(&store, &config(), PushOptions::default(), used).unwrap();
+            assert_eq!(report.result, expected);
+            assert_eq!(reconciles(), runs, "{expected}: no reconciliation");
+            assert_eq!(reconciled_at(&store), Some(long_ago), "{expected}");
+            assert!(outbox_ids(&store).is_empty(), "{expected}: nothing marked");
+            assert_eq!(stub.requests().len(), requests, "{expected}");
+        }
+    }
+
+    /// A recorded time that is not text (a BLOB, text that is not UTF-8)
+    /// counts as none: the push reconciles and stores a time that can be
+    /// read. It must not switch the reconciliation off for good.
+    #[test]
+    fn a_recorded_reconciliation_time_that_is_not_text_counts_as_none() {
+        for damaged in ["x'ff00'", "x'323032362d'", "CAST(x'ff' AS TEXT)"] {
+            let stub = accepting_stub();
+            let store = hub_store(&stub.url);
+            let (_m, s) = successor_deprecated_before_it_was_sent(&store, &stub);
+            store
+                .conn()
+                .execute(
+                    &format!("UPDATE hub_state SET value = {damaged} WHERE key = ?1"),
+                    rusqlite::params![state::KEY_LAST_RECONCILE_AT],
+                )
+                .unwrap();
+            for _ in 0..2 {
+                let (requests, runs) = (stub.requests().len(), reconciles());
+                let report = push(&store);
+                assert_eq!(report.result, "ok", "{damaged}");
+                if reconciles() == runs + 1 {
+                    assert!(is_upsert_of(&items_after(&stub, requests), &s), "{damaged}");
+                }
+            }
+            assert!(held(&store, &s), "{damaged}: the reconciliation ran");
+            let at = reconciled_at(&store).expect("a readable time is stored");
+            assert!(chrono::DateTime::parse_from_rfc3339(&at).is_ok(), "{at}");
+        }
+    }
+
+    /// Settings that are not text read as missing, so the push ends with
+    /// the result for a missing setting and not with a local error that
+    /// every later push repeats.
+    #[test]
+    fn settings_that_are_not_text_end_the_push_like_missing_ones() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        for (key, expected) in [
+            (state::KEY_HUB_URL, "config"),
+            (state::KEY_DB_PATH, "wrong_database"),
+        ] {
+            let case_dir = tempfile::tempdir_in(dir.path()).unwrap();
+            let store = file_store(&case_dir, &stub.url);
+            ltm(&store, "pending");
+            store
+                .conn()
+                .execute(
+                    "UPDATE hub_state SET value = x'ff00' WHERE key = ?1",
+                    rusqlite::params![key],
+                )
+                .unwrap();
+            let report = run_push_with(&store, &config(), PushOptions::default(), settings());
+            assert_eq!(report.map(|r| r.result).ok(), Some(expected), "{key}");
+        }
+        // `allow_http` that is not text is off: the loopback stub is
+        // reached all the same, and a push goes through.
+        let store = hub_store(&stub.url);
+        ltm(&store, "pending");
+        store
+            .conn()
+            .execute(
+                "INSERT INTO hub_state (key, value) VALUES (?1, x'ff00')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![state::KEY_ALLOW_HTTP],
+            )
+            .unwrap();
+        assert_eq!(push(&store).upserted, 1);
     }
 }

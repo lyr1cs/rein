@@ -1897,6 +1897,53 @@ mod tests {
         );
     }
 
+    /// A forget that cannot be recorded for the hub fails on the op with
+    /// an error that says so and that REST answers with its text (409, not
+    /// the generic 500 body); MCP returns the same text. It names no
+    /// memory.
+    #[test]
+    fn a_forget_that_cannot_be_recorded_for_the_hub_says_so() {
+        use crate::hub::state;
+
+        let (runtime, _tmp) = runtime_with_empty_db();
+        let store = runtime.config().open_store().expect("open store");
+        state::set(store.conn(), state::KEY_EVER_ENABLED, "1").expect("ever enabled");
+        let memory = crate::ops::build_memory(
+            runtime.config(),
+            "hub".to_string(),
+            "to forget".to_string(),
+            crate::types::Importance::Medium,
+            vec![],
+            crate::types::Source::Manual,
+        );
+        let id = store.store(memory).expect("store");
+        store
+            .conn()
+            .execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_away")
+            .expect("rename");
+
+        let error = runtime
+            .forget(ForgetParams { id: id.clone() })
+            .expect_err("the forget is refused");
+        // What REST does with it: the status of its kind, and for a status
+        // that is not 5xx the error's own text as the body.
+        let status = error.kind().status_code();
+        assert_eq!(status, hyper::StatusCode::CONFLICT);
+        assert!(!status.is_server_error());
+        // What MCP returns, and REST as `error`.
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            format!("config error: {}", crate::hub::outbox::FORGET_NOTE_FAILED)
+        );
+        assert!(text.contains("hub outbox"), "{text}");
+        assert!(
+            !text.contains(&id) && !text.contains("memories.db"),
+            "{text}"
+        );
+        assert!(store.get(&id).is_ok(), "nothing was deleted");
+    }
+
     /// Hub sync enabled on the runtime's database, three long-term
     /// memories the hub has acknowledged. Returns a second connection.
     fn hub_with_held_memories(

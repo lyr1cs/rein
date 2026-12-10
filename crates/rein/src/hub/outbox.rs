@@ -197,20 +197,33 @@ thread_local! {
 /// about a value. It takes the value as SQLite hands it out
 /// (`Row::get_ref`), which no stored value can make fail.
 fn read_supersedes(stored: rusqlite::types::ValueRef<'_>) -> Option<Vec<String>> {
+    read_supersedes_noting_loss(stored).map(|(ids, _)| ids)
+}
+
+/// [`read_supersedes`], and whether the array held elements that are not
+/// strings, which the list leaves out. The one parser of the column: the
+/// reconciliation marking asks this form, because it has to say when a
+/// list it writes over held more than the ids it keeps.
+fn read_supersedes_noting_loss(
+    stored: rusqlite::types::ValueRef<'_>,
+) -> Option<(Vec<String>, bool)> {
     let rusqlite::types::ValueRef::Text(bytes) = stored else {
         return None;
     };
     let json = std::str::from_utf8(bytes).ok()?;
     match serde_json::from_str::<serde_json::Value>(json).ok()? {
-        serde_json::Value::Array(elements) => Some(
-            elements
+        serde_json::Value::Array(elements) => {
+            let all = elements.len();
+            let ids: Vec<String> = elements
                 .into_iter()
                 .filter_map(|element| match element {
                     serde_json::Value::String(id) => Some(id),
                     _ => None,
                 })
-                .collect(),
-        ),
+                .collect();
+            let dropped = ids.len() != all;
+            Some((ids, dropped))
+        }
         _ => None,
     }
 }
@@ -478,6 +491,11 @@ fn hub_ever_enabled_or_error(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(enabled.unwrap_or(false))
 }
 
+/// What a forget returns when its note could not be written
+/// (`SqliteStore::delete_forgetting`). It names the hub outbox as the cause
+/// and nothing else: no memory id, no path, no text of the database error.
+pub const FORGET_NOTE_FAILED: &str = "nothing was forgotten: the forget could not be recorded in the hub outbox, and a memory deleted without that record would only be withdrawn at the hub, not forgotten there. The memory was kept. Hub sync was enabled on this database; `rein doctor` checks its tables";
+
 /// The user is forgetting `memory_id`. When the hub holds or may hold it,
 /// or held it before it was withdrawn, or the id merely has an outbox row,
 /// flag its outbox row so the push sends `forget` if the hub turns out to
@@ -578,9 +596,22 @@ pub(crate) fn in_transaction<T>(
     result
 }
 
-/// Marks what a reconciliation must look at again, and returns how many
-/// ids were marked. Safe to repeat. Called through [`reconcile`], by `rein
-/// hub enable` and by the push that finds a reconciliation due.
+/// The WARN line for a stored `supersedes` that was read as less than it
+/// held and written over: by a push that resolves such an entry
+/// ([`repair_supersedes`]) and by a reconciliation that appends to one
+/// ([`mark_for_reconciliation`]). Neither the value nor the id: the value
+/// can be anything.
+fn warn_supersedes_reset() {
+    tracing::warn!("hub outbox entry held an unreadable supersedes list; read as empty and reset");
+}
+
+/// Marks what a reconciliation must look at, and returns how many outbox
+/// rows it added or changed: the rows it inserted, plus the rows whose
+/// list it wrote. Safe to repeat: a second run adds nothing. Called through
+/// [`reconcile`], by `rein hub enable` and by the push that finds a
+/// reconciliation due.
+///
+/// What it looks at:
 ///
 /// - Every live long-term memory.
 /// - Every id in `hub_sent`, held, maybe held or tombstone. This catches
@@ -588,11 +619,10 @@ pub(crate) fn in_transaction<T>(
 ///   restored backup whose `hub_sent` is stale.
 /// - For every long-term memory that was superseded and whose
 ///   `superseded_by` chain ends in a live memory: that live memory, with
-///   the superseded id added to its `supersedes` list. Supersedes from
-///   before the hub was ever enabled left no note, and a note can be lost
-///   later (its row settled while the successor was not live, a list that
-///   could not be read): a short-term successor would otherwise never be
-///   sent.
+///   the superseded id in its `supersedes` list. Supersedes from before the
+///   hub was ever enabled left no note, and a note can be lost later (its
+///   row settled while the successor was not live, a list that could not
+///   be read): a short-term successor would otherwise never be sent.
 ///
 /// A live short-term memory is therefore found in two ways only: it has a
 /// `hub_sent` row itself, or it is the live end of the chain of a
@@ -602,47 +632,182 @@ pub(crate) fn in_transaction<T>(
 /// Not recoverable here: the sources of a consolidation done before the hub
 /// was ever enabled. Their rows are gone, and nothing says which memory
 /// replaced them.
+///
+/// What it does to the outbox, which is as little as that takes:
+///
+/// - An id that has an outbox row keeps it exactly as it is: the same
+///   `seq`, `forgotten` and `supersedes`. What is pending stays in the
+///   order it was in, so a forget, a withdraw and a row that was moved to
+///   the tail (rejected, unanswered, stale) are where they were. The row is
+///   walked by the next push in any case.
+/// - An id without a row gets one at the tail. All rows of one run share
+///   one `seq`, one above the largest there was; nothing needs two rows to
+///   differ in `seq` (see [`mark_held_as_maybe`]).
+/// - A live end of a chain whose list lacks a superseded id gets the id
+///   appended, when that changes anything. A list is read for two things
+///   only: the ids in it that the hub holds or may hold are named in the
+///   row's upsert (and wait for it), and a list that is not empty makes a
+///   live memory eligible and makes it hand its place on. So the id is
+///   appended when the hub holds or may hold it, or when the live end is
+///   short-term and has no `hub_sent` row (the list is then all that makes
+///   it eligible); not otherwise. The row keeps its `seq` when it had one;
+///   otherwise it is created at the tail with the list.
+///
+/// The condition is what keeps the daily run constant: once a push has
+/// uploaded a live end and settled its row, list and all, the superseded
+/// ids are tombstones or unknown and the live end has a `hub_sent` row, so
+/// the next run has nothing to write for that chain.
+///
+/// Appending to a list without a new `seq` is safe only because no push is
+/// in flight: a push that had read the row before would delete it by that
+/// `seq` when it settles and lose the addition (which is why a note,
+/// [`append_supersedes`], always takes a fresh `seq`). Both callers hold
+/// the push lock for the whole marking: the push takes it before it
+/// reconciles and keeps it to its end, and `rein hub enable` takes it
+/// before its transaction and keeps it until it returns. (An in-memory
+/// database takes no lock and has one connection.) Do not call this from
+/// anywhere that does not hold that lock.
+///
+/// Statements, inside one transaction (a savepoint in the caller's): three
+/// whatever the number of memories (the tail `seq`; one `INSERT … SELECT`
+/// for the ids without a row; one recursive query that resolves every
+/// superseded long-term memory to the live end of its chain and reads that
+/// row's list), plus one for each live end whose list has to be written.
+/// When no list has to be written that is three statements, of which only
+/// the `INSERT … SELECT` writes: the rows that pushes settled since the
+/// last run are added again. The
+/// lists are read in Rust by [`read_supersedes_noting_loss`], like
+/// everywhere: no JSON function runs in SQL.
+///
+/// A list that is written over although it could not be read, or held
+/// elements that are not strings (they are not kept), is reported with the
+/// WARN line the repair of such a list logs ([`warn_supersedes_reset`]),
+/// once for each such row, after the marking's transaction has ended
+/// without an error. A list that needs no id appended is not touched and
+/// not reported.
 pub fn mark_for_reconciliation(store: &SqliteStore) -> ReinResult<usize> {
     let conn = store.conn();
-    in_transaction(conn, || {
-        let mut marked: std::collections::BTreeSet<String> = {
-            let mut stmt = conn.prepare(
-                "SELECT id FROM memories
-                  WHERE layer = 'LTM' AND superseded_by IS NULL AND status != 'deprecated'
-                 UNION
-                 SELECT memory_id FROM hub_sent",
-            )?;
-            let rows = stmt
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            rows
-        };
-        for id in &marked {
-            mark_dirty(conn, id)?;
+    // Every statement of the marking is counted here, in tests.
+    let counted = || {
+        #[cfg(test)]
+        RECONCILE_STATEMENTS.with(|count| count.set(count.get() + 1));
+    };
+    let (changed, resets) = in_transaction(conn, || {
+        counted();
+        let tail: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM hub_outbox",
+            [],
+            |row| row.get(0),
+        )?;
+        counted();
+        let mut changed = conn.execute(
+            "INSERT INTO hub_outbox (memory_id, seq, enqueued_at)
+             SELECT c.id, ?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+               FROM (SELECT id FROM memories
+                      WHERE layer = 'LTM' AND superseded_by IS NULL AND status != 'deprecated'
+                     UNION
+                     SELECT memory_id FROM hub_sent) c
+              WHERE NOT EXISTS (SELECT 1 FROM hub_outbox o WHERE o.memory_id = c.id)",
+            rusqlite::params![tail],
+        )?;
+
+        // Each superseded long-term memory with the live end of its chain,
+        // and that row's list as stored. `UNION` keeps a chain that runs in
+        // a circle from going on for ever: it yields no pair twice. A chain
+        // that ends in a missing or deprecated row, or in a circle, joins
+        // no live row and yields nothing. Only the pairs for which the list
+        // matters are returned (see the function's comment).
+        struct Tip {
+            id: String,
+            has_row: bool,
+            list: Vec<String>,
+            /// The stored list could not be read, or held more than ids.
+            lossy: bool,
+            grew: bool,
         }
-        let superseded: Vec<String> = {
+        counted();
+        let mut tips: Vec<Tip> = Vec::new();
+        {
             let mut stmt = conn.prepare(
-                "SELECT id FROM memories
-                  WHERE layer = 'LTM' AND superseded_by IS NOT NULL
-                  ORDER BY id",
+                "WITH RECURSIVE chain(old, cur) AS (
+                     SELECT id, superseded_by FROM memories
+                      WHERE layer = 'LTM' AND superseded_by IS NOT NULL
+                     UNION
+                     SELECT c.old, m.superseded_by
+                       FROM chain c JOIN memories m ON m.id = c.cur
+                      WHERE m.superseded_by IS NOT NULL
+                 )
+                 SELECT c.old, t.id, o.memory_id IS NOT NULL, o.supersedes
+                   FROM chain c
+                   JOIN memories t
+                     ON t.id = c.cur AND t.superseded_by IS NULL AND t.status != 'deprecated'
+                   LEFT JOIN hub_outbox o ON o.memory_id = t.id
+                  WHERE c.old != t.id
+                    AND (EXISTS (SELECT 1 FROM hub_sent s
+                                  WHERE s.memory_id = c.old AND s.content_hash <> '')
+                         OR (t.layer != 'LTM'
+                             AND NOT EXISTS (SELECT 1 FROM hub_sent s
+                                              WHERE s.memory_id = t.id)))
+                  ORDER BY t.id, c.old",
             )?;
-            let rows = stmt
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            rows
-        };
-        for old in superseded {
-            if let Some(tip) = live_tip(conn, &old)? {
-                append_supersedes(conn, &tip, &[old])?;
-                marked.insert(tip);
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let old: String = row.get(0)?;
+                let tip: String = row.get(1)?;
+                if tips.last().is_none_or(|last| last.id != tip) {
+                    let has_row: bool = row.get(2)?;
+                    let read = if has_row {
+                        read_supersedes_noting_loss(row.get_ref(3)?)
+                    } else {
+                        Some((Vec::new(), false))
+                    };
+                    let lossy = !matches!(read, Some((_, false)));
+                    tips.push(Tip {
+                        id: tip,
+                        has_row,
+                        list: read.map(|(list, _)| list).unwrap_or_default(),
+                        lossy,
+                        grew: false,
+                    });
+                }
+                if let Some(last) = tips.last_mut() {
+                    if !last.list.contains(&old) {
+                        last.list.push(old);
+                        last.grew = true;
+                    }
+                }
             }
         }
-        Ok(marked.len())
-    })
+        let mut resets = 0usize;
+        for tip in tips.iter().filter(|tip| tip.grew) {
+            let json = serde_json::to_string(&tip.list).unwrap_or_else(|_| "[]".to_string());
+            counted();
+            // An existing row keeps its `seq` and its flag.
+            conn.execute(
+                "INSERT INTO hub_outbox (memory_id, seq, supersedes, enqueued_at)
+                 VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 ON CONFLICT(memory_id) DO UPDATE SET supersedes = excluded.supersedes",
+                rusqlite::params![tip.id, tail, json],
+            )?;
+            changed += 1;
+            if tip.has_row && tip.lossy {
+                resets += 1;
+            }
+        }
+        Ok((changed, resets))
+    })?;
+    for _ in 0..resets {
+        warn_supersedes_reset();
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
 thread_local! {
+    /// How many statements this thread ran inside the reconciliation
+    /// marking ([`mark_for_reconciliation`]), without the two that open
+    /// and close its transaction or savepoint.
+    pub(crate) static RECONCILE_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How often this thread started a reconciliation ([`reconcile`]).
     pub(crate) static RECONCILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// When a test sets it: a reconciliation on this thread fails after its
@@ -655,17 +820,20 @@ thread_local! {
 /// ([`state::reconcile_due`]): [`mark_for_reconciliation`], and `at` (an
 /// RFC 3339 time) stored as `hub_state.last_reconcile_at`. One transaction,
 /// a savepoint in the caller's when there is one: the marks and the time
-/// are written together or not at all. Returns how many ids were marked.
+/// are written together or not at all. Returns what the marking returned.
+/// The caller holds the push lock (see [`mark_for_reconciliation`]).
 ///
-/// It only marks. Nothing is reset, `hub_sent` is not written, and nothing
-/// is sent: the walk of a push then resolves each marked row like any
-/// other, and a row whose memory the hub holds with its current hash, and
-/// that replaces nothing the hub holds, resolves to nothing and is settled
-/// without a request. What it costs is that pass: two statements for each
-/// live long-term memory and each id in `hub_sent`, a walk along the chain
-/// of each replaced long-term memory (and a rewrite of the list of the live
-/// row it ends in), and then one resolution and one settling transaction
-/// for each marked row.
+/// It only adds rows and ids to lists. Nothing is reset, no pending row is
+/// moved, `hub_sent` is not written, and nothing is sent: the walk of a
+/// push then resolves each row like any other, and a row whose memory the
+/// hub holds with its current hash, and that replaces nothing the hub
+/// holds, resolves to nothing and is settled without a request. What it
+/// costs: the marking's few statements in one short write transaction
+/// (three and the time when no list has to be written; the second of them
+/// inserts a row for every live long-term memory and `hub_sent` id that
+/// has none, which on the daily run is all of them), and then, in the
+/// push, one resolution and one settling transaction for each row it
+/// added.
 pub fn reconcile(store: &SqliteStore, at: &str) -> ReinResult<usize> {
     #[cfg(test)]
     RECONCILES.with(|count| count.set(count.get() + 1));
@@ -681,37 +849,6 @@ pub fn reconcile(store: &SqliteStore, at: &str) -> ReinResult<usize> {
         state::set(conn, state::KEY_LAST_RECONCILE_AT, at)?;
         Ok(marked)
     })
-}
-
-/// The live memory at the end of `memory_id`'s `superseded_by` chain.
-/// `None` when the chain ends in a row that is missing or deprecated, runs
-/// in a circle, or when `memory_id` is not superseded at all.
-fn live_tip(conn: &Connection, memory_id: &str) -> rusqlite::Result<Option<String>> {
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(memory_id.to_string());
-    let mut current = memory_id.to_string();
-    loop {
-        let row: Option<(Option<String>, String)> = conn
-            .query_row(
-                "SELECT superseded_by, status FROM memories WHERE id = ?1",
-                rusqlite::params![current],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        match row {
-            None => return Ok(None),
-            Some((None, status)) => {
-                let live = status != "deprecated" && current != memory_id;
-                return Ok(live.then_some(current));
-            }
-            Some((Some(next), _)) => {
-                if !visited.insert(next.clone()) {
-                    return Ok(None);
-                }
-                current = next;
-            }
-        }
-    }
 }
 
 /// Up to `limit` outbox rows in `seq, memory_id` order. Only tests read
@@ -1333,10 +1470,7 @@ fn repair_supersedes(conn: &Connection, p: &Pending) -> ReinResult<()> {
         Ok(true)
     })?;
     if repaired {
-        // Neither the value nor the id: the value can be anything.
-        tracing::warn!(
-            "hub outbox entry held an unreadable supersedes list; read as empty and reset"
-        );
+        warn_supersedes_reset();
     }
     Ok(())
 }
@@ -2453,22 +2587,31 @@ mod tests {
             ("forget", |store, t| store.delete_forgetting(t).unwrap()),
         ];
         for (how, remove) in removals {
-            let store = enabled_store();
-            let (x, p, t) = chain_with_a_withdrawn_tip(&store);
-            remove(&store, &t);
-            let now = store.get(&p).unwrap();
-            assert!(now.superseded_by.is_none(), "{how}: P is live again");
-            assert_eq!(now.layer, MemoryLayer::STM);
-            // The tip's tombstone counts: its place is noted on P. P's own
-            // tombstone would make it eligible without the note.
-            assert_eq!(entry(&store, &p).supersedes, vec![t.clone()], "{how}");
+            // Two things make P eligible, and each is enough alone: the
+            // note that it takes the tip's place, and its own tombstone.
+            // Without the note (`noted` false: the list is emptied again)
+            // only the tombstone is left.
+            for noted in [true, false] {
+                let store = enabled_store();
+                let (x, p, t) = chain_with_a_withdrawn_tip(&store);
+                remove(&store, &t);
+                let now = store.get(&p).unwrap();
+                assert!(now.superseded_by.is_none(), "{how}: P is live again");
+                assert_eq!(now.layer, MemoryLayer::STM);
+                // The tip's tombstone counts: its place is noted on P.
+                assert_eq!(entry(&store, &p).supersedes, vec![t.clone()], "{how}");
+                if !noted {
+                    set_supersedes_sql(&store, &p, "'[]'");
+                    assert_eq!(sent(&store, &p).as_deref(), Some(""), "a tombstone");
+                }
 
-            let items = drain(&store);
-            assert_eq!(upserted(&items), [p.clone()], "{how}: {items:?}");
-            assert!(sent(&store, &p).is_some_and(|hash| hash.len() == 64));
-            assert_eq!(sent(&store, &x).as_deref(), Some(""), "{how}");
-            let forgets = items.iter().filter(|item| op(item) == "forget").count();
-            assert_eq!(forgets, usize::from(how == "forget"), "{how}");
+                let items = drain(&store);
+                assert_eq!(upserted(&items), [p.clone()], "{how} {noted}: {items:?}");
+                assert!(sent(&store, &p).is_some_and(|hash| hash.len() == 64));
+                assert_eq!(sent(&store, &x).as_deref(), Some(""), "{how}");
+                let forgets = items.iter().filter(|item| op(item) == "forget").count();
+                assert_eq!(forgets, usize::from(how == "forget"), "{how}");
+            }
         }
     }
 
@@ -2826,28 +2969,82 @@ mod tests {
         };
         resolve(&store, &stale_flag, true).unwrap();
         assert_eq!(entry(&store, &id).supersedes.len(), 1);
+
+        // And the repair is for the row as it was read: a row that was
+        // marked again since (a new `seq`) is not written, although its
+        // value is still unreadable. The walk that reads it next repairs
+        // it.
+        let other = ltm(&store, "marked again since it was read");
+        set_supersedes_sql(&store, &other, "'{}'");
+        let read = pending_entry(&store, &other).unwrap().unwrap();
+        assert!(read.supersedes_unreadable);
+        mark_dirty(store.conn(), &other).unwrap();
+        let stored = stored_supersedes(&store, &other);
+        resolve(&store, &read, true).unwrap();
+        assert_eq!(stored_supersedes(&store, &other), stored, "left alone");
+        let now = pending_entry(&store, &other).unwrap().unwrap();
+        resolve(&store, &now, true).unwrap();
+        assert_eq!(stored_supersedes(&store, &other).1, "5B5D", "repaired now");
     }
 
     /// A forget whose note cannot be written fails as a whole: the memory
-    /// stays, so the hub is not sent a plain withdraw for it later.
+    /// stays, so the hub is not sent a plain withdraw for it later. The
+    /// error says that the hub outbox is the cause, names no memory, and is
+    /// not a bare internal error. Whichever of the two tables the note
+    /// needs is missing.
     #[test]
     fn a_forget_whose_note_cannot_be_written_fails_and_deletes_nothing() {
+        let refused = |store: &SqliteStore, id: &str| {
+            let error = store
+                .delete_forgetting(id)
+                .expect_err("the forget is refused");
+            assert_eq!(error.kind(), OpsErrorKind::Conflict, "{error}");
+            assert!(!matches!(error, ReinError::NotFound(_)));
+            let text = error.to_string();
+            assert!(text.contains("hub outbox"), "{text}");
+            assert!(text.contains("nothing was forgotten"), "{text}");
+            assert_eq!(text, format!("config error: {FORGET_NOTE_FAILED}"));
+            assert!(!text.contains(id), "{text}");
+            assert!(store.conn().is_autocommit(), "rolled back");
+            assert!(store.get(id).is_ok(), "the memory is still there");
+        };
+        for missing in ["hub_outbox", "hub_sent"] {
+            let store = enabled_store();
+            let id = ltm(&store, "held");
+            drain(&store);
+            store
+                .conn()
+                .execute_batch(&format!("ALTER TABLE {missing} RENAME TO {missing}_away"))
+                .unwrap();
+            refused(&store, &id);
+            // With the table back the same forget goes through, flagged.
+            store
+                .conn()
+                .execute_batch(&format!("ALTER TABLE {missing}_away RENAME TO {missing}"))
+                .unwrap();
+            store.delete_forgetting(&id).unwrap();
+            assert!(entry(&store, &id).forgotten, "{missing}");
+        }
+
+        // The other way to the write: an id the hub never had, with an
+        // outbox row. The flag is written on that row, and when that write
+        // fails the forget fails like the others.
         let store = enabled_store();
-        let id = ltm(&store, "held");
-        drain(&store);
+        let id = stm(&store, "never sent, waiting");
+        queue(&store, &id, false, &[]);
+        assert_eq!(sent(&store, &id), None);
         store
             .conn()
-            .execute_batch("ALTER TABLE hub_outbox RENAME TO hub_outbox_away")
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_flag BEFORE UPDATE ON hub_outbox
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
             .unwrap();
-        let forgotten = store.delete_forgetting(&id);
-        assert!(forgotten.is_err(), "the forget is refused");
-        assert!(!matches!(forgotten, Err(ReinError::NotFound(_))));
-        assert!(store.conn().is_autocommit(), "rolled back");
-        assert!(store.get(&id).is_ok(), "the memory is still there");
-        // With the table back the same forget goes through, flagged.
+        refused(&store, &id);
+        assert!(!entry(&store, &id).forgotten, "the row is as it was");
         store
             .conn()
-            .execute_batch("ALTER TABLE hub_outbox_away RENAME TO hub_outbox")
+            .execute_batch("DROP TRIGGER refuse_flag")
             .unwrap();
         store.delete_forgetting(&id).unwrap();
         assert!(entry(&store, &id).forgotten);
@@ -3914,13 +4111,15 @@ mod tests {
         state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
         // Four ids in hub_sent, the one live long-term memory not there,
         // and the live successor of the superseded long-term memory.
-        assert_eq!(mark_for_reconciliation(&store).unwrap(), 6);
+        // The forgotten one and the successor have their rows already and
+        // keep them; the other four get one.
+        assert_eq!(mark_for_reconciliation(&store).unwrap(), 4);
         assert_eq!(outbox_len(&store), 6);
         assert!(entry(&store, &forgotten).forgotten);
         assert_eq!(
             mark_for_reconciliation(&store).unwrap(),
-            6,
-            "safe to repeat"
+            0,
+            "safe to repeat: nothing to add"
         );
         assert_eq!(entry(&store, &successor).supersedes, [superseded.clone()]);
 
@@ -4141,5 +4340,338 @@ mod tests {
         let r = resolve(&store, &p, false).unwrap();
         assert_eq!(item_json(&first, &r).unwrap()["rev"], json!(0));
         assert_eq!(current_rev(&store), revs[3]);
+    }
+
+    // ── the reconciliation marking ──────────────────────────────────────
+
+    /// `(memory_id, seq, forgotten, supersedes)` of every outbox row, in the
+    /// order a push walks them.
+    fn walk_order(store: &SqliteStore) -> Vec<(String, i64, bool, Vec<String>)> {
+        pending(store, 100_000)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.memory_id, p.seq, p.forgotten, p.supersedes))
+            .collect()
+    }
+
+    /// Runs the marking and returns what it returned and how many
+    /// statements it ran.
+    fn marking(store: &SqliteStore) -> (usize, usize) {
+        let before = RECONCILE_STATEMENTS.with(std::cell::Cell::get);
+        let marked = mark_for_reconciliation(store).unwrap();
+        (
+            marked,
+            RECONCILE_STATEMENTS.with(std::cell::Cell::get) - before,
+        )
+    }
+
+    /// A reconciliation leaves what is pending exactly as it is: five rows
+    /// with the seqs 1 to 5, among them a flagged forget, a row with a
+    /// list and a row that was moved to the tail, keep their `seq`, their
+    /// flag and their list, and so their order. What it adds comes after
+    /// them.
+    #[test]
+    fn a_reconciliation_leaves_pending_rows_where_they_are() {
+        let store = enabled_store();
+        let mut live: Vec<String> = (0..4).map(|n| ltm(&store, &format!("live {n}"))).collect();
+        live.sort();
+        drain(&store);
+        // Held ids whose memory is gone: one forgotten, one that a list
+        // names.
+        set_sent(&store, "zz-forgotten", "h");
+        set_sent(&store, "zz-replaced", "h");
+        // The walk order before: the highest live id first, a forget
+        // second, the lowest live id (moved to the tail by a rejection)
+        // last. A marking in id order would turn all of it round.
+        queue(&store, &live[3], false, &["zz-replaced"]);
+        queue(&store, "zz-forgotten", true, &[]);
+        queue(&store, &live[2], false, &[]);
+        queue(&store, &live[1], false, &[]);
+        queue(&store, &live[0], false, &[]);
+        let before = walk_order(&store);
+        assert_eq!(
+            before.iter().map(|row| row.1).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5]
+        );
+        // New to the outbox: a live long-term memory and a held id.
+        let fresh = ltm(&store, "not in the outbox");
+        store
+            .conn()
+            .execute(
+                "DELETE FROM hub_outbox WHERE memory_id = ?1",
+                rusqlite::params![fresh],
+            )
+            .unwrap();
+        set_sent(&store, "aa-held-and-gone", "h");
+
+        let (added, _) = marking(&store);
+        assert_eq!(added, 3, "the two new ids and `zz-replaced`");
+        let after = walk_order(&store);
+        assert_eq!(&after[..5], &before[..], "seq, flag and list as they were");
+        let mut new: Vec<&str> = after[5..].iter().map(|row| row.0.as_str()).collect();
+        new.sort_unstable();
+        let mut expected = vec!["aa-held-and-gone", fresh.as_str(), "zz-replaced"];
+        expected.sort_unstable();
+        assert_eq!(new, expected);
+        assert!(
+            after[5..].iter().all(|row| row.1 > 5 && !row.2),
+            "{after:?}"
+        );
+
+        // Again: nothing to add, nothing moved.
+        assert_eq!(marking(&store).0, 0);
+        assert_eq!(walk_order(&store), after);
+    }
+
+    /// Seeds `memories` live long-term memories, each held, and `chains`
+    /// superseded long-term memories whose chain (two hops) ends in one of
+    /// `tips` live short-term rows; returns the ids of the tips.
+    fn seed_for_reconciliation(store: &SqliteStore, memories: usize, chains: usize) -> Vec<String> {
+        let conn = store.conn();
+        let template = ltm(store, "a long-term memory");
+        let columns: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_info('memories') WHERE name <> 'id'")
+                .unwrap();
+            let names = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            names
+        };
+        let columns = columns.join(", ");
+        let copy = |prefix: &str, count: usize| {
+            conn.execute(
+                &format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                     INSERT INTO memories (id, {columns})
+                     SELECT printf('{prefix}-%05d', i), {columns}
+                       FROM n, memories WHERE memories.id = ?1"
+                ),
+                rusqlite::params![template, count as i64],
+            )
+            .unwrap();
+        };
+        copy("live", memories);
+        conn.execute(
+            "INSERT INTO hub_sent (memory_id, content_hash, sent_at)
+             SELECT id, 'h', 't' FROM memories WHERE id LIKE 'live-%'",
+            [],
+        )
+        .unwrap();
+        // old-N (long-term) -> mid-N -> tip-(N % 3), short-term and live.
+        copy("old", chains);
+        copy("mid", chains);
+        copy("tip", chains.min(3));
+        conn.execute_batch(
+            "UPDATE memories SET layer = 'STM' WHERE id LIKE 'mid-%' OR id LIKE 'tip-%';
+             UPDATE memories SET superseded_by = 'mid-' || substr(id, 5) WHERE id LIKE 'old-%';
+             UPDATE memories
+                SET superseded_by = printf('tip-%05d', CAST(substr(id, 5) AS INTEGER) % 3 + 1)
+              WHERE id LIKE 'mid-%';
+             DELETE FROM hub_outbox;",
+        )
+        .unwrap();
+        (1..=chains.min(3)).map(|n| format!("tip-{n:05}")).collect()
+    }
+
+    /// The marking is a fixed number of statements when there is nothing
+    /// to append, however many memories and chains there are; and a list is
+    /// written only for a tip that lacks an id.
+    #[test]
+    fn the_reconciliation_marking_runs_a_fixed_number_of_statements() {
+        let mut steady = Vec::new();
+        for (memories, chains) in [(10, 6), (1_000, 600)] {
+            let store = enabled_store();
+            let tips = seed_for_reconciliation(&store, memories, chains);
+            assert_eq!(tips.len(), 3);
+
+            // The first marking adds every id and writes three lists.
+            let (added, _) = marking(&store);
+            assert_eq!(added, memories + 1 + 3, "held, the template and the tips");
+            let listed: usize = tips
+                .iter()
+                .map(|tip| entry(&store, tip).supersedes.len())
+                .sum();
+            assert_eq!(listed, chains, "every superseded long-term id is listed");
+            assert!(
+                entry(&store, &tips[0])
+                    .supersedes
+                    .contains(&"old-00003".to_string()),
+                "old-3 -> mid-3 -> tip-1"
+            );
+
+            // Nothing to add: the same few statements, whatever the size.
+            let before = walk_order(&store);
+            let (added, statements) = marking(&store);
+            assert_eq!(added, 0);
+            assert_eq!(walk_order(&store), before);
+            steady.push(statements);
+
+            // One tip lacks one id: one more statement, for that tip.
+            let mut list = entry(&store, &tips[1]).supersedes;
+            let dropped = list.pop().unwrap();
+            store
+                .conn()
+                .execute(
+                    "UPDATE hub_outbox SET supersedes = ?2 WHERE memory_id = ?1",
+                    rusqlite::params![tips[1], serde_json::to_string(&list).unwrap()],
+                )
+                .unwrap();
+            let seq = seq_of(&store, &tips[1]);
+            let (added, statements) = marking(&store);
+            assert_eq!(added, 1);
+            assert_eq!(statements, steady[steady.len() - 1] + 1);
+            assert!(entry(&store, &tips[1]).supersedes.contains(&dropped));
+            assert_eq!(seq_of(&store, &tips[1]), seq, "the tip keeps its seq");
+
+            // Two tips without a row: two more.
+            store
+                .conn()
+                .execute(
+                    "DELETE FROM hub_outbox WHERE memory_id IN (?1, ?2)",
+                    rusqlite::params![tips[0], tips[2]],
+                )
+                .unwrap();
+            let (added, statements) = marking(&store);
+            assert_eq!(added, 2);
+            assert_eq!(statements, steady[steady.len() - 1] + 2);
+        }
+        assert_eq!(steady[0], steady[1], "{steady:?}");
+        assert!(steady[0] <= 4, "a handful: {steady:?}");
+    }
+
+    /// The daily case: pushes settled every row of the last reconciliation,
+    /// lists included. The next marking adds the rows again and writes no
+    /// list, in the same three statements: the chains hold nothing the hub
+    /// holds, and their live ends are on record at the hub. A superseded
+    /// id the hub does hold is still handed to its live end.
+    #[test]
+    fn a_reconciliation_after_everything_settled_writes_no_list() {
+        let store = enabled_store();
+        let tips = seed_for_reconciliation(&store, 10, 6);
+        marking(&store);
+        drain(&store);
+        assert_eq!(outbox_len(&store), 0, "all settled");
+        for tip in &tips {
+            assert!(sent(&store, tip).is_some_and(|hash| hash.len() == 64));
+        }
+
+        let (added, statements) = marking(&store);
+        assert_eq!(statements, 3);
+        assert_eq!(added, 10 + 1 + 3, "the rows again, and nothing else");
+        for tip in &tips {
+            assert!(entry(&store, tip).supersedes.is_empty());
+        }
+        assert!(drain(&store).is_empty(), "nothing to send");
+
+        // old-1 -> mid-1 -> tip-2, and the hub holds old-1.
+        set_sent(&store, "old-00001", "h");
+        let (_, statements) = marking(&store);
+        assert_eq!(statements, 3 + 1);
+        assert_eq!(entry(&store, &tips[1]).supersedes, ["old-00001"]);
+        let items = drain(&store);
+        assert_eq!(upserted(&items), [tips[1].clone()], "{items:?}");
+        assert_eq!(ids(&items[0], "supersedes"), ["old-00001"]);
+        assert_eq!(items.len(), 1, "{items:?}");
+    }
+
+    /// A chain that runs in a circle, ends in a missing row or ends in a
+    /// deprecated one has no live tip: nothing is listed and the marking
+    /// ends.
+    #[test]
+    fn a_chain_without_a_live_end_lists_nothing() {
+        let store = enabled_store();
+        let ids: Vec<String> = (0..5).map(|n| ltm(&store, &format!("m{n}"))).collect();
+        let conn = store.conn();
+        let point = |from: &str, to: &str| {
+            conn.execute(
+                "UPDATE memories SET superseded_by = ?2 WHERE id = ?1",
+                rusqlite::params![from, to],
+            )
+            .unwrap();
+        };
+        point(&ids[0], &ids[1]);
+        point(&ids[1], &ids[0]);
+        point(&ids[2], "not-there");
+        point(&ids[3], &ids[4]);
+        conn.execute(
+            "UPDATE memories SET status = 'deprecated' WHERE id = ?1",
+            rusqlite::params![ids[4]],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM hub_outbox", []).unwrap();
+        assert_eq!(marking(&store).0, 0);
+        assert_eq!(outbox_len(&store), 0);
+    }
+
+    /// When the marking appends to a tip whose stored list cannot be read,
+    /// or holds things that are not ids, it says so as the repair of such a
+    /// list does: one WARN line, without the value and without an id. A
+    /// list it does not have to write is left as it is, silently.
+    #[test]
+    fn a_reconciliation_that_rewrites_a_damaged_list_logs_one_warning() {
+        const LINE: &str =
+            "hub outbox entry held an unreadable supersedes list; read as empty and reset";
+        for damaged in [
+            "'not json secret-list-value'",
+            "'[\"secret-list-value\", 7]'",
+        ] {
+            let store = enabled_store();
+            let old = ltm(&store, "old");
+            let tip = stm(&store, "tip");
+            store
+                .conn()
+                .execute(
+                    "UPDATE memories SET superseded_by = ?2 WHERE id = ?1",
+                    rusqlite::params![old, tip],
+                )
+                .unwrap();
+            queue(&store, &tip, false, &[]);
+            set_supersedes_sql(&store, &tip, damaged);
+            let seq = seq_of(&store, &tip);
+            let (_, log) = logged(|| mark_for_reconciliation(&store).unwrap());
+            assert_eq!(log.matches("WARN").count(), 1, "{damaged}: {log}");
+            assert!(log.contains(LINE), "{damaged}: {log}");
+            for secret in ["secret-list-value", old.as_str(), tip.as_str()] {
+                assert!(!log.contains(secret), "{secret:?} in a log line: {log}");
+            }
+            let row = entry(&store, &tip);
+            assert!(!row.supersedes_unreadable);
+            assert!(
+                row.supersedes.contains(&old),
+                "{damaged}: {:?}",
+                row.supersedes
+            );
+            assert_eq!(seq_of(&store, &tip), seq);
+
+            // Nothing to append: a mixed list that already names the id
+            // stays as it is, and nothing is logged.
+            let mixed = format!("'[7, \"{old}\"]'");
+            set_supersedes_sql(&store, &tip, &mixed);
+            let stored = stored_supersedes(&store, &tip);
+            let (_, log) = logged(|| mark_for_reconciliation(&store).unwrap());
+            assert_eq!(log.matches("WARN").count(), 0, "{log}");
+            assert_eq!(stored_supersedes(&store, &tip), stored);
+        }
+    }
+
+    /// Runs `body` and returns what it logged at INFO and above.
+    fn logged<T>(body: impl FnOnce() -> T) -> (T, String) {
+        let captured = crate::hub::tests::Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // See `push::tests::info_and_warn_lines_carry_no_url_token_or_memory_text`
+        // for why a second dispatcher exists while this one is used.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let value = tracing::dispatcher::with_default(&capture, body);
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        (value, log)
     }
 }

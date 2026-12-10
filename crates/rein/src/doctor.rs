@@ -3948,6 +3948,11 @@ fn format_judge_calibration_surface(
 /// last push, with a WARN for a missing token, plain http to a host that
 /// is not loopback, another database than the enabled one, or a last push
 /// that did not end `ok`. Names the hub by nothing at all.
+///
+/// Before any of that, also while the switch is off: a WARN that names a
+/// hub table that is missing once hub sync was ever enabled
+/// (`hub::admin::missing_tables`). The notes are recorded whatever the
+/// switch says, and a forget fails without its tables.
 fn check_hub_sync(store: &crate::store::SqliteStore, config: &ReinConfig) -> DoctorCheck {
     check_hub_sync_with(store, config, &crate::hub::push::TokenSource::Config)
 }
@@ -3957,6 +3962,26 @@ fn check_hub_sync_with(
     config: &ReinConfig,
     token: &crate::hub::push::TokenSource,
 ) -> DoctorCheck {
+    if let Ok(missing) = crate::hub::admin::missing_tables(store) {
+        if !missing.is_empty() {
+            let named: Vec<String> = missing.iter().map(|table| format!("`{table}`")).collect();
+            let consequence = if missing.contains(&"hub_state") {
+                "whether hub sync was ever enabled cannot be read, and nothing is recorded for \
+                 the hub"
+            } else {
+                "hub sync was enabled on this database, and forgetting a memory fails until the \
+                 table is back"
+            };
+            return warn_in(
+                DoctorCategory::Configuration,
+                "hub_sync",
+                format!(
+                    "the hub table {} is missing: {consequence}",
+                    named.join(", ")
+                ),
+            );
+        }
+    }
     let diagnosis = match crate::hub::admin::diagnose_with(store, config, token) {
         Ok(diagnosis) => diagnosis,
         // The error text can quote the database path.
@@ -4275,6 +4300,53 @@ mod tests {
                 assert!(!check.message.contains(secret), "{}", check.message);
             }
         }
+    }
+
+    /// Once hub sync was enabled, a missing hub table is said by name,
+    /// also while the switch is off: forgets fail without the outbox or
+    /// the record of what was sent, and without `hub_state` nothing is
+    /// recorded for the hub at all.
+    #[test]
+    fn hub_sync_check_warns_about_a_missing_hub_table() {
+        for table in ["hub_state", "hub_outbox", "hub_sent"] {
+            for switched_off in [false, true] {
+                let check = hub_check(
+                    |store| {
+                        hub_enable(store, "https://hub.example/secret-base-path", false);
+                        if switched_off {
+                            crate::hub::admin::disable(store).unwrap();
+                        }
+                        store
+                            .conn()
+                            .execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_away"))
+                            .unwrap();
+                    },
+                    true,
+                );
+                assert_eq!(check.name, "hub_sync");
+                assert_eq!(check.status, CheckStatus::Warn, "{table}: {check:?}");
+                assert!(
+                    check.message.contains(&format!("`{table}` is missing")),
+                    "{table}: {}",
+                    check.message
+                );
+                for secret in ["TESTVALUE", "secret-base-path", "hub.example", "https"] {
+                    assert!(!check.message.contains(secret), "{}", check.message);
+                }
+            }
+        }
+        // Never enabled: the outbox is not needed, and its absence is not
+        // this warning.
+        let never = hub_check(
+            |store| {
+                store
+                    .conn()
+                    .execute_batch("ALTER TABLE hub_sent RENAME TO hub_sent_away")
+                    .unwrap();
+            },
+            false,
+        );
+        assert!(!never.message.contains("is missing"), "{never:?}");
     }
 
     #[test]

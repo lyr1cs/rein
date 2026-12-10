@@ -18,8 +18,11 @@
 //! - [`with_full_sync`], always: it exists to run its body as one synced
 //!   write transaction.
 //!
-//! [`get`], [`set`], [`is_enabled`], [`raise_rev`] and [`raise_rev_at`]
-//! open none.
+//! [`get`], [`read`], [`set`], [`is_enabled`], [`raise_rev`] and
+//! [`raise_rev_at`] open none.
+//!
+//! A value that is not text reads as missing ([`get`]); the `rev` counter
+//! has its own test for what can be read ([`draw_rev_at`]).
 
 use crate::store::SqliteStore;
 use crate::types::error::{ReinError, ReinResult};
@@ -48,7 +51,8 @@ pub const RECONCILE_INTERVAL_SECS: i64 = 24 * 60 * 60;
 /// Whether a push at `now` has to reconcile the outbox first, given what is
 /// stored under [`KEY_LAST_RECONCILE_AT`]: nothing is stored, or the stored
 /// time is more than [`RECONCILE_INTERVAL_SECS`] back. A value that is not
-/// an RFC 3339 time says nothing and counts as missing, and so does a time
+/// an RFC 3339 time says nothing and counts as missing (one that is not
+/// text at all already reads as missing, [`get`]), and so does a time
 /// ahead of `now` (the clock was set back since): the reconciliation that
 /// follows stores a time that can be compared again.
 pub fn reconcile_due(stored: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -59,13 +63,33 @@ pub fn reconcile_due(stored: Option<&str>, now: chrono::DateTime<chrono::Utc>) -
     !(0..=RECONCILE_INTERVAL_SECS * 1000).contains(&age)
 }
 
-/// The value stored under `key`, or `None` when there is no such row.
+/// The value stored under `key`. `None` when there is no such row, and
+/// also when what is stored is not text (a BLOB, text that is not UTF-8):
+/// such a value says nothing and counts as missing, so that no key can make
+/// every later read fail. Whoever writes the key next stores text again.
+/// ([`read`] tells the two apart; the `rev` counter is not read through
+/// here, see [`draw_rev_at`].)
 pub fn get(conn: &Connection, key: &str) -> ReinResult<Option<String>> {
+    Ok(read(conn, key)?.flatten())
+}
+
+/// [`get`] with the difference kept: `None` when there is no row for
+/// `key`, `Some(None)` when there is one whose value is not text. The value
+/// is taken as SQLite hands it out (`Row::get_ref`), which no stored value
+/// can make fail.
+pub(crate) fn read(conn: &Connection, key: &str) -> ReinResult<Option<Option<String>>> {
     Ok(conn
         .query_row(
             "SELECT value FROM hub_state WHERE key = ?1",
             rusqlite::params![key],
-            |row| row.get(0),
+            |row| {
+                Ok(match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Text(bytes) => {
+                        std::str::from_utf8(bytes).ok().map(str::to_string)
+                    }
+                    _ => None,
+                })
+            },
         )
         .optional()?)
 }
@@ -1185,5 +1209,42 @@ mod tests {
             assert!(reconcile_due(Some(unreadable), now), "{unreadable:?}");
         }
         assert!(reconcile_due(Some(&ago(-1)), now), "ahead of the clock");
+    }
+
+    /// A stored value that is not text (a BLOB, text that is not UTF-8)
+    /// reads as missing: no key can make every later read fail. `read`
+    /// still tells the two apart.
+    #[test]
+    fn a_value_that_is_not_text_reads_as_missing() {
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        assert_eq!(read(conn, KEY_HUB_URL).unwrap(), None);
+        for damaged in ["x'ff00'", "x'68747470'", "CAST(x'ff' AS TEXT)"] {
+            for key in [
+                KEY_HUB_URL,
+                KEY_ALLOW_HTTP,
+                KEY_DB_PATH,
+                KEY_PUSH_AFTER_GC,
+                KEY_LAST_PUSH_AT,
+                KEY_LAST_PUSH_RESULT,
+                KEY_LAST_RECONCILE_AT,
+                KEY_ENABLED,
+                KEY_EVER_ENABLED,
+            ] {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO hub_state (key, value) VALUES (?1, {damaged})
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                    ),
+                    rusqlite::params![key],
+                )
+                .unwrap();
+                assert_eq!(get(conn, key).unwrap(), None, "{key} {damaged}");
+                assert_eq!(read(conn, key).unwrap(), Some(None), "{key} {damaged}");
+                set(conn, key, "1").unwrap();
+                assert_eq!(get(conn, key).unwrap().as_deref(), Some("1"));
+                assert_eq!(read(conn, key).unwrap(), Some(Some("1".to_string())));
+            }
+        }
     }
 }

@@ -149,11 +149,15 @@ pub(crate) fn enable_with(
     let flag = |on: bool| if on { "1" } else { "0" };
     let conn = store.conn();
     let (changed, reset) = outbox::in_transaction(conn, || {
-        let changed = match state::get(conn, state::KEY_HUB_URL)? {
-            Some(stored) if !stored.trim().is_empty() => {
+        let changed = match state::read(conn, state::KEY_HUB_URL)? {
+            Some(Some(stored)) if !stored.trim().is_empty() => {
                 // `allow_http` only widens the policy; here it normalizes.
                 client::endpoint(&stored, true).ok().as_ref() != Some(&endpoint)
             }
+            // A URL is recorded and cannot be read: like one that cannot
+            // be parsed, it is not the same as any URL, and the caller
+            // chooses.
+            Some(None) => true,
             _ => false,
         };
         if changed && !opts.moved && !opts.reset {
@@ -407,6 +411,36 @@ pub(crate) fn diagnose_with(
         }
     }
     Ok(HubDiagnosis { status, warnings })
+}
+
+/// The hub tables a database that enabled hub sync cannot do without and
+/// does not have: `hub_state`, `hub_outbox`, `hub_sent`, in that order.
+/// Empty when all three exist, and also when `hub_state` exists and says
+/// the hub was never enabled (the other two are not used then). Without
+/// `hub_state` nobody can say whether the hub was ever enabled, and the
+/// notes record nothing: it is reported whatever else is there.
+///
+/// Why it matters once the hub was enabled: a forget needs `hub_sent` and
+/// `hub_outbox` and fails as a whole without them
+/// ([`outbox::note_forgotten`]), and the other notes are dropped silently.
+pub fn missing_tables(store: &SqliteStore) -> ReinResult<Vec<&'static str>> {
+    let conn = store.conn();
+    let mut missing = Vec::new();
+    for table in ["hub_state", "hub_outbox", "hub_sent"] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            rusqlite::params![table],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            missing.push(table);
+        }
+    }
+    if missing.is_empty() || missing.contains(&"hub_state") {
+        return Ok(missing);
+    }
+    let ever_enabled = state::get(conn, state::KEY_EVER_ENABLED)?.as_deref() == Some("1");
+    Ok(if ever_enabled { missing } else { Vec::new() })
 }
 
 /// How long ago `at` (RFC 3339) was, in one unit: `45s`, `12m`, `3h`, `9d`.
@@ -1776,5 +1810,55 @@ mod tests {
         ] {
             assert!(!log.contains(secret), "{secret:?} in a log line: {log}");
         }
+    }
+
+    /// `hub_state` values that are not text do not fail `rein hub status`
+    /// or the doctor's reading, and `rein hub enable` writes over them. A
+    /// recorded hub URL that cannot be read is not taken for "none
+    /// recorded": the choice between `--moved` and `--reset` is asked for.
+    #[test]
+    fn settings_that_are_not_text_do_not_wedge_status_or_enable() {
+        let store = SqliteStore::in_memory().unwrap();
+        enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+        state::set(store.conn(), state::KEY_LAST_PUSH_AT, "t").unwrap();
+        state::set(store.conn(), state::KEY_LAST_PUSH_RESULT, "ok").unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_state SET value = x'ff00' WHERE key NOT IN ('enabled', 'ever_enabled', 'rev')",
+                [],
+            )
+            .unwrap();
+        let shown = status(&store, &with_token()).unwrap();
+        assert_eq!(
+            (
+                shown.hub_host,
+                shown.push_after_gc,
+                shown.last_push_at,
+                shown.last_push_result,
+                shown.last_reconcile_at
+            ),
+            (None, false, None, None, None)
+        );
+        let diagnosis = diagnose(&store, &with_token()).unwrap();
+        assert!(
+            diagnosis
+                .warnings
+                .iter()
+                .any(|w| w.contains("no usable hub URL")),
+            "{:?}",
+            diagnosis.warnings
+        );
+
+        let refused = enable(&store, &with_token(), &opts("https://hub.example"));
+        assert!(
+            matches!(&refused, Err(ReinError::Config(text)) if text == CHOOSE_MOVED_OR_RESET),
+            "{refused:?}"
+        );
+        enable(&store, &with_token(), &moved("https://hub.example")).unwrap();
+        let shown = status(&store, &with_token()).unwrap();
+        assert_eq!(shown.hub_host.as_deref(), Some("hub.example"));
+        assert!(shown.push_after_gc);
+        assert!(shown.last_reconcile_at.is_some());
     }
 }
