@@ -597,3 +597,208 @@ fn a_refusal_is_shown_as_it_is_and_any_other_failure_by_kind_only() {
     assert!(!shown.contains(path), "{shown}");
     assert!(shown.contains("hub upload forget failed with a local config error"));
 }
+
+// `rein hub server disable --purge`.
+
+use crate::hub::server::{disable, is_hub, DisableOutcome, HubPurge};
+use crate::types::traits::MemoryStore;
+
+fn counts(hub: &Hub) -> Vec<String> {
+    hub.rows(
+        "SELECT (SELECT COUNT(*) FROM hub_devices) || ' devices, '
+             || (SELECT COUNT(*) FROM hub_uploads) || ' uploads, '
+             || (SELECT COUNT(*) FROM hub_upload_contributors) || ' contributors, '
+             || (SELECT COUNT(*) FROM hub_groups) || ' groups, '
+             || (SELECT COUNT(*) FROM memories) || ' memories, '
+             || (SELECT COUNT(*) FROM memory_evidence) || ' evidence, '
+             || (SELECT COUNT(*) FROM memory_provenance) || ' provenance, '
+             || (SELECT COUNT(*) FROM memories_fts) || ' fts'",
+    )
+}
+
+fn two_devices_with_uploads() -> Hub {
+    let hub = hub();
+    let shared = "The deploy needs the VPN.";
+    hub.push(
+        &hub.laptop,
+        vec![
+            upsert("o1", 1, shared, "codex"),
+            upsert("o2", 1, "Releases are cut on Thursdays.", "codex"),
+            upsert("o3", 1, "A note that is withdrawn.", "codex"),
+        ],
+    );
+    hub.push(
+        &hub.laptop,
+        vec![PushItem::Withdraw {
+            origin_id: "o3".into(),
+            rev: 2,
+        }],
+    );
+    hub.push(&hub.desk, vec![upsert("x1", 1, shared, "claude-code")]);
+    assert_eq!(
+        counts(&hub),
+        [
+            "2 devices, 4 uploads, 3 contributors, 2 groups, 2 memories, 2 evidence, \
+          3 provenance, 2 fts"
+        ]
+    );
+    hub
+}
+
+#[test]
+fn disable_with_purge_is_refused_while_a_device_is_active() {
+    let hub = two_devices_with_uploads();
+    devices::revoke(&hub.store, "laptop").unwrap();
+    let before = hub.dump();
+    assert_eq!(
+        refusal(disable(&hub.store, true)),
+        crate::hub::server::DEVICES_ACTIVE
+    );
+    assert_eq!(hub.dump(), before);
+    assert!(is_hub(hub.store.conn()).unwrap());
+    assert!(crate::hub::server::SERVER_REFUSALS.contains(&crate::hub::server::DEVICES_ACTIVE));
+}
+
+#[test]
+fn disable_with_purge_removes_everything_the_hub_holds_and_the_role() {
+    let hub = two_devices_with_uploads();
+    devices::revoke(&hub.store, "laptop").unwrap();
+    devices::revoke(&hub.store, "desk").unwrap();
+    let audit_before = hub.rows("SELECT COUNT(*) FROM hub_audit");
+
+    let outcome = disable(&hub.store, true).unwrap();
+    assert_eq!(
+        outcome,
+        DisableOutcome {
+            purged: Some(HubPurge {
+                devices: 2,
+                uploads_held: 3,
+                removal_records: 1,
+                memories_removed: 2,
+                memories_left: 0,
+            })
+        }
+    );
+    assert_eq!(
+        counts(&hub),
+        [
+            "0 devices, 0 uploads, 0 contributors, 0 groups, 0 memories, 0 evidence, \
+          0 provenance, 0 fts"
+        ]
+    );
+    assert!(hub.rows("SELECT key FROM hub_state").is_empty());
+    assert!(!is_hub(hub.store.conn()).unwrap());
+    // The audit rows stay, with one `purge` row per device that had
+    // uploads; they hold ids and no text.
+    assert_eq!(
+        hub.rows("SELECT COUNT(*) FROM hub_audit"),
+        [(audit_before[0].parse::<i64>().unwrap() + 2).to_string()]
+    );
+    assert_eq!(
+        hub.rows(
+            "SELECT device_id, quote(origin_id), quote(rev) FROM hub_audit
+              WHERE action = 'purge' ORDER BY seq"
+        ),
+        {
+            let mut ids = [hub.laptop.clone(), hub.desk.clone()];
+            ids.sort();
+            ids.map(|id| format!("{id}|NULL|NULL"))
+        }
+    );
+    let text = outcome.render();
+    for expected in [
+        "Removed 2 devices, 3 uploads, 1 records of removed uploads and 2 derived memories",
+        "no longer a hub",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains("left in place"), "{text}");
+
+    // An ordinary database again: a memory can be stored.
+    hub.store
+        .store(crate::hub::tests::memory(
+            "deploys",
+            "Stored after the hub was disabled.",
+            crate::types::MemoryLayer::LTM,
+        ))
+        .unwrap();
+}
+
+/// A memory no group stands behind is nothing an upload derived: it is not
+/// removed, and the outcome says so.
+#[test]
+fn disable_with_purge_leaves_a_memory_no_group_stands_behind_and_counts_it() {
+    let hub = two_devices_with_uploads();
+    devices::revoke(&hub.store, "laptop").unwrap();
+    devices::revoke(&hub.store, "desk").unwrap();
+    hub.store
+        .conn()
+        .execute(
+            "INSERT INTO memories (id, layer, topic, summary, content, importance, source,
+                                   strength, decay_lambda, created_at, updated_at, last_accessed)
+             VALUES ('stray', 'LTM', 'notes', 's', 'A stray memory.', 'medium', 'manual', 1.0,
+                     0.0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00',
+                     '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+    let outcome = disable(&hub.store, true).unwrap();
+    let purged = outcome.purged.unwrap();
+    assert_eq!((purged.memories_removed, purged.memories_left), (2, 1));
+    assert_eq!(hub.memories(), ["A stray memory."]);
+    assert!(!is_hub(hub.store.conn()).unwrap());
+    assert!(outcome
+        .render()
+        .contains("1 memories that no upload stood behind were left in place"));
+}
+
+#[test]
+fn disable_with_purge_that_fails_changes_nothing() {
+    let hub = two_devices_with_uploads();
+    devices::revoke(&hub.store, "laptop").unwrap();
+    devices::revoke(&hub.store, "desk").unwrap();
+    let before = hub.dump();
+    hub.store
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER stuck BEFORE DELETE ON hub_devices
+             BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+        )
+        .unwrap();
+    let error = disable(&hub.store, true).unwrap_err();
+    assert!(matches!(error, ReinError::Database(_)), "{error:?}");
+    hub.store
+        .conn()
+        .execute_batch("DROP TRIGGER stuck")
+        .unwrap();
+    assert_eq!(hub.dump(), before);
+    assert!(is_hub(hub.store.conn()).unwrap());
+    hub.assert_verified();
+}
+
+#[test]
+fn disable_with_purge_works_on_a_hub_that_holds_nothing_and_on_no_hub_at_all() {
+    let hub = hub();
+    devices::revoke(&hub.store, "laptop").unwrap();
+    devices::revoke(&hub.store, "desk").unwrap();
+    let purged = disable(&hub.store, true).unwrap().purged.unwrap();
+    assert_eq!(
+        purged,
+        HubPurge {
+            devices: 2,
+            ..HubPurge::default()
+        }
+    );
+    assert!(!is_hub(hub.store.conn()).unwrap());
+    // Not a hub: nothing to remove, no error.
+    let again = disable(&hub.store, true).unwrap().purged.unwrap();
+    assert_eq!(again, HubPurge::default());
+    // A hub whose role was lost is purged by its rows.
+    let lost = two_devices_with_uploads();
+    crate::hub::state::remove(lost.store.conn(), crate::hub::state::KEY_ROLE).unwrap();
+    devices::revoke(&lost.store, "laptop").unwrap();
+    devices::revoke(&lost.store, "desk").unwrap();
+    assert!(is_hub(lost.store.conn()).unwrap());
+    disable(&lost.store, true).unwrap();
+    assert!(!is_hub(lost.store.conn()).unwrap());
+}

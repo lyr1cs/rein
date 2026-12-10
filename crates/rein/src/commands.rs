@@ -553,10 +553,11 @@ pub fn handle_hub_server_enable(
 }
 
 pub fn handle_hub_server_disable(store: &store::SqliteStore, purge: bool) -> anyhow::Result<()> {
-    if let Err(error) = rein::hub::server::disable(store, purge) {
-        anyhow::bail!(rein::hub::server::render_failure("server disable", &error));
-    }
-    print!("{}", rein::hub::server::DISABLED_TEXT);
+    let outcome = match rein::hub::server::disable(store, purge) {
+        Ok(outcome) => outcome,
+        Err(error) => anyhow::bail!(rein::hub::server::render_failure("server disable", &error)),
+    };
+    print!("{}", outcome.render());
     Ok(())
 }
 

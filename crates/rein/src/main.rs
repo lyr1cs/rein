@@ -395,9 +395,9 @@ enum HubDeviceAction {
 enum HubServerAction {
     /// Make this (new, empty) database a hub; refused where `rein hub enable` was used
     Enable,
-    /// Take the hub role off this database; refused while it holds devices or uploads
+    /// Take the hub role off this database; without --purge refused while it holds devices or uploads
     Disable {
-        /// Also remove what the hub holds (not available yet)
+        /// Also remove every device, upload and derived memory (all devices must be revoked)
         #[arg(long)]
         purge: bool,
     },

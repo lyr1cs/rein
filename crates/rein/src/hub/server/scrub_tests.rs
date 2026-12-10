@@ -441,6 +441,9 @@ enum Removal {
     /// Device A is revoked and purged (`rein hub device purge`). The
     /// uploads that stay are device B's.
     DevicePurge,
+    /// Both devices are revoked and the hub is disabled with `--purge`
+    /// (`rein hub server disable --purge`). Nothing stays.
+    HubPurge,
 }
 
 /// [`run_removal`] with the device's own forget at the end.
@@ -619,7 +622,20 @@ fn run_removal(history: History, with_vectors: bool, measures: bool, removal: Re
                 super::operate::purge_device(&hub.store(), &hub.config, "device-a").unwrap();
             assert_eq!(outcome.uploads_held + outcome.removal_records, 1);
         }
+        Removal::HubPurge => {
+            devices::revoke(&hub.store(), "device-a").unwrap();
+            devices::revoke(&hub.store(), "device-b").unwrap();
+            let purged = super::disable(&hub.store(), true).unwrap().purged.unwrap();
+            assert_eq!(purged.devices, 2);
+            assert_eq!(purged.memories_left, 0);
+            all_memory_ids.extend(kept.clone());
+        }
     }
+    let kept = if removal == Removal::HubPurge {
+        Vec::new()
+    } else {
+        kept
+    };
 
     let mut found = Found::new();
     sweep_files(hub.dir.path(), "file", &needles, &mut found);
@@ -630,7 +646,7 @@ fn run_removal(history: History, with_vectors: bool, measures: bool, removal: Re
     let (_, documents, deleted) = hub.tantivy().segment_stats().unwrap();
     assert_eq!(
         usize::try_from(documents - deleted).unwrap(),
-        BYSTANDERS,
+        kept.len(),
         "and so do their documents"
     );
     sweep_tables(conn, &needles, &mut found);
@@ -653,7 +669,7 @@ fn run_removal(history: History, with_vectors: bool, measures: bool, removal: Re
         )
         .optional()
         .unwrap();
-    if removal == Removal::DevicePurge {
+    if matches!(removal, Removal::DevicePurge | Removal::HubPurge) {
         assert_eq!(audit, [], "a purge is audited as a purge");
         let purges: i64 = conn
             .query_row(
@@ -749,18 +765,20 @@ fn a_forgotten_upload_is_scrubbed_from_the_database_the_indexes_and_the_files() 
     }
 }
 
-/// The operator's two removals scrub like a device's forget: after `rein
-/// hub upload forget` and after `rein hub device purge` nothing of the text
-/// is left in a table, an index or a file, with the same one stated limit
-/// (the vector's bytes in the HNSW file).
+/// The operator's removals scrub like a device's forget: after `rein hub
+/// upload forget`, after `rein hub device purge` and after `rein hub server
+/// disable --purge` nothing of the text is left in a table, an index or a
+/// file, with the same one stated limit (the vector's bytes in the HNSW
+/// file).
 #[test]
-fn an_operator_forget_and_a_device_purge_scrub_like_a_forget() {
+fn the_operators_removals_scrub_like_a_forget() {
     // Not every history for both: each run writes and sweeps a database.
     let cases = [
         (Removal::OperatorForget, History::Forget, true),
         (Removal::OperatorForget, History::WithdrawThenForget, false),
         (Removal::DevicePurge, History::EditThenForget, true),
         (Removal::DevicePurge, History::WithdrawThenForget, false),
+        (Removal::HubPurge, History::Forget, true),
     ];
     {
         for (removal, history, with_vectors) in cases {

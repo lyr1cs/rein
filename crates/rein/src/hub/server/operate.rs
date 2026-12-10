@@ -1,10 +1,12 @@
 //! What the operator of a hub does to its upload records from the command
-//! line: forget one upload of a device ([`forget_upload`]) and remove
-//! everything a revoked device uploaded ([`purge_device`]).
+//! line: forget one upload of a device ([`forget_upload`]), remove
+//! everything a revoked device uploaded ([`purge_device`]), and remove
+//! everything the hub holds (`purge_hub`, for `rein hub server disable
+//! --purge`).
 //!
-//! Both change the upload records and, in the same transaction, the
+//! All change the upload records and, in the same transaction, the
 //! memories derived from them, the way a device's push does
-//! ([`super::ingest`]); both then bring the side indexes up to date and run
+//! ([`super::ingest`]); all then bring the side indexes up to date and run
 //! the scrub measures of a forget (`ingest::scrub_after_forget`), since
 //! text was removed on request.
 
@@ -330,6 +332,73 @@ fn purge_batch(
         changed,
         last,
     })
+}
+
+/// `rein hub server disable --purge`: see [`super::disable`].
+pub(super) fn purge_hub(store: &SqliteStore) -> ReinResult<super::HubPurge> {
+    let conn = store.conn();
+    ingest::keep_no_deleted_text(conn);
+    let (purged, removed) = in_transaction(conn, || {
+        let mut purged = super::HubPurge::default();
+        let mut removed: Vec<String> = Vec::new();
+        if !super::is_hub(conn)? {
+            return Ok((purged, removed));
+        }
+        // A table that is missing holds nothing to remove.
+        let missing = super::missing_tables(conn)?;
+        let has = |table: &'static str| !missing.contains(&table);
+        if has("hub_devices") {
+            let active: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM hub_devices WHERE revoked_at IS NULL)",
+                [],
+                |row| row.get(0),
+            )?;
+            if active {
+                return Err(refuse(super::DEVICES_ACTIVE));
+            }
+        }
+        if has("hub_groups") {
+            removed = conn
+                .prepare("SELECT memory_id FROM hub_groups ORDER BY memory_id")?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            for memory_id in &removed {
+                if store.remove_derived_memory(memory_id)? {
+                    purged.memories_removed += 1;
+                }
+            }
+            conn.execute("DELETE FROM hub_groups", [])?;
+        }
+        if has("hub_uploads") {
+            if has("hub_audit") {
+                conn.execute(
+                    "INSERT INTO hub_audit (at, device_id, origin_id, action, rev)
+                     SELECT ?1, device_id, NULL, ?2, NULL
+                       FROM (SELECT DISTINCT device_id FROM hub_uploads ORDER BY device_id)",
+                    rusqlite::params![Utc::now().to_rfc3339(), AUDIT_PURGE],
+                )?;
+            }
+            purged.uploads_held =
+                conn.execute("DELETE FROM hub_uploads WHERE state = 'held'", [])?;
+            purged.removal_records = conn.execute("DELETE FROM hub_uploads", [])?;
+        }
+        if has("hub_upload_contributors") {
+            conn.execute("DELETE FROM hub_upload_contributors", [])?;
+        }
+        if has("hub_devices") {
+            purged.devices = conn.execute("DELETE FROM hub_devices", [])?;
+        }
+        crate::hub::state::remove(conn, crate::hub::state::KEY_ROLE)?;
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;
+        purged.memories_left = usize::try_from(left).unwrap_or(0);
+        Ok((purged, removed))
+    })?;
+    if !removed.is_empty() || purged.uploads_held + purged.removal_records > 0 {
+        let by_id: BTreeMap<String, bool> = removed.into_iter().map(|id| (id, true)).collect();
+        ingest::refresh_indexes(store, &by_id);
+        ingest::scrub_after_forget(store);
+    }
+    Ok(purged)
 }
 
 /// What `rein hub upload forget` prints.

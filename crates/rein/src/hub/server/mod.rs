@@ -14,8 +14,8 @@
 //! [`derive`] computes the one memory a group of identical uploads stands
 //! for, without touching the store. [`ingest`] applies what a device
 //! pushed: the upload records and, in the same transaction, the derived
-//! memories. [`operate`] is what the operator removes: one upload, or all
-//! of a revoked device.
+//! memories. [`operate`] is what the operator removes: one upload, all of
+//! a revoked device, or everything ([`disable`] with `purge`).
 //!
 //! On a hub every ordinary write of a memory refuses
 //! ([`refuse_memory_write`], asked by `SqliteStore::guard_memory_write`);
@@ -66,8 +66,9 @@ not recreate one: an empty table would say the devices uploaded nothing. Nothing
 Restore the database from a backup, or use a new one";
 const STILL_HOLDS_ROWS: &str = "this hub still holds devices, upload records or derived \
 groups, so the database stays a hub. Nothing was changed";
-const PURGE_NOT_AVAILABLE: &str =
-    "`rein hub server disable --purge` is not available yet. Nothing was changed";
+pub(crate) const DEVICES_ACTIVE: &str =
+    "this hub has devices that are not revoked. `--purge` removes what \
+every device uploaded: revoke each device first (`rein hub device revoke`). Nothing was changed";
 
 /// Every sentence a `rein hub server` command refuses with by its own
 /// decision. Each is fixed text that names no path, id or stored value;
@@ -79,7 +80,7 @@ pub const SERVER_REFUSALS: [&str; 7] = [
     QUEUE_UNREADABLE,
     TABLES_MISSING,
     STILL_HOLDS_ROWS,
-    PURGE_NOT_AVAILABLE,
+    DEVICES_ACTIVE,
 ];
 
 /// Whether this database is a hub, as every guard and both refusals decide
@@ -295,22 +296,79 @@ impl ServerEnableOutcome {
     }
 }
 
-/// What `rein hub server disable` prints.
+/// What `rein hub server disable` prints when nothing was purged.
 pub const DISABLED_TEXT: &str = "This database is no longer a hub.\n";
+
+/// What `rein hub server disable --purge` removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HubPurge {
+    pub devices: usize,
+    /// Upload records with text.
+    pub uploads_held: usize,
+    /// Records of withdrawn or forgotten uploads.
+    pub removal_records: usize,
+    /// Derived memories that were removed.
+    pub memories_removed: usize,
+    /// Memories no group stood behind (`rein hub server verify` reports
+    /// them): left in place, ordinary memories from now on.
+    pub memories_left: usize,
+}
+
+/// What [`disable`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DisableOutcome {
+    /// What was removed, for a disable with `purge`.
+    pub purged: Option<HubPurge>,
+}
+
+impl DisableOutcome {
+    /// What `rein hub server disable` prints.
+    pub fn render(&self) -> String {
+        let Some(purged) = self.purged else {
+            return DISABLED_TEXT.to_string();
+        };
+        let mut out = format!(
+            "Removed {} devices, {} uploads, {} records of removed uploads and {} derived \
+             memories. The audit rows were kept.\n",
+            purged.devices, purged.uploads_held, purged.removal_records, purged.memories_removed
+        );
+        if purged.memories_left > 0 {
+            out.push_str(&format!(
+                "{} memories that no upload stood behind were left in place; they are ordinary \
+                 memories now.\n",
+                purged.memories_left
+            ));
+        }
+        out.push_str(DISABLED_TEXT);
+        out
+    }
+}
 
 /// Takes the hub role off this database: removes `hub_state.role`,
 /// whatever it holds. On a database that is not a hub it does nothing.
 ///
-/// Refused while `hub_devices`, `hub_uploads` or `hub_groups` holds a row:
-/// those rows keep the database a hub for [`is_hub`], so a disable that
-/// left them would change nothing but the report. `purge` is meant to
-/// remove them; it is not implemented and always refuses, before anything
-/// is looked at.
-pub fn disable(store: &SqliteStore, purge: bool) -> ReinResult<()> {
-    if purge {
-        return Err(ReinError::Config(PURGE_NOT_AVAILABLE.into()));
-    }
+/// Without `purge` it is refused while `hub_devices`, `hub_uploads` or
+/// `hub_groups` holds a row: those rows keep the database a hub for
+/// [`is_hub`], so a disable that left them would change nothing but the
+/// report.
+///
+/// With `purge` those rows are removed first, in the same transaction as
+/// the role: every derived memory (the memory of each row of
+/// `hub_groups`), every upload record and contributor, every group and
+/// every device. `hub_audit` is kept, with one more `purge` row per device
+/// that had upload records; its rows name devices by id only from then on.
+/// A memory no group stands behind is not touched and is counted. It is
+/// refused while a device is not revoked, so that nothing is being
+/// received while everything is removed. Afterwards the side indexes are
+/// brought up to date and the scrub measures of a forget run
+/// (`ingest::scrub_after_forget`).
+pub fn disable(store: &SqliteStore, purge: bool) -> ReinResult<DisableOutcome> {
     let conn = store.conn();
+    if purge {
+        return operate::purge_hub(store).map(|purged| DisableOutcome {
+            purged: Some(purged),
+        });
+    }
     outbox::in_transaction(conn, || {
         let missing = missing_tables(conn)?;
         for table in HUB_ROW_TABLES {
@@ -318,7 +376,8 @@ pub fn disable(store: &SqliteStore, purge: bool) -> ReinResult<()> {
                 return Err(ReinError::Config(STILL_HOLDS_ROWS.into()));
             }
         }
-        state::remove(conn, state::KEY_ROLE)
+        state::remove(conn, state::KEY_ROLE)?;
+        Ok(DisableOutcome::default())
     })
 }
 
@@ -768,26 +827,6 @@ mod tests {
             assert_eq!(refusal(disable(&store, false)), STILL_HOLDS_ROWS, "{sql}");
             assert_eq!(hub_state_rows(&store), ["role='server'"]);
         }
-    }
-
-    #[test]
-    fn disable_with_purge_is_not_available_and_changes_nothing() {
-        let (config, _tmp) = isolated_config();
-        let store = store();
-        enable(&store, &config).unwrap();
-        store.conn().execute(ONE_TOMBSTONE, []).unwrap();
-        assert_eq!(refusal(disable(&store, true)), PURGE_NOT_AVAILABLE);
-        assert_eq!(hub_state_rows(&store), ["role='server'"]);
-        let uploads: i64 = store
-            .conn()
-            .query_row("SELECT COUNT(*) FROM hub_uploads", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(uploads, 1);
-        // Also where a plain disable would have succeeded.
-        let empty = self::store();
-        enable(&empty, &config).unwrap();
-        assert_eq!(refusal(disable(&empty, true)), PURGE_NOT_AVAILABLE);
-        assert!(is_hub(empty.conn()).unwrap());
     }
 
     #[test]
