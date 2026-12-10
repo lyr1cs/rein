@@ -309,29 +309,45 @@ pub fn push_now(
     )
 }
 
-/// Whether `rein hub push` exits with 0 for this result.
-pub fn push_succeeded(result: &str) -> bool {
-    matches!(result, "ok" | "busy" | "dry_run")
+/// Whether `rein hub push` exits with 0 for this report: the result is
+/// `busy` or `dry_run`, or it is `ok` and the push was not refused
+/// wholesale (nothing accepted while at least one item was rejected).
+/// `partial` and every result that stopped the push exit with 1.
+pub fn push_succeeded(report: &PushReport) -> bool {
+    let accepted = report.upserted + report.withdrawn + report.forgotten + report.unchanged;
+    match report.result {
+        "ok" => accepted > 0 || report.rejected == 0,
+        "busy" | "dry_run" => true,
+        _ => false,
+    }
 }
 
 /// What `rein hub push` prints.
 pub fn render_push(report: &PushReport) -> String {
     let mut out = format!("hub push: {}\n", report.result);
     let counts = if report.result == "dry_run" {
+        let unreadable = if report.errors > 0 {
+            format!("; entries that could not be read {}", report.errors)
+        } else {
+            String::new()
+        };
         format!(
-            "  would send: {} upserts, {} withdrawals, {} forgets; deferred {}; outbox {}\n",
+            "  would send: {} upserts, {} withdrawals, {} forgets; deferred {}; outbox \
+             {}{unreadable}\n",
             report.upserted, report.withdrawn, report.forgotten, report.deferred, report.remaining
         )
     } else {
         format!(
             "  upserted {}, withdrawn {}, forgotten {}, unchanged {}, rejected {}, stale {}, \
-             deferred {}, remaining {}\n",
+             unanswered {}, errors {}, deferred {}, remaining {}\n",
             report.upserted,
             report.withdrawn,
             report.forgotten,
             report.unchanged,
             report.rejected,
             report.stale,
+            report.unanswered,
+            report.errors,
             report.deferred,
             report.remaining
         )
@@ -343,7 +359,14 @@ pub fn render_push(report: &PushReport) -> String {
             "the hub token is missing or was refused; set it with `rein keys set REIN_HUB_TOKEN`"
         }
         "unreachable" => "the hub did not answer; what is pending stays pending",
-        "protocol" => "the hub's answer was not understood; is it a rein hub of this version?",
+        "protocol" => {
+            "the URL did not answer like a rein hub's push endpoint of this version; check the \
+             hub URL"
+        }
+        "partial" => {
+            "some entries could not be read locally and were skipped (see `errors`); the rest \
+             was sent"
+        }
         "config" => "the recorded hub URL is not usable; run `rein hub enable` again",
         "wrong_database" => {
             "this is not the database hub sync was enabled for; run `rein hub enable` again"
@@ -1065,10 +1088,26 @@ mod tests {
 
     // ── push ────────────────────────────────────────────────────────────
 
+    fn report_of(result: &'static str) -> PushReport {
+        PushReport {
+            upserted: 0,
+            withdrawn: 0,
+            forgotten: 0,
+            unchanged: 0,
+            rejected: 0,
+            stale: 0,
+            unanswered: 0,
+            errors: 0,
+            deferred: 0,
+            remaining: 0,
+            result,
+        }
+    }
+
     #[test]
-    fn only_ok_busy_and_dry_run_count_as_success() {
+    fn the_exit_code_is_zero_only_for_a_push_that_did_what_it_could() {
         for result in ["ok", "busy", "dry_run"] {
-            assert!(push_succeeded(result), "{result}");
+            assert!(push_succeeded(&report_of(result)), "{result}");
         }
         for result in [
             "unauthorized",
@@ -1078,10 +1117,45 @@ mod tests {
             "lock_error",
             "disabled",
             "wrong_database",
+            "partial",
             "error",
         ] {
-            assert!(!push_succeeded(result), "{result}");
+            assert!(!push_succeeded(&report_of(result)), "{result}");
         }
+        // Nothing accepted and something rejected is a failure; one
+        // accepted item of any kind makes the same report a success.
+        let all_rejected = PushReport {
+            rejected: 3,
+            ..report_of("ok")
+        };
+        assert!(!push_succeeded(&all_rejected));
+        for accepted in [
+            PushReport {
+                upserted: 1,
+                ..all_rejected.clone()
+            },
+            PushReport {
+                withdrawn: 1,
+                ..all_rejected.clone()
+            },
+            PushReport {
+                forgotten: 1,
+                ..all_rejected.clone()
+            },
+            PushReport {
+                unchanged: 1,
+                ..all_rejected.clone()
+            },
+        ] {
+            assert!(push_succeeded(&accepted));
+        }
+        let text = render_push(&PushReport {
+            unanswered: 2,
+            errors: 1,
+            ..report_of("partial")
+        });
+        assert!(text.contains("unanswered 2, errors 1"), "{text}");
+        assert!(text.lines().count() == 3, "a hint for `partial`: {text}");
     }
 
     #[test]
@@ -1092,7 +1166,7 @@ mod tests {
         assert_eq!(
             render_push(&off),
             "hub push: disabled\n  upserted 0, withdrawn 0, forgotten 0, unchanged 0, rejected 0, \
-             stale 0, deferred 0, remaining 0\n  hub sync is off; `rein hub enable --hub <url>` switches \
+             stale 0, unanswered 0, errors 0, deferred 0, remaining 0\n  hub sync is off; `rein hub enable --hub <url>` switches \
              it on\n"
         );
 

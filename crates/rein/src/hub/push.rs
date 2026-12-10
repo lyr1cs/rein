@@ -54,10 +54,21 @@ pub struct PushReport {
     pub unchanged: usize,
     pub rejected: usize,
     pub stale: usize,
+    /// Items that were sent and got no usable answer: left out of the
+    /// results, answered with a status their op cannot have, with
+    /// contradicting statuses or for another `rev`. They stay pending, at
+    /// the tail.
+    pub unanswered: usize,
+    /// Entries skipped because of a local error while they were resolved.
+    /// They stay pending, at the tail.
+    pub errors: usize,
     pub deferred: usize,
     pub remaining: usize,
-    /// `ok`, `unauthorized`, `unreachable`, `protocol`, `config`, `busy`,
-    /// `lock_error`, `disabled`, `wrong_database` or `dry_run`.
+    /// `ok`, `partial` (ran to its end, but `errors` entries were skipped),
+    /// `unauthorized`, `unreachable`, `protocol`, `config`, `busy`,
+    /// `lock_error`, `disabled`, `wrong_database` or `dry_run`. A push that
+    /// fails with a local error returns no report; `hub_state` then records
+    /// `error`.
     pub result: &'static str,
 }
 
@@ -70,6 +81,8 @@ impl PushReport {
             unchanged: 0,
             rejected: 0,
             stale: 0,
+            unanswered: 0,
+            errors: 0,
             deferred: 0,
             remaining: 0,
             result,
@@ -106,7 +119,13 @@ impl Default for Settings {
 ///
 /// A push that got as far as the URL check records its result and the time
 /// in `hub_state`, except for `busy`, `lock_error` and a dry run. An `Err`
-/// is a local database failure; what was settled before it stays settled.
+/// is a local database failure; what was settled before it stays settled,
+/// and `error` is recorded as the last result before it is returned (when
+/// this is the database hub sync is enabled for, and not for a dry run).
+///
+/// A local error while one entry is resolved does not end the push: the
+/// entry moves to the tail, `errors` counts it and the result is `partial`
+/// unless something else stopped the push.
 ///
 /// Sync on purpose. Inside a tokio runtime it must be a multi-thread one
 /// (`block_in_place`).
@@ -119,6 +138,25 @@ pub fn run_push(
 }
 
 pub(crate) fn run_push_with(
+    store: &SqliteStore,
+    config: &ReinConfig,
+    opts: PushOptions,
+    settings: Settings,
+) -> ReinResult<PushReport> {
+    let outcome = push_checked(store, config, opts, settings);
+    if outcome.is_err()
+        && !opts.dry_run
+        && state::is_enabled(store.conn())
+        && state::is_enabled_database(store).unwrap_or(false)
+    {
+        // Best effort: the failure that is being returned may well be one
+        // that keeps this from being written too.
+        let _ = record(store, "error");
+    }
+    outcome
+}
+
+fn push_checked(
     store: &SqliteStore,
     config: &ReinConfig,
     opts: PushOptions,
@@ -199,7 +237,9 @@ pub(crate) fn run_push_with(
     };
     pusher.run(page_size)?;
     let mut report = pusher.report;
-    report.result = pusher.stopped.unwrap_or("ok");
+    report.result = pusher
+        .stopped
+        .unwrap_or(if report.errors > 0 { "partial" } else { "ok" });
     report.remaining = outbox::pending_count(store)?;
     record(store, report.result)?;
     tracing::info!(
@@ -210,6 +250,8 @@ pub(crate) fn run_push_with(
         unchanged = report.unchanged,
         rejected = report.rejected,
         stale = report.stale,
+        unanswered = report.unanswered,
+        errors = report.errors,
         deferred = report.deferred,
         remaining = report.remaining,
         "hub push finished"
@@ -241,7 +283,8 @@ fn record(store: &SqliteStore, result: &str) -> ReinResult<()> {
 
 /// Walks the outbox the way a push does and counts what it would send.
 /// Reads only: no `rev` is drawn and no row is settled, not even one that
-/// resolves to nothing.
+/// resolves to nothing. An entry that cannot be resolved is counted in
+/// `errors`.
 fn dry_run(store: &SqliteStore, max_items: usize, page_size: usize) -> ReinResult<PushReport> {
     let mut report = PushReport::new("dry_run");
     let bound = outbox::max_seq(store)?;
@@ -255,12 +298,13 @@ fn dry_run(store: &SqliteStore, max_items: usize, page_size: usize) -> ReinResul
             if counted >= max_items {
                 break 'walk;
             }
-            match outbox::resolve(store, &p, false)? {
-                Resolution::Upsert { .. } => report.upserted += 1,
-                Resolution::Withdraw { .. } => report.withdrawn += 1,
-                Resolution::Forget { .. } => report.forgotten += 1,
-                Resolution::Defer => report.deferred += 1,
-                Resolution::Nothing => {}
+            match outbox::resolve(store, &p, false) {
+                Ok(Resolution::Upsert { .. }) => report.upserted += 1,
+                Ok(Resolution::Withdraw { .. }) => report.withdrawn += 1,
+                Ok(Resolution::Forget { .. }) => report.forgotten += 1,
+                Ok(Resolution::Defer) => report.deferred += 1,
+                Ok(Resolution::Nothing) => {}
+                Err(_) => report.errors += 1,
             }
             counted = report.upserted + report.withdrawn + report.forgotten;
             after = Some((p.seq, p.memory_id));
@@ -338,6 +382,12 @@ fn can_answer(resolution: &Resolution, status: PushStatus) -> bool {
     }
 }
 
+/// Statuses that say the URL is not a hub's push endpoint at all: a
+/// redirect (never followed), no such resource, or no POST there.
+fn names_no_endpoint(status: u16) -> bool {
+    matches!(status, 300..=399 | 404 | 405)
+}
+
 fn envelope_start() -> String {
     format!("{{\"protocol\":{HUB_PROTOCOL_VERSION},\"items\":[")
 }
@@ -393,9 +443,10 @@ impl Pusher<'_> {
                     break 'walk;
                 }
                 after = Some((p.seq, p.memory_id.clone()));
-                match outbox::resolve(self.store, &p, true)? {
-                    Resolution::Defer => deferred.push(p),
-                    resolution => self.take(p, resolution)?,
+                match outbox::resolve(self.store, &p, true) {
+                    Ok(Resolution::Defer) => deferred.push(p),
+                    Ok(resolution) => self.take(p, resolution)?,
+                    Err(_) => self.skip(&p)?,
                 }
             }
             if last_page {
@@ -424,14 +475,26 @@ impl Pusher<'_> {
             // At the item limit a row is only looked at, without a `rev`:
             // it is settled when it needs no send and left otherwise.
             let may_send = self.queued < self.max_items;
-            match outbox::resolve(self.store, &p, may_send)? {
-                Resolution::Defer => self.report.deferred += 1,
-                Resolution::Nothing => self.take(p, Resolution::Nothing)?,
-                resolution if may_send => self.take(p, resolution)?,
-                _ => {}
+            match outbox::resolve(self.store, &p, may_send) {
+                Ok(Resolution::Defer) => self.report.deferred += 1,
+                Ok(Resolution::Nothing) => self.take(p, Resolution::Nothing)?,
+                Ok(resolution) if may_send => self.take(p, resolution)?,
+                Ok(_) => {}
+                Err(_) => self.skip(&p)?,
             }
         }
         self.flush()
+    }
+
+    /// An entry that could not be resolved: one damaged row must not end
+    /// the push, nor stay at the head of the queue. If moving it fails too,
+    /// the database is at fault and that error ends the push. The error is
+    /// not logged: its text can quote what is stored.
+    fn skip(&mut self, pending: &Pending) -> ReinResult<()> {
+        outbox::reseq(self.store, pending)?;
+        self.report.errors += 1;
+        tracing::warn!("hub push skipped an entry it could not resolve");
+        Ok(())
     }
 
     /// Settles an entry that needs no send; queues any other.
@@ -491,16 +554,34 @@ impl Pusher<'_> {
         let all: Vec<&Queued> = batch.iter().collect();
         match self.send(&all) {
             Ok(answer) => self.apply(&all, &answer)?,
+            Err(PushError::Status(status)) if names_no_endpoint(status) => {
+                self.stop_not_an_endpoint(status);
+            }
             Err(PushError::Status(status)) if all.len() > 1 => {
                 tracing::warn!(
                     status,
                     items = all.len(),
                     "hub refused a push request; sending its items one by one"
                 );
-                for queued in &all {
+                for (n, queued) in all.iter().enumerate() {
                     let one = std::slice::from_ref(queued);
                     match self.send(one) {
                         Ok(answer) => self.apply(one, &answer)?,
+                        Err(PushError::Status(again)) if names_no_endpoint(again) => {
+                            self.stop_not_an_endpoint(again);
+                            break;
+                        }
+                        // The first item alone is refused exactly like the
+                        // whole request: the refusal is not about the
+                        // items. Stop here instead of going through all of
+                        // them. That one item goes to the tail, so that if
+                        // it is the cause after all, the next push gets
+                        // past it and finds it out item by item.
+                        Err(PushError::Status(again)) if n == 0 && again == status => {
+                            self.unanswered(queued)?;
+                            self.stop_not_an_endpoint(again);
+                            break;
+                        }
                         Err(PushError::Status(_)) => self.reject(queued)?,
                         Err(error) => {
                             self.stop(error);
@@ -515,6 +596,12 @@ impl Pusher<'_> {
         Ok(())
     }
 
+    /// The URL does not behave like a hub's push endpoint.
+    fn stop_not_an_endpoint(&mut self, status: u16) {
+        tracing::warn!(status, result = "protocol", "hub push stopped");
+        self.stopped = Some("protocol");
+    }
+
     fn stop(&mut self, error: PushError) {
         let result = result_of(error);
         tracing::warn!(result, "hub push stopped");
@@ -527,13 +614,22 @@ impl Pusher<'_> {
         Ok(())
     }
 
+    /// An item that went out and got no usable answer: it stays pending
+    /// (and `hub_sent` keeps saying the hub may hold it), at the tail, so
+    /// it cannot keep the head of the queue.
+    fn unanswered(&mut self, queued: &Queued) -> ReinResult<()> {
+        outbox::reseq(self.store, &queued.pending)?;
+        self.report.unanswered += 1;
+        Ok(())
+    }
+
     /// Records the hub's answer for each item of one request. An item the
-    /// answer does not name is left; so is one it names twice with different
-    /// statuses, and one answered with a status its op cannot have. Ids
-    /// that were not in the request are ignored, and so is an answer that
-    /// echoes a `rev` other than the one sent for its id in this request:
-    /// it answers some other item and takes no part in the "named twice"
-    /// rule.
+    /// answer does not name is unanswered ([`Pusher::unanswered`]); so is
+    /// one it names twice with different statuses, and one answered with a
+    /// status its op cannot have. Ids that were not in the request are
+    /// ignored, and so is an answer that echoes a `rev` other than the one
+    /// sent for its id in this request: it answers some other item and
+    /// takes no part in the "named twice" rule.
     ///
     /// `stale` is the exception to the echo rule and is not success. Its
     /// `rev` is the one the hub already has for the id, not an echo: the
@@ -569,13 +665,15 @@ impl Pusher<'_> {
             state::raise_rev(self.store.conn(), rev)?;
         }
         for queued in sent {
-            let Some(Some(status)) = statuses.get(queued.pending.memory_id.as_str()).copied()
-            else {
+            let status = statuses
+                .get(queued.pending.memory_id.as_str())
+                .copied()
+                .flatten()
+                .filter(|status| can_answer(&queued.resolution, *status));
+            let Some(status) = status else {
+                self.unanswered(queued)?;
                 continue;
             };
-            if !can_answer(&queued.resolution, status) {
-                continue;
-            }
             if status == PushStatus::Rejected {
                 self.reject(queued)?;
                 continue;
@@ -1080,16 +1178,24 @@ mod tests {
 
     #[test]
     fn a_refused_single_item_request_counts_as_rejected() {
-        let stub = StubServer::start_with(|_| (400, String::new()));
-        let store = hub_store(&stub.url);
-        let id = ltm(&store, "only one");
-        let seq_before = seq_of(&store, &id).unwrap();
-        let report = push(&store);
-        assert_eq!(report.result, "ok");
-        assert_eq!((report.rejected, report.remaining), (1, 1));
-        assert_eq!(stub.requests().len(), 1);
-        assert!(seq_of(&store, &id).unwrap() > seq_before);
-        assert!(maybe(&store, &id));
+        // Statuses that say something about the item. 3xx, 404 and 405 say
+        // the URL is no push endpoint and stop the push instead
+        // (`a_status_that_names_no_push_endpoint_stops_the_push_as_protocol`).
+        for status in [400, 413, 422] {
+            let stub = StubServer::start_with(move |_| (status, String::new()));
+            let store = hub_store(&stub.url);
+            let id = ltm(&store, "only one");
+            let seq_before = seq_of(&store, &id).unwrap();
+            let report = push(&store);
+            assert_eq!(report.result, "ok", "HTTP {status}");
+            assert_eq!((report.rejected, report.remaining), (1, 1));
+            assert_eq!(stub.requests().len(), 1);
+            assert!(seq_of(&store, &id).unwrap() > seq_before);
+            assert!(maybe(&store, &id));
+            // Nothing accepted and something rejected: not a success for
+            // the command line, although the push ran to its end.
+            assert!(!crate::hub::admin::push_succeeded(&report), "HTTP {status}");
+        }
     }
 
     #[test]
@@ -1130,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn an_item_missing_from_the_answer_stays_as_it_was() {
+    fn an_item_missing_from_the_answer_stays_pending_at_the_tail() {
         let skip = Arc::new(Mutex::new(String::new()));
         let skip_in_stub = Arc::clone(&skip);
         let stub = StubServer::start_with(move |req| {
@@ -1151,13 +1257,13 @@ mod tests {
             (report.upserted, report.rejected, report.remaining),
             (1, 0, 1)
         );
+        assert_eq!(report.unanswered, 1);
         assert_eq!(stub.requests().len(), 1, "not sent again in the same push");
         assert!(held(&store, &a));
         assert!(maybe(&store, &b));
-        assert_eq!(
-            seq_of(&store, &b),
-            Some(seq_before),
-            "left exactly as it was"
+        assert!(
+            seq_of(&store, &b).unwrap() > seq_before,
+            "still pending, moved to the tail"
         );
 
         // The next push offers it again, with a new rev.
@@ -1170,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn contradicting_answers_for_one_item_and_answers_for_unknown_ids_change_nothing() {
+    fn contradicting_answers_for_one_item_and_answers_for_unknown_ids_settle_nothing() {
         let stub = StubServer::start_with(|req| {
             let id = items(req)[0]["origin_id"].clone();
             let body = json!({"protocol": 1, "results": [
@@ -1189,7 +1295,8 @@ mod tests {
             (report.upserted, report.rejected, report.remaining),
             (0, 0, 1)
         );
-        assert_eq!(seq_of(&store, &id), Some(seq_before));
+        assert_eq!(report.unanswered, 1);
+        assert!(seq_of(&store, &id).unwrap() > seq_before);
         assert!(maybe(&store, &id));
     }
 
@@ -1213,7 +1320,9 @@ mod tests {
         })
     }
 
-    fn assert_left_as_it_was(store: &SqliteStore, id: &str, seq_before: i64, report: &PushReport) {
+    /// Not settled, not rejected: counted as unanswered and moved to the
+    /// tail.
+    fn assert_left_unanswered(store: &SqliteStore, id: &str, seq_before: i64, report: &PushReport) {
         assert_eq!(report.result, "ok");
         assert_eq!(
             (
@@ -1225,10 +1334,10 @@ mod tests {
             ),
             (0, 0, 0, 0, 0)
         );
-        assert_eq!(
-            seq_of(store, id),
-            Some(seq_before),
-            "not settled, not moved"
+        assert!(report.unanswered > 0);
+        assert!(
+            seq_of(store, id).unwrap() > seq_before,
+            "not settled; moved to the tail"
         );
     }
 
@@ -1243,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_for_another_rev_is_ignored() {
+    fn an_answer_for_another_rev_leaves_the_item_unanswered() {
         // `stale` is not in this list: its `rev` is the hub's own.
         for status in ["stored", "unchanged", "rejected"] {
             let stub = echoing_stub(status, 1);
@@ -1251,7 +1360,7 @@ mod tests {
             let id = ltm(&store, "answered for another rev");
             let seq_before = seq_of(&store, &id).unwrap();
             let report = push(&store);
-            assert_left_as_it_was(&store, &id, seq_before, &report);
+            assert_left_unanswered(&store, &id, seq_before, &report);
             assert_eq!(report.remaining, 1, "{status}");
             assert!(maybe(&store, &id), "{status}");
             assert_eq!(stub.requests().len(), 1, "{status}: not sent again");
@@ -1277,18 +1386,18 @@ mod tests {
     }
 
     #[test]
-    fn a_status_that_cannot_answer_an_upsert_is_ignored() {
+    fn a_status_that_cannot_answer_an_upsert_leaves_it_unanswered() {
         let stub = StubServer::start_with(|req| answer(req, |_| Some("removed")));
         let store = hub_store(&stub.url);
         let id = ltm(&store, "an upsert answered with removed");
         let seq_before = seq_of(&store, &id).unwrap();
         let report = push(&store);
-        assert_left_as_it_was(&store, &id, seq_before, &report);
+        assert_left_unanswered(&store, &id, seq_before, &report);
         assert!(maybe(&store, &id));
     }
 
     #[test]
-    fn a_status_that_cannot_answer_a_withdraw_or_a_forget_is_ignored() {
+    fn a_status_that_cannot_answer_a_withdraw_or_a_forget_leaves_it_unanswered() {
         for status in ["stored", "unchanged"] {
             let wrong = Arc::new(Mutex::new(false));
             let wrong_in_stub = Arc::clone(&wrong);
@@ -1313,8 +1422,8 @@ mod tests {
 
             *wrong.lock().unwrap() = true;
             let report = push(&store);
-            assert_left_as_it_was(&store, &deleted, seqs[0], &report);
-            assert_left_as_it_was(&store, &forgotten, seqs[1], &report);
+            assert_left_unanswered(&store, &deleted, seqs[0], &report);
+            assert_left_unanswered(&store, &forgotten, seqs[1], &report);
             assert_eq!(report.remaining, 2, "{status}");
             assert_eq!(
                 [sent(&store, &deleted), sent(&store, &forgotten)],
@@ -2287,6 +2396,213 @@ mod tests {
         assert!(held(&store, &upserted) && held(&store, &later));
         assert_eq!(sent(&store, forgotten), None);
         assert!(outbox_ids(&store).is_empty());
+    }
+
+    // ── a wrong endpoint, unanswered rows, local errors ─────────────────
+
+    #[test]
+    fn a_status_that_names_no_push_endpoint_stops_the_push_as_protocol() {
+        for status in [301, 307, 404, 405] {
+            for count in [1usize, 3] {
+                let stub = StubServer::start_with(move |_| (status, String::new()));
+                let store = hub_store(&stub.url);
+                let ids: Vec<String> = (0..count)
+                    .map(|n| ltm(&store, &format!("memory {n}")))
+                    .collect();
+                let seqs: Vec<i64> = ids.iter().map(|id| seq_of(&store, id).unwrap()).collect();
+                let report = push(&store);
+                assert_eq!(report.result, "protocol", "HTTP {status}, {count} items");
+                assert_eq!(
+                    (report.rejected, report.unanswered, report.upserted),
+                    (0, 0, 0),
+                    "HTTP {status}"
+                );
+                assert_eq!(stub.requests().len(), 1, "HTTP {status}: nothing resent");
+                let after: Vec<i64> = ids.iter().map(|id| seq_of(&store, id).unwrap()).collect();
+                assert_eq!(after, seqs, "HTTP {status}: no row moved");
+                assert_eq!(last_result(&store).as_deref(), Some("protocol"));
+                assert!(!crate::hub::admin::push_succeeded(&report));
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_refusal_for_the_first_item_alone_stops_the_push_as_protocol() {
+        let bad = Arc::new(Mutex::new(None::<String>));
+        let bad_in_stub = Arc::clone(&bad);
+        let stub = StubServer::start_with(move |req| {
+            let sent = items(req);
+            match bad_in_stub.lock().unwrap().as_deref() {
+                // Everything is refused: this is not about the items.
+                None => (400, String::new()),
+                Some(bad) if sent.iter().any(|i| i["origin_id"] == bad) => (400, String::new()),
+                Some(_) => accept(req),
+            }
+        });
+        let store = hub_store(&stub.url);
+        let a = ltm(&store, "first");
+        let b = ltm(&store, "second");
+        let c = ltm(&store, "third");
+
+        let report = push(&store);
+        assert_eq!(report.result, "protocol");
+        assert_eq!((report.rejected, report.upserted), (0, 0));
+        assert_eq!(report.unanswered, 1, "the item that was sent alone");
+        assert_eq!(
+            stub.requests().len(),
+            2,
+            "the batch and its first item; not every item"
+        );
+        // The item sent alone went to the tail: were it the one bad item,
+        // the next push would get past it.
+        assert_eq!(outbox_ids(&store), [b.clone(), c.clone(), a.clone()]);
+        assert_eq!(last_result(&store).as_deref(), Some("protocol"));
+
+        *bad.lock().unwrap() = Some(a.clone());
+        let report = push(&store);
+        assert_eq!(report.result, "ok");
+        assert_eq!((report.upserted, report.rejected), (2, 1));
+        assert!(held(&store, &b) && held(&store, &c));
+        assert_eq!(outbox_ids(&store), [a]);
+    }
+
+    #[test]
+    fn an_unanswered_row_moves_to_the_tail_and_does_not_block_the_queue() {
+        let skip = Arc::new(Mutex::new(String::new()));
+        let skip_in_stub = Arc::clone(&skip);
+        let stub = StubServer::start_with(move |req| {
+            let skip = skip_in_stub.lock().unwrap().clone();
+            answer(req, |item| {
+                (item["origin_id"] != skip.as_str()).then_some("stored")
+            })
+        });
+        let store = hub_store(&stub.url);
+        let never_answered = ltm(&store, "the hub never answers this one");
+        let second = ltm(&store, "second");
+        let third = ltm(&store, "third");
+        *skip.lock().unwrap() = never_answered.clone();
+
+        // One item per push: the unanswered head must not be all a push
+        // ever sends.
+        let first = push_limited(&store, 1);
+        assert_eq!(
+            (first.result, first.upserted, first.unanswered),
+            ("ok", 0, 1)
+        );
+        assert_eq!(
+            outbox_ids(&store),
+            [second.clone(), third.clone(), never_answered.clone()]
+        );
+        assert_eq!(push_limited(&store, 1).upserted, 1);
+        assert_eq!(push_limited(&store, 1).upserted, 1);
+        assert!(held(&store, &second) && held(&store, &third));
+        assert_eq!(outbox_ids(&store), [never_answered.clone()]);
+        assert!(maybe(&store, &never_answered));
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_resolved_is_skipped_and_the_push_is_partial() {
+        for unreadable in ["'not json'", "'{\"a\":1}'", "'[1,2]'", "X'00FF'"] {
+            let stub = accepting_stub();
+            let store = hub_store(&stub.url);
+            let broken = ltm(&store, "its entry is damaged");
+            let fine = ltm(&store, "fine");
+            store
+                .conn()
+                .execute(
+                    &format!(
+                        "UPDATE hub_outbox SET supersedes = {unreadable} WHERE memory_id = ?1"
+                    ),
+                    rusqlite::params![broken],
+                )
+                .unwrap();
+            let seq_before = seq_of(&store, &broken).unwrap();
+
+            let dry = PushOptions {
+                dry_run: true,
+                max_items: None,
+            };
+            let report = run_push_with(&store, &config(), dry, settings()).unwrap();
+            assert_eq!(
+                (report.result, report.upserted, report.errors),
+                ("dry_run", 1, 1),
+                "{unreadable}"
+            );
+            assert_eq!(
+                seq_of(&store, &broken),
+                Some(seq_before),
+                "a dry run moves nothing"
+            );
+
+            let report = push(&store);
+            assert_eq!(report.result, "partial", "{unreadable}");
+            assert_eq!(
+                (report.upserted, report.errors, report.remaining),
+                (1, 1, 1),
+                "{unreadable}"
+            );
+            assert!(held(&store, &fine), "{unreadable}: the others went out");
+            assert_eq!(sent(&store, &broken), None);
+            assert!(
+                seq_of(&store, &broken).unwrap() > seq_before,
+                "moved to the tail"
+            );
+            assert_eq!(last_result(&store).as_deref(), Some("partial"));
+            assert!(!crate::hub::admin::push_succeeded(&report));
+
+            // A removal does not read the list: it is sent all the same.
+            store.delete(&broken).unwrap();
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO hub_sent (memory_id, content_hash, sent_at) VALUES (?1, 'h', 't')",
+                    rusqlite::params![broken],
+                )
+                .unwrap();
+            let report = push(&store);
+            assert_eq!(
+                (report.result, report.withdrawn, report.errors),
+                ("ok", 1, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn a_push_that_fails_locally_records_error_before_it_returns() {
+        let stub = accepting_stub();
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir, &stub.url);
+        ltm(&store, "pending");
+        assert_eq!(push(&store).result, "ok");
+        store.conn().execute_batch("DROP TABLE hub_outbox").unwrap();
+        let failed = run_push_with(&store, &config(), PushOptions::default(), settings());
+        assert!(failed.is_err());
+        assert_eq!(last_result(&store).as_deref(), Some("error"));
+
+        // Not into a database hub sync was not enabled for.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = file_store(&other_dir, &stub.url);
+        state::set(other.conn(), state::KEY_DB_PATH, "/somewhere/else.db").unwrap();
+        other.conn().execute_batch("DROP TABLE hub_outbox").unwrap();
+        assert!(run_push_with(&other, &config(), PushOptions::default(), settings()).is_err());
+        assert_eq!(last_result(&other), None);
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_a_header_value_is_unauthorized() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        ltm(&store, "pending");
+        for token in ["line\nbreak", "bell\u{7}inside", "nul\u{0}inside"] {
+            let mut config = ReinConfig::default();
+            config
+                .secrets
+                .insert(HUB_TOKEN_SECRET.to_string(), token.to_string());
+            let report =
+                run_push_with(&store, &config, PushOptions::default(), settings()).unwrap();
+            assert_eq!(report.result, "unauthorized", "{token:?}");
+        }
+        assert!(stub.requests().is_empty());
     }
 
     // ── logs ────────────────────────────────────────────────────────────

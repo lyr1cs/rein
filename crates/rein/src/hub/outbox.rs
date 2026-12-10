@@ -30,6 +30,10 @@ pub struct Pending {
     pub seq: i64,
     pub forgotten: bool,
     pub supersedes: Vec<String>,
+    /// The stored `supersedes` is not a JSON array of strings. `supersedes`
+    /// is empty then, and [`resolve`] refuses to build an upsert from it:
+    /// an upsert that silently replaced nothing could leave ids at the hub.
+    pub supersedes_unreadable: bool,
 }
 
 /// What a push does for one pending entry.
@@ -352,11 +356,18 @@ pub fn pending(store: &SqliteStore, limit: usize) -> ReinResult<Vec<Pending>> {
 }
 
 fn read_pending(row: &rusqlite::Row<'_>) -> rusqlite::Result<Pending> {
+    // Read as whatever is stored: one damaged value must not make the
+    // whole page unreadable.
+    let listed = match row.get::<_, rusqlite::types::Value>(3)? {
+        rusqlite::types::Value::Text(json) => serde_json::from_str::<Vec<String>>(&json).ok(),
+        _ => None,
+    };
     Ok(Pending {
         memory_id: row.get(0)?,
         seq: row.get(1)?,
         forgotten: row.get::<_, i64>(2)? != 0,
-        supersedes: parse_ids(&row.get::<_, String>(3)?),
+        supersedes_unreadable: listed.is_none(),
+        supersedes: listed.unwrap_or_default(),
     })
 }
 
@@ -554,6 +565,13 @@ pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<R
             Resolution::Nothing
         });
     }
+    // From here on the entry's list decides what is sent. (A removal,
+    // above, does not read it.)
+    if p.supersedes_unreadable {
+        return Err(crate::types::error::ReinError::Config(
+            "a hub outbox entry has an unreadable supersedes list".into(),
+        ));
+    }
     let eligible = row.layer == "LTM" || sent.is_held() || !p.supersedes.is_empty();
     if !eligible {
         return Ok(Resolution::Nothing);
@@ -737,8 +755,9 @@ pub fn settle(
     })
 }
 
-/// Moves a rejected entry to the tail: a fresh `seq`, if it still has the
-/// one that was read.
+/// Moves an entry that could not be settled (rejected, stale, unanswered,
+/// or not resolvable) to the tail: a fresh `seq`, if it still has the one
+/// that was read.
 pub fn reseq(store: &SqliteStore, p: &Pending) -> ReinResult<()> {
     store.conn().execute(
         "UPDATE hub_outbox

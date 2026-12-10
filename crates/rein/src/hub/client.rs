@@ -23,9 +23,10 @@ pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Why a push request did not produce an answer to act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushError {
-    /// The hub URL or the token cannot be used; no request was made.
+    /// The hub URL cannot be used; no request was made.
     Config,
-    /// The hub refused the token (HTTP 401 or 403), or there is none.
+    /// The hub refused the token (HTTP 401 or 403), or there is none, or
+    /// it cannot be sent as a header value.
     Unauthorized,
     /// No usable answer: transport failure, timeout, HTTP 408, 429 or 5xx.
     Unreachable,
@@ -99,7 +100,8 @@ pub struct HubClient {
 impl HubClient {
     /// A client for `hub_url` with the default timeouts (connect 5 s, total
     /// 30 s). Fails with `Config` when the URL policy refuses the URL, with
-    /// `Unauthorized` when the token is empty.
+    /// `Unauthorized` when the token is empty or cannot be sent as a header
+    /// value.
     pub fn new(hub_url: &str, token: &str, allow_http: bool) -> Result<Self, PushError> {
         Self::with_transport(hub_url, token, allow_http, Transport::default())
     }
@@ -115,8 +117,10 @@ impl HubClient {
         if token.is_empty() {
             return Err(PushError::Unauthorized);
         }
-        let mut authorization =
-            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| PushError::Config)?;
+        // A token with a control character cannot be a header value: that
+        // is the token's fault, not the URL's.
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| PushError::Unauthorized)?;
         authorization.set_sensitive(true);
         // A redirect is never followed: it would carry the body to an
         // address the URL policy has not seen.
@@ -306,10 +310,13 @@ mod tests {
             HubClient::new("https://hub.example", "  ", false),
             Err(PushError::Unauthorized)
         ));
-        assert!(matches!(
-            HubClient::new("https://hub.example", "line\nbreak", false),
-            Err(PushError::Config)
-        ));
+        // A token that cannot be sent is a token problem, not a URL one.
+        for unusable in ["line\nbreak", "bell\u{7}", "nul\u{0}"] {
+            assert!(matches!(
+                HubClient::new("https://hub.example", unusable, false),
+                Err(PushError::Unauthorized)
+            ));
+        }
     }
 
     #[test]
