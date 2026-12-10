@@ -1801,6 +1801,50 @@ fn s14c_a_device_has_one_push_in_flight_and_a_second_is_told_to_try_later() {
     assert_eq!(post(&a.token, "second").0, 200, "and is taken afterwards");
 }
 
+/// While as many pushes are being applied on the hub's database as it
+/// takes at a time, the push of a further device is answered 503 and
+/// applied not at all; once one of them has ended it is taken.
+#[test]
+fn s14d_a_push_beyond_what_the_database_takes_at_a_time_is_told_to_try_later() {
+    let hub = HubServer::start(AuthPolicy::BearerRequired);
+    let a = hub.add_device("device-a");
+    let post = || {
+        let authorization = format!("Bearer {}", a.token);
+        raw_post(
+            &hub,
+            "/api/sync/push",
+            &[
+                ("x-rein-action", "1"),
+                ("authorization", authorization.as_str()),
+            ],
+            r#"{"protocol":1,"items":[{"op":"withdraw","origin_id":"one","rev":1}]}"#,
+        )
+    };
+    let most = crate::mcp::rest::most_pushes_in_flight();
+    let path = hub.config.resolve_db_path();
+    // The pushes of other devices that are in flight: every slot the
+    // database has.
+    let mut others: Vec<_> = (0..most)
+        .map(|n| {
+            crate::mcp::rest::take_push_slot(&path, &format!("another-device-{n}"), most)
+                .expect("a free slot")
+        })
+        .collect();
+    let (status, body) = post();
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body.contains("cannot receive a push now"),
+        "the one 503 of the push: {body}"
+    );
+    assert!(
+        hub.rows("SELECT origin_id FROM hub_uploads", &[])
+            .is_empty(),
+        "the refused push was not applied"
+    );
+    others.pop();
+    assert_eq!(post().0, 200, "one ended: the push is taken");
+}
+
 /// A push without a device's token gets the one JSON 401 of the push
 /// from the server itself, whatever the policy and the peer: not the plain
 /// text 401 of a policy, and not the 403 `public` has for a remote

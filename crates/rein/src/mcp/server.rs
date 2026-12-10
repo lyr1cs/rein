@@ -3669,45 +3669,91 @@ rein_update: props[content,id,importance] req[content,id]";
         assert!(closed, "the connection stayed open");
     }
 
-    /// An HTTP/2 client that is there keeps its connection: a response
-    /// that takes longer than the ping interval and the wait for its
-    /// answer together arrives.
+    /// An HTTP/2 client that is there keeps its connection through a
+    /// ping: a response that takes longer than the ping interval and the
+    /// wait for the ping's answer together arrives, because the client
+    /// answered the ping meanwhile. A client that sends the same request
+    /// to the same server and answers no ping never sees that response:
+    /// its connection is closed first, which is what makes the first half
+    /// say something.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_http2_client_that_answers_keeps_a_slow_response() {
+        // A ping goes out after this long without a frame from the client.
+        const PING_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
+        // How long its answer may take. Seconds, so that a busy machine
+        // has time to answer one.
+        const PING_ANSWER: std::time::Duration = std::time::Duration::from_secs(4);
+        // The response comes after the connection of a client that
+        // answered no ping has been closed.
+        let late = PING_AFTER + PING_ANSWER + std::time::Duration::from_secs(1);
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let service =
-                hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                        http_body_util::Full::new(bytes::Bytes::from_static(b"late")),
-                    ))
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |_req: hyper::Request<hyper::body::Incoming>| async move {
+                            tokio::time::sleep(late).await;
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                http_body_util::Full::new(bytes::Bytes::from_static(b"late")),
+                            ))
+                        },
+                    );
+                    let _ = serve_http_connection(
+                        stream,
+                        service,
+                        HttpTimeouts {
+                            first_request: PING_ANSWER,
+                            header_read: PING_AFTER,
+                        },
+                    )
+                    .await;
                 });
-            let _ = serve_http_connection(
-                stream,
-                service,
-                HttpTimeouts {
-                    // Long, so that a busy machine has time to answer a ping.
-                    first_request: std::time::Duration::from_secs(10),
-                    header_read: std::time::Duration::from_millis(300),
-                },
-            )
-            .await;
+            }
         });
-        let client = reqwest::Client::builder()
-            .http2_prior_knowledge()
-            .no_proxy()
-            .build()
-            .unwrap();
-        let answer = client
-            .get(format!("http://{address}/"))
-            .send()
-            .await
-            .expect("the response arrives");
-        assert_eq!(answer.version(), reqwest::Version::HTTP_2);
-        assert_eq!(answer.text().await.unwrap(), "late");
+        let answering = async {
+            let client = reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .no_proxy()
+                .build()
+                .unwrap();
+            let answer = client
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .expect("the response arrives");
+            assert_eq!(answer.version(), reqwest::Version::HTTP_2);
+            assert_eq!(answer.text().await.unwrap(), "late");
+        };
+        let silent = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut first = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            // An empty SETTINGS frame, then HEADERS on stream 1 (end of
+            // headers and of the stream): `:method GET`, `:scheme http`,
+            // `:path /` from the static table.
+            first.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+            first.extend_from_slice(&[0, 0, 3, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84]);
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(&first).await.unwrap();
+            let mut read = Vec::new();
+            let closed = tokio::time::timeout(late * 3, stream.read_to_end(&mut read))
+                .await
+                .is_ok();
+            assert!(
+                closed,
+                "the connection of a client that answers no ping stayed open"
+            );
+            assert!(
+                !String::from_utf8_lossy(&read).contains("late"),
+                "a client that answered no ping got the response: the response is not \
+                 slower than a ping and the wait for its answer"
+            );
+        };
+        tokio::join!(answering, silent);
     }
 
     #[test]

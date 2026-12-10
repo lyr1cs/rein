@@ -818,10 +818,17 @@ pub(crate) fn push_unavailable() -> BoxedResponse {
 /// as long as its items take; and two at least, so that on a machine with
 /// one core two devices that push at the same moment are both served.
 pub(crate) fn most_pushes_in_flight() -> usize {
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .max(2)
+    most_pushes_for(
+        std::thread::available_parallelism()
+            .ok()
+            .map(std::num::NonZeroUsize::get),
+    )
+}
+
+/// [`most_pushes_in_flight`] for a machine with this available
+/// parallelism (`None` when the system does not say).
+fn most_pushes_for(parallelism: Option<usize>) -> usize {
+    parallelism.unwrap_or(1).max(2)
 }
 
 /// The pushes being applied now, as `(database, device)`.
@@ -831,7 +838,7 @@ static PUSHES_IN_FLIGHT: std::sync::Mutex<
 
 /// The right to apply one push: held while its items are applied, given
 /// back when it is dropped.
-struct PushSlot(Option<(std::path::PathBuf, String)>);
+pub(crate) struct PushSlot(Option<(std::path::PathBuf, String)>);
 
 impl Drop for PushSlot {
     fn drop(&mut self) {
@@ -850,7 +857,11 @@ impl Drop for PushSlot {
 /// 503 without being applied, which a device takes as "try later". A
 /// device pushes one request at a time, so its own pushes never meet the
 /// first rule.
-fn take_push_slot(path: &std::path::Path, device_id: &str, most: usize) -> Option<PushSlot> {
+pub(crate) fn take_push_slot(
+    path: &std::path::Path,
+    device_id: &str,
+    most: usize,
+) -> Option<PushSlot> {
     let mut in_flight = PUSHES_IN_FLIGHT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2270,7 +2281,12 @@ mod tests {
         let third = take_push_slot(here, "device-c", 2).expect("a slot came free");
         drop((second, third, elsewhere));
         assert!(take_push_slot(here, "device-a", 1).is_some());
-        assert!(most_pushes_in_flight() >= 1);
+        // Two at least, whatever the machine: one core, or none reported.
+        assert_eq!(most_pushes_for(Some(1)), 2);
+        assert_eq!(most_pushes_for(None), 2);
+        assert_eq!(most_pushes_for(Some(2)), 2);
+        assert_eq!(most_pushes_for(Some(12)), 12);
+        assert!(most_pushes_in_flight() >= 2);
     }
 
     use super::*;

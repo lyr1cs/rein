@@ -866,10 +866,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_connection_is_unreachable() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        let client = HubClient::for_test(&url, TOKEN, false).unwrap();
+        // Port 1 is never what a stub of another test gets: those bind
+        // port 0, which is answered from the ephemeral range.
+        let url = "http://127.0.0.1:1";
+        let client = HubClient::for_test(url, TOKEN, false).unwrap();
         assert_eq!(
             client.push(&request()).await.err(),
             Some(PushError::Unreachable)

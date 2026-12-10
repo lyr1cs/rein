@@ -1841,10 +1841,8 @@ mod tests {
 
     // ── a request that gets no answer in time ───────────────────────────
 
-    /// The time one request is given in these tests, and how long the
-    /// stub sleeps to exceed it.
+    /// The time one request is given in these tests.
     const REQUEST_TIME: std::time::Duration = std::time::Duration::from_millis(1000);
-    const TOO_LONG: std::time::Duration = std::time::Duration::from_millis(1600);
 
     fn impatient() -> Settings {
         Settings {
@@ -1860,10 +1858,19 @@ mod tests {
         run_push_with(store, &config(), PushOptions::default(), impatient()).unwrap()
     }
 
-    /// The stub serves one request at a time: after one it was too slow
-    /// for, it is still asleep.
-    fn let_the_stub_wake() {
-        std::thread::sleep(TOO_LONG - REQUEST_TIME + std::time::Duration::from_millis(200));
+    /// The longest a stub holds an answer back. Never reached by a test
+    /// that passes: it lets the stub's thread end after one that failed.
+    const HELD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// For a stub that is too slow for a request: `hold` keeps the answer
+    /// back until the test lets one go through the sender, however long
+    /// the machine takes over anything. One send lets one held answer go,
+    /// also when it is sent before the stub got as far as holding.
+    fn held_answers() -> (std::sync::mpsc::Sender<()>, impl Fn() + Send + 'static) {
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        (let_go, move || {
+            let _ = held.recv_timeout(HELD_AT_MOST);
+        })
     }
 
     /// A request of four items gets no answer in time. The push stops,
@@ -1872,9 +1879,10 @@ mod tests {
     /// the next request be twice as large again.
     #[test]
     fn after_a_request_timed_out_the_next_push_sends_smaller_requests() {
-        let stub = StubServer::start_with(|req| {
+        let (let_go, hold) = held_answers();
+        let stub = StubServer::start_with(move |req| {
             if items(req).len() > 2 {
-                std::thread::sleep(TOO_LONG);
+                hold();
             }
             accept(req)
         });
@@ -1886,7 +1894,7 @@ mod tests {
         assert_eq!(report.result, "unreachable", "{report:?}");
         assert_eq!(report.remaining, 4);
         assert_eq!(RequestLimit::read(store.conn()).items, 2);
-        let_the_stub_wake();
+        let_go.send(()).unwrap();
 
         let report = push_impatiently(&store);
         assert_eq!(report.result, "ok", "{report:?}");
@@ -1919,6 +1927,7 @@ mod tests {
     #[test]
     fn an_item_that_times_out_alone_goes_to_the_tail_and_is_reported() {
         let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (let_go, hold) = held_answers();
         let stub = StubServer::start_with({
             let slow = slow.clone();
             move |req| {
@@ -1928,7 +1937,7 @@ mod tests {
                         .is_some_and(|c| c.contains("heavy"))
                 });
                 if heavy && slow.load(std::sync::atomic::Ordering::SeqCst) {
-                    std::thread::sleep(TOO_LONG);
+                    hold();
                 }
                 accept(req)
             }
@@ -1949,7 +1958,7 @@ mod tests {
         assert_eq!(push_impatiently(&store).result, "unreachable");
         assert_eq!(RequestLimit::read(store.conn()).items, 1);
         assert_eq!(status(&store).status.slow_item_at, None);
-        let_the_stub_wake();
+        let_go.send(()).unwrap();
 
         // The heavy one alone gets none either: to the tail.
         let report = push_impatiently(&store);
@@ -1965,14 +1974,14 @@ mod tests {
         );
         assert!(found.status.render().contains("slow item:"));
         assert!(!found.status.render().contains(&heavy));
-        let_the_stub_wake();
+        let_go.send(()).unwrap();
 
         // The light one is delivered although the heavy one still is not.
         let report = push_impatiently(&store);
         assert_eq!(report.upserted, 1, "{report:?}");
         assert!(held(&store, &light) && !held(&store, &heavy));
         assert!(status(&store).status.slow_item_at.is_some(), "still so");
-        let_the_stub_wake();
+        let_go.send(()).unwrap();
 
         // Once it gets through, a push that went through the whole queue
         // takes the note away.
@@ -1986,10 +1995,12 @@ mod tests {
 
     /// What is not about the time a transfer takes leaves the size of a
     /// request alone: a hub that cannot take a push now, a refusal, a
-    /// connection that is refused.
+    /// connection that is refused. Nor does a hub's own 408 (it gave up
+    /// reading the request), or its 500: neither says the device waited
+    /// the time it gives a request.
     #[test]
     fn only_a_timeout_makes_requests_smaller() {
-        for status in [503, 429, 401, 403] {
+        for status in [503, 429, 408, 500, 401, 403] {
             let stub = StubServer::start_with(move |req| (status, accept(req).1));
             let store = hub_store(&stub.url);
             ltm(&store, "one");
@@ -2001,10 +2012,7 @@ mod tests {
                 "HTTP {status}"
             );
         }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        let store = hub_store(&url);
+        let store = hub_store(REFUSING_URL);
         ltm(&store, "one");
         ltm(&store, "two");
         assert_eq!(push_impatiently(&store).result, "unreachable");
@@ -2037,12 +2045,17 @@ mod tests {
         }
     }
 
+    /// A loopback URL that refuses connections. Port 1 is never what a
+    /// stub of a test running beside this one gets: those bind port 0,
+    /// which the system answers from its ephemeral range. (A listener
+    /// that is bound and dropped frees a port of that range, which the
+    /// next stub to start can be given.) Nothing listens on it unless the
+    /// machine runs the `tcpmux` service.
+    const REFUSING_URL: &str = "http://127.0.0.1:1";
+
     #[test]
     fn a_refused_connection_is_unreachable_with_nothing_settled() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        let store = hub_store(&url);
+        let store = hub_store(REFUSING_URL);
         let ids = [ltm(&store, "one"), ltm(&store, "two"), ltm(&store, "three")];
         let report = push(&store);
         assert_nothing_settled(&store, &ids, &report, "unreachable");

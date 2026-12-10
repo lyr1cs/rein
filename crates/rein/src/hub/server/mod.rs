@@ -1765,6 +1765,37 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, 4, "asking migrated nothing");
+        // The same database in a directory nothing can be created in. A
+        // reader of a database in WAL mode needs the shared-memory file,
+        // which is not there (the last connection removed it) and cannot
+        // be made: the database cannot be asked, so the server does not
+        // start under these two policies. Not checked where the directory
+        // can be written to all the same (a process running as root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = absent_dir.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            let moved = locked.join("old.db");
+            std::fs::copy(&old, &moved).unwrap();
+            assert!(!locked.join("old.db-shm").exists());
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            if std::fs::write(locked.join("probe"), b"").is_err() {
+                let mut config = absent.clone();
+                config.database.path = moved.to_string_lossy().into_owned();
+                for policy in [AuthPolicy::LoopbackOnly, AuthPolicy::Public] {
+                    assert_eq!(
+                        start_refusal(&config, policy),
+                        Some(HUB_UNKNOWN),
+                        "{policy:?}"
+                    );
+                }
+                assert_eq!(start_refusal(&config, AuthPolicy::BearerRequired), None);
+                assert!(!locked.join("old.db-shm").exists());
+            }
+            // So that the temporary directory can be removed.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         // One that cannot be read is not served without knowing.
         let mut unreadable = absent.clone();
         unreadable.database.path = absent_dir.path().to_string_lossy().into_owned();
