@@ -612,6 +612,14 @@ Invariants").
     rest). Deletions made while hub sync was disabled are included. The old
     hub keeps those memories. `--reset` with an unchanged URL is allowed and
     forces a full upload.
+
+  Neither option touches the token. `REIN_HUB_TOKEN` stays as it was, and the
+  next push sends it to the new address, including the push that follows a
+  scheduled `rein gc`. When the new address is another hub (`--reset`), or
+  the hub gave you a new token with its new address (`--moved`), set that
+  token with `rein keys set REIN_HUB_TOKEN` before the next push; otherwise
+  the old hub's token is sent to the new host. `rein hub enable` itself sends
+  nothing.
 - `rein hub disable` switches it off. Nothing is deleted locally, and no push
   starts after it; the hub's copy goes stale until the next `rein hub enable`.
   A push checks the switch once, when it starts: one that is already running
@@ -644,10 +652,10 @@ Invariants").
   pending count and the last push, with a warning for a missing token, plain
   `http://` to a host that is not loopback, a database other than the enabled
   one, or a last push that did not end `ok`. Whatever the switch says, it
-  warns when hub sync was enabled on the database and one of the tables
-  `hub_state`, `hub_outbox`, `hub_sent` is missing, and names the table
-  (without `hub_state` it cannot tell whether hub sync was ever enabled, and
-  says that).
+  warns when one of the tables `hub_state`, `hub_outbox`, `hub_sent` is
+  missing, names the table and says what that breaks and how it heals, and it
+  warns when the setting `ever_enabled` holds anything but `1` (see "Damaged
+  or missing hub state" for both).
 
 **The push after `rein gc`.** Unless you pass `--no-push-after-gc`, every
 `rein gc` run from the command line (not through MCP or REST, and not a dry
@@ -743,7 +751,9 @@ is at that moment and from the device's record of the hub (`hub_sent`, see
 "May hold"). A push walks the queue once in the order of the entries' sequence
 numbers (`seq`, then id), page by page, up to the highest number there was
 when it started: an entry that is marked again, or moved to the tail, while
-the push runs is left for the next push. For each entry it either settles it
+the push runs is left for the next push (with one exception, the entry of a
+memory the hub reported as not removed in this push, see the end of the next
+paragraph). For each entry it either settles it
 without sending anything (nothing to say), leaves it waiting (`deferred`), or
 builds an item: an upload (`upsert`), a `withdraw` or a `forget`. Items are
 collected into requests of at most 512 KiB; a larger item is sent alone.
@@ -752,13 +762,17 @@ item do not count.
 
 No database transaction is open while a request is in flight. An item's
 revision is drawn in a short transaction of its own, the request is sent, and
-each answered item is then settled in a transaction of its own. Settling
-removes the queue entry only if it still has the sequence number the push
-read, so a memory that changed while its request was in flight keeps its
-entry and is looked at again; every real change gives the entry a new number.
-When the push has settled at least one entry and was not stopped, it looks
-once more at the entries it left waiting, and at those only (see "A replaced
-memory and its successor").
+each answered item is then settled in a transaction of its own. The entries
+of a page (200 entries) that need no item are settled together, in one
+transaction for the page, before the next page is read. Settling removes the
+queue entry only if it still has the sequence number the push read, so a
+memory that changed while its request was in flight keeps its entry and is
+looked at again; every real change gives the entry a new number. When the
+push has settled at least one entry and was not stopped, it looks once more
+at the entries it left waiting, and at those only (see "A replaced memory and
+its successor"). Last, it sends an item of its own for every memory the hub
+reported as not removed in this push (see "When the hub keeps the old
+memory" there).
 
 ### "May hold": the device's record of the hub
 
@@ -839,13 +853,14 @@ text, and a forget is sent if the device has a record that the hub holds, may
 hold or once held the memory (a tombstone counts).
 
 A withdrawal that passed this check — its entry is still the one that was read
-— is checked once more, unless its entry is marked as forgotten: when, at that
-moment, a live memory with a queue entry names the withdrawn one as replaced,
-the withdrawal is taken out too, and the old memory waits for that successor's
-upload instead (see "A replaced memory and its successor"). The set of named
-memories is worked out again for this, once for each request that still holds
-such a withdrawal, and not at all for other requests. A forget is never taken
-out for that reason.
+— is checked once more, with two exceptions (its entry is marked as forgotten,
+or it is the withdrawal of a memory the hub reported as not removed in this
+push): when, at that moment, a live memory with a queue entry names the
+withdrawn one as replaced, the withdrawal is taken out too, and the old memory
+waits for that successor's upload instead (see "A replaced memory and its
+successor"). The set of named memories is worked out again for this, once for
+each request that still holds such a withdrawal, and not at all for other
+requests. A forget is never taken out for that reason.
 
 What the draw recorded for an item that never left is taken back: for an item
 taken out by this check, discarded because it did not fit, or still queued
@@ -891,7 +906,9 @@ answered with `stale`, taken out of its request by the check before sending,
 not resolvable locally while its list could still be read, or not reached
 before the push stopped or hit its item limit. A deleted memory that a live
 memory names is no exception: "deleted and held means withdrawn by the next
-push" does not hold for it.
+push" does not hold for it. The rule has one exception: a memory the hub has
+just reported as not removed by its successor's upload does not wait (see
+"When the hub keeps the old memory" below).
 
 The reason is that the alternative is worse. Withdrawing the old memory while
 the new one has not been accepted would leave the hub with neither; an older
@@ -982,15 +999,29 @@ still keep the old memory: it removes a replaced memory only when the
 successor's `rev` is above the last one it applied for that memory (see "What
 the hub must do"), which can fail after the device's revision counter was
 repaired. The hub then says so in its answer (`not_removed`). The device does
-not treat the old memory as removed: it records it as "may hold", puts it in
-the queue again, and sends a withdrawal for that memory itself with the next
-push (if the successor was changed again while its upload was under way, its
-entry stays and still names the old memory, which first waits for the
-successor's next upload, as before). If the hub answers the withdrawal with
-`stale`, the counter is raised to the hub's value and the withdrawal after
-that is accepted. Until then the hub holds both versions. Ids the hub lists
-there that the upload did not name are ignored, and the list is never logged.
-Every other replaced memory becomes a tombstone or loses its record.
+not treat the old memory as removed: it records it as "may hold", gives it a
+queue entry with a new number, and sends an item for that memory itself
+before the same push ends: a withdrawal, or a forget if you forgot the memory
+meanwhile, or its own upload if it is live again. This is the one case in
+which a memory the hub holds or may hold does not wait for a live successor
+that names it: the item goes out also when the successor's entry is still in
+the queue and still names the old memory (the successor was changed while its
+upload was under way, or a second live memory names the old one too), and the
+check before the request does not take it out for that reason. The hub holds
+the successor at that moment, so the withdrawal cannot leave it with neither
+version. If the hub answers the withdrawal with `stale`, the counter is raised
+to the hub's value, the entry moves to the tail, and the withdrawal of the
+next push is accepted; until then the hub holds both versions. Without this,
+a push that reconciles first would name the old memory on the successor
+again, leave it waiting again and get the same answer, without the hub ever
+being asked about the old memory itself. A push that has stopped, or has
+reached `--limit` (or the 500 items after `rein gc`), sends no such item: the
+memory stays "may hold" and in the queue, and a later push sends it — at once
+when no live entry names it any more, otherwise after the successor's next
+upload, with the same handling if the hub again reports it as not removed.
+Ids the hub lists there that the upload did not name are ignored, and the
+list is never logged. Every other replaced memory becomes a tombstone or
+loses its record.
 
 ### Forgetting
 
@@ -1000,17 +1031,22 @@ at the same moment sees both or neither. The record is a mark on the id's
 queue entry, written by one statement; a delete that fails takes it back.
 
 Once hub sync has been enabled on the database (now or earlier: the switch
-does not matter), a forget whose record cannot be written fails as a whole:
-nothing is deleted, and you can run it again. (Deleting the memory without the
-record would tell the hub only to withdraw it.) That happens when the queue
-table or the table of the device's record of the hub is missing or cannot be
-read or written. The command then reports `nothing was forgotten: the forget
-could not be recorded in the hub outbox …` and names no memory; REST answers
-`409` with that text, and `rein_forget` returns it as the tool's error. `rein
-doctor` names a missing table. On a database that never enabled hub sync, and
-on one without the settings table, there is no record to write and the record
-cannot fail a forget; only a failure to read whether hub sync was ever enabled
-(a database error on that one row) still fails it.
+does not matter; see "Damaged or missing hub state" for how that is read), a
+forget whose record cannot be written fails as a whole: nothing is deleted,
+and you can run it again. (Deleting the memory without the record would tell
+the hub only to withdraw it.) That happens when the queue table or the table
+of the device's record of the hub cannot be read or written. The error text
+is ``config error: nothing was forgotten: the forget could not be recorded in
+the hub outbox, and a memory deleted without that record would only be
+withdrawn at the hub, not forgotten there. The memory was kept. Hub sync was
+enabled on this database; `rein doctor` checks its tables``. It names no
+memory. REST answers `409` with it, and `rein_forget` returns it as the tool's
+error. On a database that never enabled hub sync there is no record to write,
+and the record cannot fail a forget; only a failure to read whether hub sync
+was ever enabled (a database error on that one row) still fails it. A table
+that is missing altogether is a different matter and fails more than forgets;
+it is recreated when rein next opens the database (see "Damaged or missing hub
+state").
 
 If an item for that memory has already passed the check before its request at
 that moment (its upload, or the withdrawal of a memory that was no longer
@@ -1050,7 +1086,10 @@ is covered by `not_removed`).
 
 The push in which the repair happens sends nothing of their own for these
 memories: they are now behind the point up to which it walks, and an item it
-had prepared for one of them is taken out at the check before its request. The
+had prepared for one of them is taken out at the check before its request.
+(One exception: when an upload of that same push names one of them as
+replaced and the hub reports it as not removed, that memory gets its item
+before the push ends, see "When the hub keeps the old memory".) The
 following pushes do, and an item answered `stale` goes out again in the push
 after. A memory that this push had already recorded as "may hold" for an item
 of its own is not among them: that item still goes out, and if it is taken out
@@ -1119,7 +1158,13 @@ since, and short-term successors).
 
 `rein hub status` and `rein doctor` can also show `error` as the last result: a
 push that failed on the local database (what it had settled before stays
-settled). The last result and its time are recorded by every push that got as
+settled). `rein hub push` then prints no report. It exits with 1 and reports
+``hub push failed with a local <kind> error before it could finish; what it
+had settled stays settled, and the rest is still pending. `rein doctor` checks
+the hub tables``, where `<kind>` is a word such as `database`, `io` or
+`config` (for an error SQLite reported, also its result code by name, as in
+`database (DatabaseBusy)`). The text of the error itself, which can contain
+the database path, is logged at debug level only. The last result and its time are recorded by every push that got as
 far as the URL check, except `busy`, `lock_error` and a dry run. `rein doctor`
 warns on every last result other than `ok`, and the push after `rein gc` logs
 its warning for every result other than `ok`; both include `not_accepted`.
@@ -1177,6 +1222,9 @@ memory text, or anything the hub sent.
 - `hub outbox reconciliation failed; the push goes on without it` (see "The
   daily reconciliation").
 - `hub push lock could not be taken`, with the kind of the error.
+- ``a missing hub table was recreated empty; see `rein doctor` and the Hub Sync
+  section of the manual``: written once by the open that recreated it (see
+  "Damaged or missing hub state").
 - `hub rev counter was repaired, but what the hub holds could not be marked
   for another upload` (only when that marking failed), followed by `hub rev
   counter could not be read and was set from the clock` (see "Revisions").
@@ -1185,9 +1233,9 @@ memory text, or anything the hub sent.
   its slower, fully synced mode. The first says that the write before a
   request was committed all the same, the second that this write failed.
 
-One thing is logged only at debug level: a supersede or resurrection note
-that could not be written (see "Known limits"), and the database error behind
-a forget that could not be recorded.
+Logged only at debug level: a supersede or resurrection note that could not
+be written (see "Known limits"), the database error behind a forget that
+could not be recorded, and the error behind a push that failed locally.
 
 ### What the hub must do
 
@@ -1231,7 +1279,10 @@ The only change to an existing entry is a replaced memory added to the list of
 the live end of its chain, and that entry keeps its place too. (That is safe
 because the reconciliation runs under the push lock: no push is in flight that
 could settle the entry as it was before.) The device's record of what the hub
-holds is not touched.
+holds is not touched. One more thing can change in a list that is added to:
+it is written anew from the ids that could be read in it, so a list that
+could not be read, or that held things that are not ids, loses those, with a
+warning (see "A damaged list").
 
 ### The daily reconciliation
 
@@ -1266,7 +1317,9 @@ daily run is those three statements and the recorded time. The second of them
 does write: every entry that pushes have settled since the last reconciliation
 is added again, in that one statement. Other writers wait for this one short
 transaction, not for a statement per memory. The push then looks at each added
-entry like at anything else in the queue. A memory
+entry like at anything else in the queue, and settles those that need nothing
+in one write transaction for each page of 200 entries, not one for each
+memory; a page is read off an index in the order of the walk. A memory
 the hub holds with its current content, and that replaces nothing the hub
 holds, needs nothing and is taken out of the queue again without a request, as
 far as that push gets: one that reaches `--limit` (or the 500 items after
@@ -1285,6 +1338,24 @@ goes on with what was already pending, and the next push tries again. A
 recorded time that cannot be read (it is not text, or not a time), or that
 lies in the future (the clock was set back), counts as none: the push
 reconciles and records a time that can be read.
+
+**What `rein hub status` shows.** Right after a reconciliation `pending`
+jumps to at least the number of live long-term memories and ids in the
+device's record of the hub taken together, each id counted once: every live
+long-term memory, plus every recorded id (`held` and `tombstones`) that is
+not one of those, plus whatever else was waiting. You see that figure after `rein hub enable`, and after a push that
+reconciled and then stopped, or reached its item limit, before it had walked
+the whole queue. It is not a backlog of uploads. The entries that need
+nothing are taken out again, without a request, by the next real push as far
+as it walks the queue, a page at a time. The hub does not have to answer for
+that: a push that ends `unreachable` has still settled the entries it walked
+before the request that failed (the test
+`rows_a_reconciliation_added_settle_although_the_hub_is_unreachable` shows
+such a push leaving only the one changed memory pending). They stay pending
+for as long as no push walks the queue: while pushes end `disabled`,
+`wrong_database`, `config`, `unauthorized` for a missing token, `busy` or
+`lock_error`, while only `--dry-run` is used, and behind the point where a
+push stopped or reached its limit.
 
 ### Known limits
 
@@ -1339,10 +1410,71 @@ Also not covered: a database restored from a backup has no record of what was
 uploaded after the backup was taken, so a later delete or forget of such a
 memory sends nothing (see "Revisions").
 
+### Damaged or missing hub state
+
+**Whether hub sync was ever enabled.** The notes rein keeps for the hub (which
+memory replaced which, and that you forgot one) are written once `rein hub
+enable` has run on the database, whatever the switch says now. That is the
+setting `ever_enabled`, and it is read in one way everywhere: no such row
+means never enabled; a row means enabled, whatever it holds, except the text
+`0`. `rein hub enable` writes `1` and nothing writes `0`, so in practice a row
+means enabled. A damaged value (not text, or some other text) therefore reads
+as enabled: the notes go on being written, and a forget is recorded as a
+forget. (Read as "never enabled", it would silently drop the mark of a
+forget, and the hub would only be told to withdraw the memory.) `rein doctor`
+warns in its `hub_sync` check whenever the value is anything but `1`, also
+while hub sync is disabled; `rein hub enable` writes `1` again.
+
+**A missing hub table.** The three tables exist in every database of this
+version, also one that never enabled hub sync. If one goes missing (a damaged
+file, a table dropped by hand), this is what happens, as observed in the test
+`a_missing_hub_table_fails_writes_to_memories_as_observed`:
+
+- Without `hub_state` or without `hub_outbox`: storing a memory, deleting
+  one, and every update that names a memory's text, topic, summary, keywords,
+  importance, layer, status or successor (rein's own update of a memory names
+  them all, whatever changed) fail with the database error `no such table:
+  main.hub_state` (or `main.hub_outbox`). This does not depend on hub sync
+  being enabled, or ever having been: the database checks the tables that the
+  triggers on `memories` name before it looks at the switch. An update that
+  names none of those columns (strength, access counts, tiers) still goes
+  through. A forget fails too: with that same database error, or, when
+  `hub_outbox` is the missing table and hub sync was ever enabled, with the
+  error quoted under "Forgetting".
+- Without `hub_sent`: memories are stored, changed and deleted as usual. Once
+  hub sync was ever enabled, a forget fails with the error quoted under
+  "Forgetting", and nothing is forgotten.
+
+**How it heals.** Every time rein opens the database it checks for the three
+tables and the queue's index and creates what is missing, empty, in one short
+transaction; it logs one warning when it recreated a table. The writes work
+again on every connection opened after that. What comes back is an empty
+table, not its content:
+
+- A recreated `hub_state` holds no settings. Hub sync then counts as never
+  enabled and is off, with no hub URL, and the revision counter starts again
+  from the clock. Run `rein hub enable --hub <url>` to use it again.
+- When `hub_sent` or `hub_outbox` was recreated and hub sync was ever enabled,
+  the time of the last reconciliation is cleared in the same transaction, so
+  the next push reconciles first. After a lost `hub_sent` the device no
+  longer knows what the hub holds: every live long-term memory is uploaded
+  again, and nothing is sent for a memory that is gone from this device, so
+  the hub keeps those. After a lost `hub_outbox` the push looks again at
+  every live long-term memory and at everything in the device's record of
+  the hub, so a deletion the hub had not heard about is still withdrawn; the
+  marks of forgets that were waiting are gone, and such a memory is
+  withdrawn at the hub instead of forgotten (or, when the record already
+  said "withdrawn", nothing more is sent for it).
+
+`rein doctor` opens the database like any command, so its `hub_sync` check
+normally finds the table already recreated; the warning about a missing table
+is what a process reports whose connection was opened before the table went.
+
 ### If you never enable it
 
 Nothing is recorded for upload: the outbox stays empty, no key is listed and
-no file is created. Once `rein hub enable` has run, supersedes, merges,
+no file is created. The hub tables still have to exist (see "Damaged or
+missing hub state"). Once `rein hub enable` has run, supersedes, merges,
 resurrections and forgets are noted even while hub sync is disabled, so the
 next enable can tell the hub about them.
 
@@ -1367,18 +1499,25 @@ For maintainers; the names are those in `crates/rein/src/hub/`.
   `allow_http`, `push_after_gc`, the canonical `db_path` the switch was
   enabled for, the last push time and result, `last_reconcile_at`, and the
   `rev` counter. A value that is not text reads as missing (`state::get`);
-  the counter has its own test for what can be read. `hub_outbox(memory_id,
-  seq, forgotten, supersedes)` is the queue; `hub_sent` is the device's
-  record of the hub.
+  the counter has its own test for what can be read, and `ever_enabled` is
+  read by `state::ever_enabled` alone (a row with any value but the text `0`
+  means enabled). `hub_outbox(memory_id, seq, forgotten, supersedes)` is the
+  queue, with the index `idx_hub_outbox_seq_id` on `(seq, memory_id)`, the
+  order of the walk; `hub_sent` is the device's record of the hub.
+  `heal_hub_tables` in `store/schema.rs` recreates a missing table or index
+  on every open.
 - **Triggers.** The four `hub_outbox_*` triggers only mark an id as dirty in
   `hub_outbox`. They are gated on `hub_state.enabled = '1'` through a lookup
-  that yields NULL when the row is missing, use no conflict clause, and can
-  never abort the user's write. A future rebuild of `memories` must recreate
-  them.
+  that yields NULL when the row is missing, and use no conflict clause, so a
+  missing row never aborts the user's write. A missing table does: SQLite
+  resolves `hub_state` and `hub_outbox` when the statement that fires a
+  trigger is prepared, whatever the gate says (the test
+  `a_missing_hub_table_fails_writes_to_memories_as_observed` records what
+  fails). A future rebuild of `memories` must recreate the triggers.
 - **Notes from code.** Facts a later enable could not reconstruct are noted
   from code and are therefore not gated on the switch, only on
-  `hub_state.ever_enabled = '1'`, which `rein hub enable` sets and nothing
-  clears: `mark_superseded`, consolidation and the resurrection in
+  `hub_state.ever_enabled` (`state::ever_enabled`: a row with any value but
+  the text `0`), which `rein hub enable` sets to `1` and nothing clears: `mark_superseded`, consolidation and the resurrection in
   `clean_memory_refs` (`outbox::note_superseded`, `note_resurrected`,
   `note_resurrections`) record on the survivor's queue entry which ids it
   replaces, and the `forget` op marks the id (`note_forgotten`, through
@@ -1392,7 +1531,11 @@ For maintainers; the names are those in `crates/rein/src/hub/`.
   (for a dry run `resolve_listed`) is the decision table; a draw returns what
   it changed in `hub_sent` (`outbox::Mark`) and whether it repaired the
   counter (`Drawn::repaired`); `outbox::settle_with` records an answer
-  (`PushResult::not_removed` included);
+  (`PushResult::not_removed` included) and returns the ids it re-marked for
+  that reason, which `push::Pusher::withdraw_unremoved` resolves without the
+  defer rule (`outbox::resolve_undeferred`) before the push ends;
+  `outbox::settle_nothing` settles a page's entries that need no item in one
+  transaction;
   `outbox::Listed` / `listed_by_live_rows` is the set of ids live entries
   name; `outbox::read_supersedes` is the one reader of the list column
   (`Pending::supersedes_unreadable` says when it read nothing, and
