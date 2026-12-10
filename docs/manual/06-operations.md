@@ -680,35 +680,32 @@ it can still send a memory with the text it had just before such an edit.
 
 **A replaced memory and its successor.** A memory that was replaced is removed
 at the hub by the upload of its successor, which names it: the old text goes
-and the new one arrives in one step. So the replaced memory waits for as long
-as its successor is still waiting to be uploaded. (A memory you forgot never
-waits: its forget is sent.) A push stops that wait, and
-withdraws the replaced memory with an item of its own in the same push, in
-exactly two cases:
+and the new one arrives in one step. Until then the replaced memory waits. It
+waits for as long as its successor is live and still has something to upload,
+whatever happens to that upload in the meantime: rejected, unanswered,
+answered with `stale`, taken out of its request by the check before sending,
+or not reached before the push stopped or hit its item limit. It also waits
+when the successor's entry in the queue is damaged and cannot be read (that
+entry is counted in `errors`).
 
-- the successor's upload was sent in this push and the hub rejected it or did
-  not answer for it — a successor the hub never accepts must not keep the old
-  memory at the hub;
-- the successor's entry in the queue could not be read locally (it is counted
-  in `errors`) — it cannot be uploaded, so nothing would ever remove the old
-  memory. The memories it names are withdrawn as far as its list can be read.
+The reason is that the alternative is worse. Withdrawing the old memory while
+the new one has not been accepted would leave the hub with neither; an older
+statement of the same fact is better than none. The consequence: when the hub
+keeps refusing a successor (for example because it is too large), or the
+successor's entry is damaged, the hub keeps the older version until the
+successor is accepted or removed. `rein hub push` and `rein hub push
+--dry-run` report such memories as `deferred`; `rein hub status` counts them
+among the pending items.
 
-In both cases the hub can then hold neither text until the successor is accepted
-(in the second case, until its entry is readable again). If the push was
-stopped or reached its item limit (`--limit`, or the 500 items after `rein
-gc`) before it got to the withdrawal, the next push decides again by the same
-rule.
-
-In every other case the replaced memory keeps waiting, because its successor
-is still pending and a later push uploads it: the successor was not sent in
-this push (it was taken out of its request by the check before sending, for
-example because it was edited or got a new contributor; or the push stopped or
-reached its item limit first), or the hub answered its upload with `stale`, in
-which case that upload is sent again with a higher `rev`. Taking a successor
-out of its request does not withdraw the memory it replaces: that would leave
-the hub with neither text. A successor that the hub answers with `stale` on
-every push, or that changes before every push can send it, keeps the old
-memory at the hub for that long.
+The wait ends in two ways. The successor is accepted, and the old memory is
+gone from the hub in the same step. Or the successor stops being live: a
+memory that is not live is never uploaded, so nothing waits for it. If you
+deleted or forgot the successor, the memory it had replaced is live again and
+stays at the hub in its own right. If the successor was deprecated or replaced
+in turn, the old memory is withdrawn by an item of its own, unless a newer
+live successor names it.
+In a chain of replacements the older memories wait for the live one at the
+end only. A memory you forgot never waits: its forget is sent at once.
 
 **Forgetting.** `rein forget` (and `rein_forget`, `DELETE /api/memories/{id}`)
 records the forget and deletes the memory in one database transaction, so a
@@ -756,7 +753,7 @@ is running) and `dry_run`. Every other result exits with 1:
 |---|---|
 | `ok` | The push ran to its end, and either the hub accepted at least one item or there was nothing to send. Items may still be pending: see the counts. |
 | `not_accepted` | The push ran to its end and sent at least one item, and the hub accepted none of them: it answered with an empty result list, or every item was `stale`, `rejected` or unanswered. Everything stays pending. |
-| `partial` | It ran to its end, but some entries could not be read locally and were skipped (`errors`). Memories such an entry replaces are withdrawn (see "A replaced memory and its successor"). (If nothing that was sent was accepted either, the result is `not_accepted`.) |
+| `partial` | It ran to its end, but some entries could not be read locally and were skipped (`errors`). Memories such an entry replaces keep waiting for it (see "A replaced memory and its successor"). (If nothing that was sent was accepted either, the result is `not_accepted`.) |
 | `unauthorized` | The token is missing, cannot be sent as a header, or the hub answered 401 / 403. The push stopped. |
 | `unreachable` | No connection, a timeout, or the hub answered 408, 429 or 5xx. The push stopped. |
 | `protocol` | The URL does not behave like a hub's push endpoint: a redirect, 404 or 405; a success answer that is not a push answer; or a request and its first item alone refused with the same status. The push stopped. |
