@@ -2,7 +2,8 @@
 //! its options, and the `rev` counter.
 //!
 //! Keys: `enabled` (`'1'` | `'0'`), `ever_enabled`, `hub_url`, `allow_http`,
-//! `push_after_gc`, `db_path`, `rev`, `last_push_at`, `last_push_result`.
+//! `push_after_gc`, `db_path`, `rev`, `last_push_at`, `last_push_result`,
+//! `last_reconcile_at`.
 //!
 //! Every function that reads or writes the table takes the caller's
 //! connection and joins whatever transaction or savepoint the caller holds.
@@ -34,6 +35,29 @@ pub const KEY_PUSH_AFTER_GC: &str = "push_after_gc";
 pub const KEY_EVER_ENABLED: &str = "ever_enabled";
 pub const KEY_LAST_PUSH_AT: &str = "last_push_at";
 pub const KEY_LAST_PUSH_RESULT: &str = "last_push_result";
+/// When the outbox was last reconciled (RFC 3339):
+/// [`crate::hub::outbox::reconcile`] writes it in the transaction of the
+/// marking, for `rein hub enable` and for the push that finds it due
+/// ([`reconcile_due`]).
+pub const KEY_LAST_RECONCILE_AT: &str = "last_reconcile_at";
+
+/// How long a reconciliation stands before a push runs the next one: 24
+/// hours. A constant, not configuration.
+pub const RECONCILE_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+/// Whether a push at `now` has to reconcile the outbox first, given what is
+/// stored under [`KEY_LAST_RECONCILE_AT`]: nothing is stored, or the stored
+/// time is more than [`RECONCILE_INTERVAL_SECS`] back. A value that is not
+/// an RFC 3339 time says nothing and counts as missing, and so does a time
+/// ahead of `now` (the clock was set back since): the reconciliation that
+/// follows stores a time that can be compared again.
+pub fn reconcile_due(stored: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(at) = stored.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()) else {
+        return true;
+    };
+    let age = now.signed_duration_since(at).num_milliseconds();
+    !(0..=RECONCILE_INTERVAL_SECS * 1000).contains(&age)
+}
 
 /// The value stored under `key`, or `None` when there is no such row.
 pub fn get(conn: &Connection, key: &str) -> ReinResult<Option<String>> {
@@ -1135,5 +1159,31 @@ mod tests {
         raise_rev_at(conn, HIGH + 10, 1_800_000_000_000).unwrap();
         assert_eq!(stored_rev(conn), HIGH + 10);
         assert_eq!(next_rev_at(conn, 1_800_000_000_000).unwrap(), HIGH + 11);
+    }
+
+    /// A push reconciles when no time is stored, when the stored time is
+    /// more than the interval back, when it cannot be read, and when it is
+    /// ahead of the clock (the clock was set back: the stored time says
+    /// nothing then).
+    #[test]
+    fn a_reconciliation_is_due_after_a_day_or_without_a_readable_time() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let ago = |secs: i64| (now - chrono::Duration::seconds(secs)).to_rfc3339();
+        assert_eq!(RECONCILE_INTERVAL_SECS, 86_400);
+        assert!(reconcile_due(None, now), "never reconciled");
+        assert!(!reconcile_due(Some(&ago(0)), now));
+        assert!(!reconcile_due(Some(&ago(3_600)), now));
+        assert!(!reconcile_due(Some(&ago(RECONCILE_INTERVAL_SECS)), now));
+        assert!(reconcile_due(Some(&ago(RECONCILE_INTERVAL_SECS + 1)), now));
+        assert!(reconcile_due(Some(&ago(30 * 86_400)), now));
+        // Another offset is the same instant.
+        assert!(!reconcile_due(Some("2026-12-10T13:30:00+02:00"), now));
+        assert!(reconcile_due(Some("2026-12-09T13:30:00+02:00"), now));
+        for unreadable in ["", "yesterday", "1765368000", "2026-12-10"] {
+            assert!(reconcile_due(Some(unreadable), now), "{unreadable:?}");
+        }
+        assert!(reconcile_due(Some(&ago(-1)), now), "ahead of the clock");
     }
 }

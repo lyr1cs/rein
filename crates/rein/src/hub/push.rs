@@ -10,6 +10,9 @@
 //! of its own. An entry that changes while its request is in flight keeps
 //! its outbox row, because settling deletes by the `seq` that was read.
 //!
+//! Before the walk, a push whose last reconciliation is more than a day
+//! back runs the one `rein hub enable` runs ([`reconcile_if_due`]).
+//!
 //! What was forgotten, deleted or edited after an item was resolved must
 //! not go out with it. So no resolved item waits behind a request it is not
 //! part of ([`Pusher::look`]), and immediately before a request leaves,
@@ -262,6 +265,10 @@ fn push_checked(
         return dry_run(store, max_items, page_size);
     }
 
+    // Under the lock, like `rein hub enable`, and before the walk reads how
+    // far the outbox goes: what this marks is walked by this push.
+    reconcile_if_due(store, chrono::Utc::now());
+
     let bridge = Bridge::new()?;
     let mut pusher = Pusher::new(store, &client, &bridge, max_items);
     pusher.run(page_size)?;
@@ -284,6 +291,40 @@ fn push_checked(
         "hub push finished"
     );
     Ok(report)
+}
+
+/// The safety net under the outbox: when the last reconciliation is more
+/// than a day back ([`state::reconcile_due`]; never run counts as due),
+/// runs the reconciliation `rein hub enable` runs ([`outbox::reconcile`]),
+/// which stores `now` as its time in the same transaction. What `rein hub
+/// enable` would find (a change made while the switch was off, a
+/// short-term successor of a superseded long-term memory whose note was
+/// lost) is then found by this push without the user running it again;
+/// what an enable would not find stays unfound
+/// ([`outbox::mark_for_reconciliation`]).
+///
+/// It sends nothing itself and does not count against `max_items`: the walk
+/// that follows settles a marked row that needs nothing without a request,
+/// as far as it gets. A push that reaches its item limit or is stopped
+/// leaves the marked rows behind it pending for a later push.
+/// A dry run does not get here.
+///
+/// Never fails the push. When the stored time cannot be read or the
+/// reconciliation fails, its transaction is rolled back (no marks, no
+/// time), one WARN line says so, and the push goes on with what was
+/// pending; the next push tries again. The error is not logged: its text
+/// can quote what is stored.
+fn reconcile_if_due(store: &SqliteStore, now: chrono::DateTime<chrono::Utc>) {
+    let reconciled = (|| -> ReinResult<()> {
+        let last = state::get(store.conn(), state::KEY_LAST_RECONCILE_AT)?;
+        if state::reconcile_due(last.as_deref(), now) {
+            outbox::reconcile(store, &now.to_rfc3339())?;
+        }
+        Ok(())
+    })();
+    if reconciled.is_err() {
+        tracing::warn!("hub outbox reconciliation failed; the push goes on without it");
+    }
 }
 
 /// The result word of a push that got as far as walking the outbox: what
@@ -1081,7 +1122,20 @@ mod tests {
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
         state::set(store.conn(), state::KEY_EVER_ENABLED, "1").unwrap();
         state::set(store.conn(), state::KEY_HUB_URL, url).unwrap();
+        reconciled_now(&store);
         store
+    }
+
+    /// What `rein hub enable` leaves behind: the outbox was reconciled just
+    /// now, so the pushes of a test do not begin with a reconciliation
+    /// unless the test asks for one ([`reconcile_is_due`]).
+    fn reconciled_now(store: &SqliteStore) {
+        state::set(
+            store.conn(),
+            state::KEY_LAST_RECONCILE_AT,
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
     }
 
     /// A store on a file in `dir`, enabled for exactly that file.
@@ -1098,6 +1152,7 @@ mod tests {
             canonical.to_str().unwrap(),
         )
         .unwrap();
+        reconciled_now(&store);
         store
     }
 
@@ -5329,6 +5384,613 @@ mod tests {
         assert!(!log.contains("skipped an entry"), "captured: {log}");
         for secret in ["secret-list-value", id.as_str()] {
             assert!(!log.contains(secret), "{secret:?} in a log line: {log}");
+        }
+    }
+
+    // ── the daily reconciliation ────────────────────────────────────────
+
+    fn reconciled_at(store: &SqliteStore) -> Option<String> {
+        state::get(store.conn(), state::KEY_LAST_RECONCILE_AT).unwrap()
+    }
+
+    /// Sets the time of the last reconciliation back by more than the
+    /// interval; returns what was stored.
+    fn reconcile_is_due(store: &SqliteStore) -> String {
+        let long_ago = (chrono::Utc::now()
+            - chrono::Duration::seconds(state::RECONCILE_INTERVAL_SECS + 60))
+        .to_rfc3339();
+        state::set(store.conn(), state::KEY_LAST_RECONCILE_AT, &long_ago).unwrap();
+        long_ago
+    }
+
+    /// How many reconciliations this test's thread has started.
+    fn reconciles() -> usize {
+        outbox::RECONCILES.with(std::cell::Cell::get)
+    }
+
+    fn set_status(store: &SqliteStore, id: &str, status: &str) {
+        let changed = store
+            .conn()
+            .execute(
+                "UPDATE memories SET status = ?2 WHERE id = ?1",
+                rusqlite::params![id, status],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// Takes the note of what `id` replaces off its outbox row, leaving the
+    /// row: the entry as a note that was never recorded leaves it.
+    fn without_its_note(store: &SqliteStore, id: &str) {
+        let changed = store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = '[]' WHERE memory_id = ?1",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the id has an outbox row");
+    }
+
+    /// A push while the last reconciliation is recent: it reconciles
+    /// nothing, sends nothing, and `id`, a live short-term memory, stays
+    /// unknown to the hub. The state each known limit described.
+    fn stays_unsent_without_a_reconciliation(store: &SqliteStore, stub: &StubServer, id: &str) {
+        let (requests, runs) = (stub.requests().len(), reconciles());
+        let report = push(store);
+        assert_eq!((report.result, report.upserted), ("ok", 0));
+        assert_eq!(report.remaining, 0, "nothing is even waiting");
+        assert_eq!(stub.requests().len(), requests, "no request");
+        assert_eq!(reconciles(), runs, "not due");
+        assert_eq!(sent(store, id), None, "no record at the hub");
+        let live = store.get(id).unwrap();
+        assert!(live.superseded_by.is_none());
+        assert_eq!(live.layer, MemoryLayer::STM);
+    }
+
+    /// One push once the last reconciliation is more than a day back, and
+    /// no `rein hub enable`: the items it sent.
+    fn push_with_a_due_reconciliation(store: &SqliteStore, stub: &StubServer) -> Vec<Value> {
+        reconcile_is_due(store);
+        let (requests, runs) = (stub.requests().len(), reconciles());
+        let report = push(store);
+        assert_eq!(report.result, "ok");
+        assert_eq!(reconciles(), runs + 1, "the push reconciled");
+        items_after(stub, requests)
+    }
+
+    fn is_upsert_of(items: &[Value], id: &str) -> bool {
+        items.len() == 1 && items[0]["op"] == "upsert" && items[0]["origin_id"] == id
+    }
+
+    /// Sequence 1. X (long-term, held), replaced by P (short-term, never
+    /// sent), replaced by T; T accepted, deprecated, withdrawn, deleted.
+    /// The note on P is recorded since a tombstone counts for `carries`
+    /// (`outbox::tests::a_never_sent_predecessor_takes_the_place_of_a_withdrawn_tip_that_is_deleted`),
+    /// so P is uploaded without any reconciliation. Here the note is taken
+    /// off again, which is the state from before: the reconciliation finds
+    /// P as the live end of X's chain.
+    #[test]
+    fn a_due_reconciliation_uploads_a_never_sent_predecessor_that_is_live_again() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let x = ltm(&store, "x");
+        push(&store);
+        let p = stm(&store, "p");
+        store.mark_superseded(&x, &p).unwrap();
+        let t = stm(&store, "t");
+        store.mark_superseded(&p, &t).unwrap();
+        assert_eq!(push(&store).upserted, 1);
+        assert!(held(&store, &t));
+        set_status(&store, &t, "deprecated");
+        assert_eq!(push(&store).withdrawn, 1);
+        assert!(outbox_ids(&store).is_empty());
+        store.delete(&t).unwrap();
+        without_its_note(&store, &p);
+
+        stays_unsent_without_a_reconciliation(&store, &stub, &p);
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(is_upsert_of(&items, &p), "{items:?}");
+        assert!(held(&store, &p));
+        assert!(outbox_ids(&store).is_empty());
+    }
+
+    /// X (long-term) replaced by P (short-term), uploaded; P deprecated and
+    /// withdrawn; P active again and, before it is sent again, replaced by
+    /// the short-term Q. Returns `(x, p, q)`.
+    fn successor_of_a_live_tombstoned_memory(store: &SqliteStore) -> (String, String, String) {
+        let x = ltm(store, "x");
+        push(store);
+        let p = stm(store, "p");
+        store.mark_superseded(&x, &p).unwrap();
+        assert_eq!(push(store).upserted, 1);
+        set_status(store, &p, "deprecated");
+        assert_eq!(push(store).withdrawn, 1);
+        assert_eq!(sent(store, &p).as_deref(), Some(""));
+        set_status(store, &p, "active");
+        let q = stm(store, "q");
+        store.mark_superseded(&p, &q).unwrap();
+        (x, p, q)
+    }
+
+    /// Sequence 2. A live tombstoned P replaced by the short-term Q. The
+    /// note on Q is recorded since a tombstone counts for `carries`
+    /// (`outbox::tests::a_successor_of_a_live_tombstoned_memory_is_uploaded`),
+    /// so Q is uploaded without any reconciliation. With the note taken
+    /// off again, the reconciliation finds Q as the live end of the chain
+    /// of the long-term X.
+    #[test]
+    fn a_due_reconciliation_uploads_the_successor_of_a_live_tombstoned_memory() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (_x, _p, q) = successor_of_a_live_tombstoned_memory(&store);
+        without_its_note(&store, &q);
+
+        stays_unsent_without_a_reconciliation(&store, &stub, &q);
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(is_upsert_of(&items, &q), "{items:?}");
+        assert!(held(&store, &q));
+    }
+
+    /// Sequence 2 without a long-term memory in the chain: the
+    /// reconciliation marks P (it is in `hub_sent`) but follows a chain
+    /// only from a replaced long-term memory, so it does not reach Q. This
+    /// case rests on the note alone.
+    #[test]
+    fn a_reconciliation_does_not_reach_a_successor_through_a_short_term_tombstone() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (x, p, q) = successor_of_a_live_tombstoned_memory(&store);
+        store.delete(&x).unwrap();
+        without_its_note(&store, &q);
+
+        stays_unsent_without_a_reconciliation(&store, &stub, &q);
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(sent(&store, &q), None, "still not at the hub");
+        assert_eq!(sent(&store, &p).as_deref(), Some(""));
+
+        // With the note it never gets that far.
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (x, _p, q) = successor_of_a_live_tombstoned_memory(&store);
+        store.delete(&x).unwrap();
+        let runs = reconciles();
+        assert_eq!(push(&store).upserted, 1);
+        assert!(held(&store, &q));
+        assert_eq!(reconciles(), runs);
+    }
+
+    /// M (long-term, held) replaced by the short-term S, which is
+    /// deprecated before anything was sent for it: M is withdrawn by an
+    /// item of its own and S's entry is settled with its list. Then S is
+    /// made active again. Returns `(m, s)`.
+    fn successor_deprecated_before_it_was_sent(
+        store: &SqliteStore,
+        stub: &StubServer,
+    ) -> (String, String) {
+        let m = ltm(store, "m");
+        push(store);
+        let s = stm(store, "s");
+        store.mark_superseded(&m, &s).unwrap();
+        set_status(store, &s, "deprecated");
+        let before = stub.requests().len();
+        assert_eq!(push(store).withdrawn, 1);
+        let items = items_after(stub, before);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["origin_id"], m.as_str());
+        assert_eq!(sent(store, &m).as_deref(), Some(""));
+        assert!(outbox_ids(store).is_empty());
+        set_status(store, &s, "active");
+        (m, s)
+    }
+
+    /// Sequence 3. Nothing says any more that S replaces M, and S is not
+    /// uploaded; the reconciliation finds it as the live end of M's chain.
+    #[test]
+    fn a_due_reconciliation_uploads_a_successor_that_was_deprecated_before_it_was_sent() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (_m, s) = successor_deprecated_before_it_was_sent(&store, &stub);
+
+        stays_unsent_without_a_reconciliation(&store, &stub, &s);
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(is_upsert_of(&items, &s), "{items:?}");
+        assert_eq!(items[0]["supersedes"], json!([]), "M is no longer held");
+        assert!(held(&store, &s));
+        assert!(outbox_ids(&store).is_empty());
+
+        // The next push has nothing to say and does not reconcile again.
+        let (requests, runs) = (stub.requests().len(), reconciles());
+        assert_eq!(push(&store).result, "ok");
+        assert_eq!((stub.requests().len(), reconciles()), (requests, runs));
+    }
+
+    /// Sequence 3 after the replaced long-term memory was deleted: nothing
+    /// leads to S any more, and no reconciliation uploads it.
+    #[test]
+    fn a_reconciliation_cannot_find_a_successor_whose_long_term_memory_is_gone() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (m, s) = successor_deprecated_before_it_was_sent(&store, &stub);
+        store.delete(&m).unwrap();
+
+        stays_unsent_without_a_reconciliation(&store, &stub, &s);
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(sent(&store, &s), None, "still not at the hub");
+    }
+
+    /// Sequence 4. A short-term successor whose `supersedes` could not be
+    /// read: the push reads it as empty and resets it, S is not uploaded
+    /// and M is withdrawn by an item of its own. The reconciliation finds
+    /// S as the live end of M's chain.
+    #[test]
+    fn a_due_reconciliation_uploads_a_successor_whose_list_was_unreadable() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let m = ltm(&store, "m");
+        push(&store);
+        let s = stm(&store, "s");
+        store.mark_superseded(&m, &s).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE hub_outbox SET supersedes = 'not json' WHERE memory_id = ?1",
+                rusqlite::params![s],
+            )
+            .unwrap();
+        let report = push(&store);
+        assert_eq!((report.upserted, report.withdrawn), (0, 1));
+        assert_eq!(sent(&store, &m).as_deref(), Some(""), "M was withdrawn");
+        assert!(outbox_ids(&store).is_empty());
+
+        stays_unsent_without_a_reconciliation(&store, &stub, &s);
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(is_upsert_of(&items, &s), "{items:?}");
+        assert!(held(&store, &s));
+    }
+
+    /// X (long-term) replaced by P (short-term), uploaded; P deprecated and
+    /// withdrawn; with `x_deleted` X is then deleted; `rein hub enable
+    /// --reset`; P made active again. Returns `p`.
+    fn withdrawn_then_reset_then_live(
+        store: &SqliteStore,
+        stub: &StubServer,
+        x_deleted: bool,
+    ) -> String {
+        let x = ltm(store, "x");
+        push(store);
+        let p = stm(store, "p");
+        store.mark_superseded(&x, &p).unwrap();
+        assert_eq!(push(store).upserted, 1);
+        set_status(store, &p, "deprecated");
+        assert_eq!(push(store).withdrawn, 1);
+        if x_deleted {
+            store.delete(&x).unwrap();
+            push(store);
+        }
+        let opts = crate::hub::admin::EnableOptions {
+            hub_url: stub.url.clone(),
+            allow_http: false,
+            push_after_gc: false,
+            moved: false,
+            reset: true,
+        };
+        crate::hub::admin::enable_with(store, &config(), &opts, &settings().token).unwrap();
+        assert_eq!(sent_rows(store), 0, "the reset dropped every record");
+        push(store);
+        set_status(store, &p, "active");
+        p
+    }
+
+    /// Sequence 5, while the long-term memory P replaced still exists:
+    /// after the reset P has no record at the hub and is not uploaded when
+    /// it becomes live; the reconciliation finds it as the live end of X's
+    /// chain.
+    #[test]
+    fn a_due_reconciliation_uploads_a_memory_that_became_live_after_a_reset() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let p = withdrawn_then_reset_then_live(&store, &stub, false);
+
+        stays_unsent_without_a_reconciliation(&store, &stub, &p);
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(is_upsert_of(&items, &p), "{items:?}");
+        assert!(held(&store, &p));
+    }
+
+    /// Sequence 5 when nothing leads to P: the long-term memory it
+    /// replaced is gone and the reset emptied `hub_sent`. The
+    /// reconciliation runs and does not find it; it stays off the hub
+    /// until it becomes long-term.
+    #[test]
+    fn a_reconciliation_cannot_find_a_memory_live_after_a_reset_that_nothing_leads_to() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let p = withdrawn_then_reset_then_live(&store, &stub, true);
+
+        stays_unsent_without_a_reconciliation(&store, &stub, &p);
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(sent(&store, &p), None, "still not at the hub");
+
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET layer = 'LTM' WHERE id = ?1",
+                rusqlite::params![p],
+            )
+            .unwrap();
+        assert_eq!(push(&store).upserted, 1);
+        assert!(held(&store, &p));
+    }
+
+    /// The first push without a recorded time reconciles and records the
+    /// time, in the transaction of the marking; the pushes of the next 24
+    /// hours do not reconcile; one after that does.
+    #[test]
+    fn a_push_reconciles_once_and_then_not_again_for_a_day() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        ltm(&store, "one");
+        assert_eq!(push(&store).upserted, 1);
+        store
+            .conn()
+            .execute(
+                "DELETE FROM hub_state WHERE key = ?1",
+                rusqlite::params![state::KEY_LAST_RECONCILE_AT],
+            )
+            .unwrap();
+        let (requests, runs) = (stub.requests().len(), reconciles());
+
+        let started = chrono::Utc::now();
+        assert_eq!(push(&store).result, "ok");
+        assert_eq!(reconciles(), runs + 1, "no time recorded: due");
+        let first = reconciled_at(&store).expect("the time is recorded");
+        let at = chrono::DateTime::parse_from_rfc3339(&first).unwrap();
+        assert!(at >= started - chrono::Duration::seconds(1) && at <= chrono::Utc::now());
+        assert!(outbox_ids(&store).is_empty(), "what it marked was settled");
+        assert_eq!(stub.requests().len(), requests, "and nothing was sent");
+
+        for _ in 0..3 {
+            assert_eq!(push(&store).result, "ok");
+        }
+        assert_eq!(reconciles(), runs + 1, "not again within the day");
+        assert_eq!(reconciled_at(&store), Some(first.clone()));
+
+        let long_ago = reconcile_is_due(&store);
+        assert_eq!(push(&store).result, "ok");
+        assert_eq!(reconciles(), runs + 2);
+        let second = reconciled_at(&store).unwrap();
+        assert_ne!(second, long_ago);
+        assert!(chrono::DateTime::parse_from_rfc3339(&second).unwrap() >= at);
+        assert_eq!(stub.requests().len(), requests);
+    }
+
+    /// A dry run does not reconcile, due or not, and writes nothing.
+    #[test]
+    fn a_dry_run_does_not_reconcile() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let (_m, s) = successor_deprecated_before_it_was_sent(&store, &stub);
+        for stamp in [None, Some(())] {
+            match stamp {
+                None => {
+                    store
+                        .conn()
+                        .execute(
+                            "DELETE FROM hub_state WHERE key = ?1",
+                            rusqlite::params![state::KEY_LAST_RECONCILE_AT],
+                        )
+                        .unwrap();
+                }
+                Some(()) => {
+                    reconcile_is_due(&store);
+                }
+            }
+            let (before, runs) = (hub_tables(&store), reconciles());
+            let report = dry(&store);
+            assert_eq!((report.result, report.upserted), ("dry_run", 0));
+            assert_eq!(reconciles(), runs);
+            assert_eq!(hub_tables(&store), before, "nothing was written");
+        }
+        // The real push does, and uploads what the dry run did not count.
+        let items = push_with_a_due_reconciliation(&store, &stub);
+        assert!(is_upsert_of(&items, &s), "{items:?}");
+    }
+
+    /// A reconciliation that fails does not fail the push: one warning
+    /// without any value, the marking is rolled back with the time, the
+    /// push goes on with what was pending, and the next push tries again.
+    #[test]
+    fn a_failing_reconciliation_does_not_fail_the_push() {
+        let stub = accepting_stub();
+        let captured = Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // See `info_and_warn_lines_carry_no_url_token_or_memory_text`.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let (store, s, pending) = tracing::dispatcher::with_default(&capture, || {
+            let store = hub_store(&stub.url);
+            let (_m, s) = successor_deprecated_before_it_was_sent(&store, &stub);
+            let pending = ltm(&store, "pending anyway");
+            let long_ago = reconcile_is_due(&store);
+            let (requests, runs) = (stub.requests().len(), reconciles());
+
+            outbox::FAIL_RECONCILE.with(|fail| fail.set(true));
+            let report = push(&store);
+            outbox::FAIL_RECONCILE.with(|fail| fail.set(false));
+            assert_eq!(reconciles(), runs + 1, "it was tried");
+            assert_eq!((report.result, report.upserted), ("ok", 1));
+            let items = items_after(&stub, requests);
+            assert!(is_upsert_of(&items, &pending), "{items:?}");
+            assert_eq!(sent(&store, &s), None, "the marking was rolled back");
+            assert!(outbox_ids(&store).is_empty());
+            assert_eq!(reconciled_at(&store), Some(long_ago), "no time stored");
+            assert_eq!(last_result(&store).as_deref(), Some("ok"));
+            (store, s, pending)
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let warnings = log.matches("WARN").count();
+        assert_eq!(warnings, 1, "captured: {log}");
+        assert!(
+            log.contains("hub outbox reconciliation failed; the push goes on without it"),
+            "captured: {log}"
+        );
+        for secret in [s.as_str(), pending.as_str(), stub.url.as_str(), TOKEN] {
+            assert!(!log.contains(secret), "{secret:?} in a log line: {log}");
+        }
+
+        // Still due: the next push reconciles and uploads S.
+        let (requests, runs) = (stub.requests().len(), reconciles());
+        assert_eq!(push(&store).upserted, 1);
+        assert_eq!(reconciles(), runs + 1);
+        assert!(is_upsert_of(&items_after(&stub, requests), &s));
+        assert!(held(&store, &s));
+    }
+
+    /// `max_items` bounds what is sent. The rows a reconciliation marks
+    /// that resolve to nothing are settled without counting.
+    #[test]
+    fn rows_a_reconciliation_marks_and_that_need_nothing_do_not_count_as_items() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let ids: Vec<String> = (0..40)
+            .map(|n| ltm(&store, &format!("memory {n}")))
+            .collect();
+        assert_eq!(push(&store).upserted, 40);
+        // Edited while the switch was off: no trigger marked them.
+        state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
+        let mut by_id = ids.clone();
+        by_id.sort();
+        // The reconciliation marks in id order: the edits are the last
+        // three, behind 37 rows that need nothing.
+        let edited = &by_id[37..];
+        for id in edited {
+            set_content(&store, id, "edited while disabled");
+        }
+        state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
+        assert!(outbox_ids(&store).is_empty());
+        reconcile_is_due(&store);
+
+        let (requests, runs) = (stub.requests().len(), reconciles());
+        let first = push_limited(&store, 2);
+        assert_eq!((first.result, first.upserted), ("ok", 2));
+        assert_eq!(first.remaining, 1, "37 rows settled, 2 sent, 1 left");
+        let second = push_limited(&store, 2);
+        assert_eq!((second.upserted, second.remaining), (1, 0));
+        assert_eq!(reconciles(), runs + 1);
+        let items = items_after(&stub, requests);
+        let mut sent_ids: Vec<&str> = items
+            .iter()
+            .map(|item| item["origin_id"].as_str().unwrap())
+            .collect();
+        sent_ids.sort_unstable();
+        assert_eq!(sent_ids, edited);
+        assert_eq!(held_rows(&store), 40);
+    }
+
+    /// What a reconciliation costs when nothing is wrong: 5,000 long-term
+    /// memories, all held with their current hash. The push that
+    /// reconciles marks all of them, settles each as unchanged, sends no
+    /// request and ends `ok`. The figures are printed (`--nocapture`); no
+    /// time is asserted.
+    #[test]
+    fn a_reconciliation_over_five_thousand_held_memories_sends_nothing() {
+        const MEMORIES: usize = 5_000;
+        let dir = tempfile::tempdir().unwrap();
+        for on_file in [false, true] {
+            let stub = accepting_stub();
+            let store = if on_file {
+                file_store(&dir, &stub.url)
+            } else {
+                hub_store(&stub.url)
+            };
+            // One memory through the store, the others as copies of its
+            // row under ids of their own: 5,000 stores on a file take
+            // minutes, and the outbox trigger marks a copy all the same.
+            let template = ltm(&store, "a long-term memory");
+            let columns: Vec<String> = {
+                let mut stmt = store
+                    .conn()
+                    .prepare("SELECT name FROM pragma_table_info('memories') WHERE name <> 'id'")
+                    .unwrap();
+                let names = stmt
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                names
+            };
+            let columns = columns.join(", ");
+            let copies = store
+                .conn()
+                .execute(
+                    &format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                         INSERT INTO memories (id, {columns})
+                         SELECT printf('copy-%05d', i), {columns}
+                           FROM n, memories WHERE memories.id = ?1"
+                    ),
+                    rusqlite::params![template, (MEMORIES - 1) as i64],
+                )
+                .unwrap();
+            assert_eq!(copies, MEMORIES - 1);
+            let report = push(&store);
+            assert_eq!((report.result, report.upserted), ("ok", MEMORIES));
+            assert_eq!(held_rows(&store), MEMORIES as i64);
+            // Every `hub_sent` row: id, hash and time.
+            let sent_table = |store: &SqliteStore| -> Vec<(String, String, String)> {
+                let mut stmt = store
+                    .conn()
+                    .prepare(
+                        "SELECT memory_id, content_hash, sent_at FROM hub_sent ORDER BY memory_id",
+                    )
+                    .unwrap();
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                rows
+            };
+            let sent_before = sent_table(&store);
+            assert_eq!(sent_before.len(), MEMORIES);
+
+            // A push with nothing pending and no reconciliation, to compare.
+            let idle = std::time::Instant::now();
+            assert_eq!(push(&store).result, "ok");
+            let idle = idle.elapsed();
+
+            reconcile_is_due(&store);
+            let (requests, runs) = (stub.requests().len(), reconciles());
+            let marks = outbox::MARK_STATEMENTS.with(std::cell::Cell::get);
+            let started = std::time::Instant::now();
+            let report = push(&store);
+            let elapsed = started.elapsed();
+            let marks = outbox::MARK_STATEMENTS.with(std::cell::Cell::get) - marks;
+
+            assert_eq!(report.result, "ok");
+            assert_eq!(stub.requests().len(), requests, "no request");
+            assert_eq!(reconciles(), runs + 1, "the push reconciled");
+            assert_eq!(marks, 2 * MEMORIES, "two statements for each id");
+            assert_eq!(
+                (report.upserted, report.unchanged, report.remaining),
+                (0, 0, 0)
+            );
+            assert!(outbox_ids(&store).is_empty());
+            assert_eq!(sent_table(&store), sent_before, "`hub_sent` is untouched");
+            eprintln!(
+                "reconciliation push over {MEMORIES} held memories ({}): {elapsed:?}, \
+                 {marks} marking statements, 0 requests; a push with nothing to do: {idle:?}",
+                if on_file { "file" } else { "in memory" }
+            );
         }
     }
 }

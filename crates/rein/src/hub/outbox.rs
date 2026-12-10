@@ -313,12 +313,18 @@ fn listed_on(conn: &Connection, memory_id: &str) -> rusqlite::Result<Vec<String>
     Ok(stored.flatten().unwrap_or_default())
 }
 
-/// Carries(id): the hub holds or may hold it, or its outbox row says it
-/// replaces something, or it is a long-term memory. Decides whether a note
-/// is recorded. Narrower than what makes a live memory eligible
-/// ([`resolve_listed`]): a tombstone does not count here.
+/// Carries(id): `hub_sent` has a row for it (the hub holds it, may hold
+/// it, or held it until it was withdrawn: a tombstone), or its outbox row
+/// says it replaces something, or it is a long-term memory. Decides whether
+/// a note is recorded. The same three things make a live memory eligible
+/// ([`resolve_listed`]), so whatever stood for a fact at the hub hands its
+/// place on when it is superseded or deleted, also while it is itself a
+/// tombstone: a memory that was withdrawn, is live again and is superseded
+/// before it was sent again, and a withdrawn tip that is deleted.
 fn carries(conn: &Connection, memory_id: &str) -> rusqlite::Result<bool> {
-    if sent_state(conn, memory_id)?.is_held() || !listed_on(conn, memory_id)?.is_empty() {
+    if !matches!(sent_state(conn, memory_id)?, Sent::Unknown)
+        || !listed_on(conn, memory_id)?.is_empty()
+    {
         return Ok(true);
     }
     let layer: Option<String> = conn
@@ -572,8 +578,9 @@ pub(crate) fn in_transaction<T>(
     result
 }
 
-/// Marks what `rein hub enable` must look at again, and returns how many
-/// ids were marked. Safe to repeat.
+/// Marks what a reconciliation must look at again, and returns how many
+/// ids were marked. Safe to repeat. Called through [`reconcile`], by `rein
+/// hub enable` and by the push that finds a reconciliation due.
 ///
 /// - Every live long-term memory.
 /// - Every id in `hub_sent`, held, maybe held or tombstone. This catches
@@ -582,8 +589,15 @@ pub(crate) fn in_transaction<T>(
 /// - For every long-term memory that was superseded and whose
 ///   `superseded_by` chain ends in a live memory: that live memory, with
 ///   the superseded id added to its `supersedes` list. Supersedes from
-///   before the hub was ever enabled left no note, and a short-term
-///   successor would otherwise never be sent.
+///   before the hub was ever enabled left no note, and a note can be lost
+///   later (its row settled while the successor was not live, a list that
+///   could not be read): a short-term successor would otherwise never be
+///   sent.
+///
+/// A live short-term memory is therefore found in two ways only: it has a
+/// `hub_sent` row itself, or it is the live end of the chain of a
+/// superseded long-term memory whose row still exists. No chain is followed
+/// from a short-term id, and none from an id that is only in `hub_sent`.
 ///
 /// Not recoverable here: the sources of a consolidation done before the hub
 /// was ever enabled. Their rows are gone, and nothing says which memory
@@ -624,6 +638,48 @@ pub fn mark_for_reconciliation(store: &SqliteStore) -> ReinResult<usize> {
             }
         }
         Ok(marked.len())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread started a reconciliation ([`reconcile`]).
+    pub(crate) static RECONCILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// When a test sets it: a reconciliation on this thread fails after its
+    /// marking, before the time is stored.
+    pub(crate) static FAIL_RECONCILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The reconciliation, as `rein hub enable` runs it and as a push runs it
+/// when the last one is more than a day back
+/// ([`state::reconcile_due`]): [`mark_for_reconciliation`], and `at` (an
+/// RFC 3339 time) stored as `hub_state.last_reconcile_at`. One transaction,
+/// a savepoint in the caller's when there is one: the marks and the time
+/// are written together or not at all. Returns how many ids were marked.
+///
+/// It only marks. Nothing is reset, `hub_sent` is not written, and nothing
+/// is sent: the walk of a push then resolves each marked row like any
+/// other, and a row whose memory the hub holds with its current hash, and
+/// that replaces nothing the hub holds, resolves to nothing and is settled
+/// without a request. What it costs is that pass: two statements for each
+/// live long-term memory and each id in `hub_sent`, a walk along the chain
+/// of each replaced long-term memory (and a rewrite of the list of the live
+/// row it ends in), and then one resolution and one settling transaction
+/// for each marked row.
+pub fn reconcile(store: &SqliteStore, at: &str) -> ReinResult<usize> {
+    #[cfg(test)]
+    RECONCILES.with(|count| count.set(count.get() + 1));
+    let conn = store.conn();
+    in_transaction(conn, || {
+        let marked = mark_for_reconciliation(store)?;
+        #[cfg(test)]
+        if FAIL_RECONCILE.with(std::cell::Cell::get) {
+            return Err(crate::types::error::ReinError::Config(
+                "reconciliation made to fail".into(),
+            ));
+        }
+        state::set(conn, state::KEY_LAST_RECONCILE_AT, at)?;
+        Ok(marked)
     })
 }
 
@@ -2403,7 +2459,9 @@ mod tests {
             let now = store.get(&p).unwrap();
             assert!(now.superseded_by.is_none(), "{how}: P is live again");
             assert_eq!(now.layer, MemoryLayer::STM);
-            assert!(entry(&store, &p).supersedes.is_empty(), "{how}");
+            // The tip's tombstone counts: its place is noted on P. P's own
+            // tombstone would make it eligible without the note.
+            assert_eq!(entry(&store, &p).supersedes, vec![t.clone()], "{how}");
 
             let items = drain(&store);
             assert_eq!(upserted(&items), [p.clone()], "{how}: {items:?}");
@@ -2415,8 +2473,9 @@ mod tests {
     }
 
     /// The same with the switch off while the tip is deleted: no trigger
-    /// marks the predecessor, and `rein hub enable` finds it because it
-    /// marks every id in `hub_sent`.
+    /// marks the predecessor. The note, which does not depend on the
+    /// switch, does; and without the note a reconciliation finds it
+    /// because it marks every id in `hub_sent`.
     #[test]
     fn a_tombstoned_predecessor_resurrected_while_disabled_is_found_on_enable() {
         let store = enabled_store();
@@ -2427,7 +2486,15 @@ mod tests {
         assert!(drain(&store).is_empty());
         state::set(store.conn(), state::KEY_ENABLED, "0").unwrap();
         store.delete(&t).unwrap();
-        assert!(pending_entry(&store, &p).unwrap().is_none(), "not marked");
+        assert_eq!(entry(&store, &p).supersedes, vec![t.clone()], "noted");
+        // As if the note had not been recorded: nothing marks P.
+        store
+            .conn()
+            .execute(
+                "DELETE FROM hub_outbox WHERE memory_id = ?1",
+                rusqlite::params![p],
+            )
+            .unwrap();
         state::set(store.conn(), state::KEY_ENABLED, "1").unwrap();
         mark_for_reconciliation(&store).unwrap();
         assert_eq!(upserted(&drain(&store)), [p]);
@@ -2453,6 +2520,110 @@ mod tests {
         assert!(entry(&store, &successor).supersedes.is_empty());
         assert_eq!(upserted(&drain(&store)), [successor.clone()]);
         assert!(sent(&store, &successor).is_some_and(|hash| hash.len() == 64));
+    }
+
+    /// X (long-term, held) is replaced by P (short-term) and P by T before
+    /// anything was sent for P. T is uploaded, deprecated and withdrawn: its
+    /// list is settled away and it is a tombstone. When T is then deleted,
+    /// its tombstone still says that it stood for something at the hub, and
+    /// P, live again, takes that place although it was never sent itself.
+    #[test]
+    fn a_never_sent_predecessor_takes_the_place_of_a_withdrawn_tip_that_is_deleted() {
+        type Remove = fn(&SqliteStore, &str);
+        let removals: [(&str, Remove); 3] = [
+            ("delete", |store, t| store.delete(t).unwrap()),
+            ("prune", |store, t| {
+                store
+                    .conn()
+                    .execute(
+                        "UPDATE memories SET strength = 0.01 WHERE id = ?1",
+                        rusqlite::params![t],
+                    )
+                    .unwrap();
+                assert_eq!(store.prune_memories_only(0.5, false).unwrap(), 1);
+            }),
+            ("forget", |store, t| store.delete_forgetting(t).unwrap()),
+        ];
+        for (how, remove) in removals {
+            let store = enabled_store();
+            let x = ltm(&store, "x");
+            drain(&store);
+            let p = stm(&store, "p");
+            store.mark_superseded(&x, &p).unwrap();
+            let t = stm(&store, "t");
+            store.mark_superseded(&p, &t).unwrap();
+            assert_eq!(upserted(&drain(&store)), [t.clone()]);
+            assert_eq!(sent(&store, &p), None, "nothing was ever sent for P");
+            set_status(&store, &t, MemoryStatus::Deprecated);
+            let items = drain(&store);
+            assert_eq!(items.len(), 1);
+            assert_eq!(op(&items[0]), "withdraw");
+            assert_eq!(sent(&store, &t).as_deref(), Some(""), "a tombstone");
+            assert_eq!(outbox_len(&store), 0);
+
+            remove(&store, &t);
+            let now = store.get(&p).unwrap();
+            assert!(now.superseded_by.is_none(), "{how}: P is live");
+            assert_eq!(entry(&store, &p).supersedes, vec![t.clone()], "{how}");
+            let items = drain(&store);
+            assert_eq!(upserted(&items), [p.clone()], "{how}: {items:?}");
+            assert!(sent(&store, &p).is_some_and(|hash| hash.len() == 64));
+            assert_eq!(sent(&store, &t), None, "{how}: the tip's tombstone went");
+        }
+    }
+
+    /// P was at the hub, was withdrawn and is live again (a tombstone, not
+    /// sent again yet) when a short-term Q replaces it: Q takes P's place
+    /// and is uploaded. Its upsert names what the hub still holds, which is
+    /// not P.
+    #[test]
+    fn a_successor_of_a_live_tombstoned_memory_is_uploaded() {
+        // P's own entry lists nothing: only its tombstone says it counts.
+        let store = enabled_store();
+        let x = ltm(&store, "x");
+        drain(&store);
+        let p = stm(&store, "p");
+        store.mark_superseded(&x, &p).unwrap();
+        assert_eq!(upserted(&drain(&store)), [p.clone()]);
+        set_status(&store, &p, MemoryStatus::Deprecated);
+        drain(&store);
+        assert_eq!(sent(&store, &p).as_deref(), Some(""), "a tombstone");
+        set_status(&store, &p, MemoryStatus::Active);
+        assert!(entry(&store, &p).supersedes.is_empty());
+        let q = stm(&store, "q");
+        store.mark_superseded(&p, &q).unwrap();
+        assert_eq!(entry(&store, &q).supersedes, vec![p.clone()]);
+        let items = drain(&store);
+        assert_eq!(upserted(&items), [q.clone()], "{items:?}");
+        assert_eq!(items.len(), 1, "nothing is sent for P: {items:?}");
+        assert!(
+            ids(&items[0], "supersedes").is_empty(),
+            "nothing is held: {items:?}"
+        );
+        assert!(sent(&store, &q).is_some_and(|hash| hash.len() == 64));
+        assert_eq!(sent(&store, &p).as_deref(), Some(""));
+
+        // P's entry lists a held memory H as well: Q's upsert names H, the
+        // one id of the two the hub still holds.
+        let store = enabled_store();
+        let x = ltm(&store, "x");
+        let h = ltm(&store, "h");
+        drain(&store);
+        let p = stm(&store, "p");
+        store.mark_superseded(&x, &p).unwrap();
+        drain(&store);
+        set_status(&store, &p, MemoryStatus::Deprecated);
+        drain(&store);
+        set_status(&store, &p, MemoryStatus::Active);
+        store.mark_superseded(&h, &p).unwrap();
+        let q = stm(&store, "q");
+        store.mark_superseded(&p, &q).unwrap();
+        assert_eq!(entry(&store, &q).supersedes, vec![p.clone(), h.clone()]);
+        let items = drain(&store);
+        assert_eq!(upserted(&items), [q.clone()], "{items:?}");
+        assert_eq!(ids(&items[0], "supersedes"), vec![h.clone()]);
+        assert!(sent(&store, &q).is_some_and(|hash| hash.len() == 64));
+        assert_eq!(sent(&store, &h).as_deref(), Some(""), "removed with Q");
     }
 
     /// A tombstone never equals a hash: a live memory with one is sent

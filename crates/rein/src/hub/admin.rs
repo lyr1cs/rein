@@ -71,7 +71,9 @@ old hub are dropped)";
 /// none): while a push runs, `enable` reports that and changes nothing. The
 /// settings and the reconciliation marking are one transaction, so a
 /// failure leaves the database as it was. Safe to repeat with the same
-/// endpoint.
+/// endpoint. The marking is [`outbox::reconcile`], the one a push runs when
+/// the last reconciliation is more than a day back; it records its time in
+/// `last_reconcile_at`.
 ///
 /// Whether another URL is the same hub is not something a URL can say. When
 /// a hub URL is recorded and the new endpoint differs from it in scheme,
@@ -176,7 +178,9 @@ pub(crate) fn enable_with(
         if let Some(path) = &db_path {
             state::set(conn, state::KEY_DB_PATH, path)?;
         }
-        outbox::mark_for_reconciliation(store)?;
+        // Also records the time: the pushes of the next day do not
+        // reconcile again.
+        outbox::reconcile(store, &chrono::Utc::now().to_rfc3339())?;
         Ok((changed, reset))
     })?;
     Ok(EnableOutcome {
@@ -280,6 +284,9 @@ pub struct HubStatus {
     pub tombstones: usize,
     pub last_push_at: Option<String>,
     pub last_push_result: Option<String>,
+    /// When the outbox was last reconciled: by `rein hub enable`, or by a
+    /// push that found the last time more than a day back.
+    pub last_reconcile_at: Option<String>,
 }
 
 fn count(store: &SqliteStore, sql: &str) -> ReinResult<usize> {
@@ -320,6 +327,7 @@ pub(crate) fn status_with(
         )?,
         last_push_at: state::get(conn, state::KEY_LAST_PUSH_AT)?,
         last_push_result: state::get(conn, state::KEY_LAST_PUSH_RESULT)?,
+        last_reconcile_at: state::get(conn, state::KEY_LAST_RECONCILE_AT)?,
     })
 }
 
@@ -340,7 +348,8 @@ impl HubStatus {
              pending:       {}\n\
              held:          {}\n\
              tombstones:    {}\n\
-             last push:     {}\n",
+             last push:     {}\n\
+             reconciled:    {}\n",
             if self.enabled { "enabled" } else { "disabled" },
             self.hub_host.as_deref().unwrap_or("not set"),
             if self.token_present { "set" } else { "missing" },
@@ -349,6 +358,7 @@ impl HubStatus {
             self.held,
             self.tombstones,
             last,
+            self.last_reconcile_at.as_deref().unwrap_or("never"),
         )
     }
 }
@@ -1331,6 +1341,44 @@ mod tests {
 
     // ── status ──────────────────────────────────────────────────────────
 
+    /// `rein hub enable` reconciles, so it records the time: the pushes
+    /// of the next day do not reconcile again. Every enable does, a
+    /// repeated one and a reset included, and the time is part of the
+    /// transaction: a refused enable records none.
+    #[test]
+    fn enable_records_when_it_reconciled() {
+        let store = SqliteStore::in_memory().unwrap();
+        let refused = enable(&store, &ReinConfig::default(), &opts("ftp://hub.example"));
+        assert!(refused.is_err());
+        assert_eq!(get(&store, state::KEY_LAST_RECONCILE_AT), None);
+        assert_eq!(
+            status(&store, &ReinConfig::default())
+                .unwrap()
+                .last_reconcile_at,
+            None
+        );
+
+        let runs = outbox::RECONCILES.with(std::cell::Cell::get);
+        let started = chrono::Utc::now() - chrono::Duration::seconds(1);
+        enable(&store, &ReinConfig::default(), &opts("https://hub.example")).unwrap();
+        assert_eq!(outbox::RECONCILES.with(std::cell::Cell::get), runs + 1);
+        let at = get(&store, state::KEY_LAST_RECONCILE_AT).expect("recorded");
+        let parsed = chrono::DateTime::parse_from_rfc3339(&at).unwrap();
+        assert!(parsed >= started && parsed <= chrono::Utc::now());
+        assert!(!state::reconcile_due(Some(&at), chrono::Utc::now()));
+        let shown = status(&store, &ReinConfig::default()).unwrap();
+        assert_eq!(shown.last_reconcile_at.as_deref(), Some(at.as_str()));
+        assert!(shown.render().contains(&format!("reconciled:    {at}\n")));
+
+        for again in [opts("https://hub.example"), reset("https://hub.example")] {
+            state::set(store.conn(), state::KEY_LAST_RECONCILE_AT, "long ago").unwrap();
+            enable(&store, &ReinConfig::default(), &again).unwrap();
+            let at = get(&store, state::KEY_LAST_RECONCILE_AT).unwrap();
+            assert!(chrono::DateTime::parse_from_rfc3339(&at).is_ok(), "{at}");
+        }
+        assert_eq!(outbox::RECONCILES.with(std::cell::Cell::get), runs + 3);
+    }
+
     #[test]
     fn status_of_a_database_that_never_enabled_hub_sync() {
         let store = SqliteStore::in_memory().unwrap();
@@ -1347,6 +1395,7 @@ mod tests {
                 tombstones: 0,
                 last_push_at: None,
                 last_push_result: None,
+                last_reconcile_at: None,
             }
         );
         assert_eq!(
@@ -1358,7 +1407,8 @@ mod tests {
              pending:       0\n\
              held:          0\n\
              tombstones:    0\n\
-             last push:     never\n"
+             last push:     never\n\
+             reconciled:    never\n"
         );
     }
 
@@ -1383,6 +1433,12 @@ mod tests {
         }
         state::set(conn, state::KEY_LAST_PUSH_AT, "2026-12-10T08:00:00+00:00").unwrap();
         state::set(conn, state::KEY_LAST_PUSH_RESULT, "unreachable").unwrap();
+        state::set(
+            conn,
+            state::KEY_LAST_RECONCILE_AT,
+            "2026-12-09T07:30:00+00:00",
+        )
+        .unwrap();
 
         let s = status(&store, &with_token()).unwrap();
         assert!(s.enabled && s.token_present && s.push_after_gc);
@@ -1398,7 +1454,8 @@ mod tests {
              pending:       2\n\
              held:          3\n\
              tombstones:    1\n\
-             last push:     unreachable at 2026-12-10T08:00:00+00:00\n"
+             last push:     unreachable at 2026-12-10T08:00:00+00:00\n\
+             reconciled:    2026-12-09T07:30:00+00:00\n"
         );
         let json = serde_json::to_string(&s).unwrap();
         for output in [text.as_str(), json.as_str()] {
@@ -1410,6 +1467,7 @@ mod tests {
         assert_eq!(parsed["hub_host"], "hub.example");
         assert_eq!(parsed["token_present"], true);
         assert_eq!(parsed["last_push_result"], "unreachable");
+        assert_eq!(parsed["last_reconcile_at"], "2026-12-09T07:30:00+00:00");
     }
 
     #[test]
