@@ -2504,7 +2504,7 @@ fn the_handlers_receive_leaves_the_scrub_for_after_the_answer() {
     let received =
         receive_answering_first(&store, &config(), A, &request(vec![forget("a1", 2)])).unwrap();
     assert_eq!(statuses(&received.response).len(), 1);
-    assert!(received.scrub_pending);
+    assert!(received.left.scrub_pending);
     assert!(!received.busy);
     assert_eq!(
         SCRUBS.with(|count| count.get()),
@@ -2525,7 +2525,7 @@ fn the_handlers_receive_leaves_the_scrub_for_after_the_answer() {
     let received =
         receive_answering_first(&store, &config(), A, &request(vec![upsert("a2", 3, "x y")]))
             .unwrap();
-    assert!(!received.scrub_pending);
+    assert!(!received.left.scrub_pending);
 }
 
 /// More recorded index refreshes than one pass over them takes: they are
@@ -2833,4 +2833,221 @@ fn an_hnsw_failure_leaves_a_record_that_does_not_reindex_tantivy() {
     assert_eq!(batches(), before + 1);
     assert!(!in_hnsw(&dir, &id));
     assert_eq!(pending_keys(&store), Vec::<String>::new());
+}
+
+// ── the background settle ──────────────────────────────────────────────
+
+fn file_config(dir: &tempfile::TempDir) -> ReinConfig {
+    let mut config = config();
+    config.database.path = dir.path().join("hub.db").to_string_lossy().into_owned();
+    config.embedding.dimensions = 8;
+    config.embedding.provider = "none".into();
+    config
+}
+
+/// Waits until `done` says so; fails after ten seconds.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < give_up, "never: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn settle_threads(store: &SqliteStore) -> usize {
+    SETTLE_THREADS
+        .lock()
+        .unwrap()
+        .get(store.db_path())
+        .copied()
+        .unwrap_or(0)
+}
+
+fn settle_is_queued(store: &SqliteStore) -> bool {
+    settle_queued(store.db_path())
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The handler's receive does not wait for the index gate. While another
+/// thread of the process holds it (a scrub that rewrites segments), the
+/// request is answered with its index work left recorded.
+#[test]
+fn the_handlers_receive_does_not_wait_for_the_index_gate() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    let gate = index_gate(&store);
+    let held = gate.lock().unwrap();
+    let path = dir.path().join("hub.db");
+    let (done, answered) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let store = SqliteStore::new(&path, "test-model", 8).unwrap();
+        let received = receive_answering_first(
+            &store,
+            &config(),
+            A,
+            &request(vec![upsert("a1", 1, "the okapi fact")]),
+        );
+        let _ = done.send(received.map(|received| received.left));
+    });
+    let left = answered.recv_timeout(std::time::Duration::from_secs(5));
+    drop(held);
+    worker.join().unwrap();
+    let left = left.expect("the answer waited for the index gate").unwrap();
+    assert_eq!(left.reindex_pending, 1, "left recorded");
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(tantivy_hits(&dir, "okapi").len(), 1);
+}
+
+/// A request that stopped because the database was busy says what is
+/// recorded as still to do, the scrub of an earlier forget included.
+#[test]
+fn a_request_that_stopped_busy_reports_what_is_still_recorded() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    store
+        .conn()
+        .busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    let other = open(&dir);
+    let received = with_before_item(
+        store.db_path(),
+        move |_| {
+            other.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        },
+        || {
+            receive_answering_first(&store, &config(), B, &request(vec![upsert("b1", 1, "x y")]))
+                .unwrap()
+        },
+    );
+    assert!(received.busy);
+    assert!(received.left.scrub_pending, "{:?}", received.left);
+    assert_eq!(received.left.reindex_pending, 1);
+}
+
+/// A request that stopped at a revoked device is reported to the handler
+/// with what is recorded as still to do for the items applied before.
+#[test]
+fn a_request_that_stopped_at_a_revoked_device_reports_what_is_still_recorded() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+    let operator = open(&dir);
+    let received = with_before_item(
+        store.db_path(),
+        move |index| {
+            if index == 1 {
+                crate::hub::server::devices::revoke(&operator, "name-0").unwrap();
+            }
+        },
+        || {
+            receive_answering_first(
+                &store,
+                &config(),
+                A,
+                &request(vec![forget("a1", 2), upsert("a2", 3, "another fact")]),
+            )
+        },
+    );
+    let received = received.expect("the handler is told, not failed");
+    assert!(received.device_not_active);
+    assert_eq!(received.response.results.len(), 1);
+    assert!(received.left.scrub_pending, "{:?}", received.left);
+    assert!(tantivy_hits(&dir, "okapi").is_empty());
+}
+
+/// The records could not be read: that counts as work still to do.
+#[test]
+fn records_that_cannot_be_read_count_as_pending() {
+    let store = hub();
+    store.conn().execute_batch("DROP TABLE hub_state").unwrap();
+    let left = pending(store.conn());
+    assert!(left.unread);
+    assert!(!left.is_done());
+    assert!(settle(&store).unread);
+}
+
+/// A background settle that could not finish (a reader kept the
+/// write-ahead log) tries again on its own until the records are gone.
+#[test]
+fn a_background_settle_tries_again_until_the_records_are_gone() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let reader = rusqlite::Connection::open(dir.path().join("hub.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+        .unwrap();
+
+    settle_later_with(&file_config(&dir), SOON, SOON);
+    wait_until("the index work is done", || {
+        pending_keys(&store) == ["scrub_pending"]
+    });
+    assert!(
+        settle_is_queued(&store),
+        "it stays queued while work is left"
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    wait_until("the scrub is done", || pending_keys(&store).is_empty());
+    wait_until("the thread has ended", || !settle_is_queued(&store));
+    assert_eq!(settle_threads(&store), 1);
+    assert_eq!(wal_bytes(&dir), 0);
+}
+
+/// Asked for again and again while one is running, the background settle
+/// stays one thread per database.
+#[test]
+fn a_background_settle_is_one_thread_however_often_it_is_asked_for() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    let gate = index_gate(&store);
+    let held = gate.lock().unwrap();
+    let config = file_config(&dir);
+    settle_later_with(&config, SOON, SOON);
+    wait_until("the thread has started", || settle_threads(&store) == 1);
+    for _ in 0..4 {
+        settle_later_with(&config, SOON, SOON);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert_eq!(settle_threads(&store), 1);
+    drop(held);
+    wait_until("everything is settled", || pending_keys(&store).is_empty());
+    wait_until("the thread has ended", || !settle_is_queued(&store));
+    assert_eq!(settle_threads(&store), 1);
+}
+
+/// A removal committed while the background settle is at work, whose
+/// request asks for a settle as every request does, is done by the thread
+/// that is running: it looks at the records again before it ends.
+#[test]
+fn a_removal_recorded_while_the_background_settle_runs_is_not_stranded() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(
+        &store,
+        A,
+        vec![
+            upsert("a1", 1, "the okapi fact"),
+            upsert("a2", 2, "the quagga fact"),
+        ],
+    );
+    apply_request(&store, &config(), A, &request(vec![forget("a1", 3)])).unwrap();
+    let config_later = file_config(&dir);
+    let path = dir.path().join("hub.db");
+    AFTER_INDEX_SETTLE.lock().unwrap().insert(
+        store.db_path().to_path_buf(),
+        Box::new({
+            let config_later = config_later.clone();
+            move || {
+                let other = SqliteStore::new(&path, "test-model", 8).unwrap();
+                apply_request(&other, &config(), A, &request(vec![forget("a2", 4)])).unwrap();
+                settle_later_with(&config_later, SOON, SOON);
+            }
+        }),
+    );
+    settle_later_with(&config_later, SOON, SOON);
+    wait_until("everything is settled", || pending_keys(&store).is_empty());
+    wait_until("the thread has ended", || !settle_is_queued(&store));
+    assert_eq!(settle_threads(&store), 1);
+    assert_eq!(tantivy_term_frequency(&dir, "quagga"), 0);
 }

@@ -1590,6 +1590,45 @@ fn s14_a_forget_is_answered_before_its_scrub_which_then_runs_on_its_own() {
     w.hub.assert_verified();
 }
 
+/// A request that ends 401 because its device was revoked while it was
+/// applied leaves the scrub of the forget it applied before that recorded,
+/// and the server runs it after the answer like any other.
+#[test]
+fn s14b_what_a_request_that_ended_401_left_recorded_is_settled_after_the_answer() {
+    let w = world(AuthPolicy::BearerRequired);
+    let id = w.a.ltm("s14b: a memory device a will forget");
+    assert_eq!(w.a.push().upserted, 1);
+    w.a.forget(&id);
+    w.a.ltm("s14b: a memory that is never delivered");
+    let config = w.hub.config.clone();
+    let report = with_before_item(
+        &w.hub,
+        move |index| {
+            if index == 1 {
+                devices::revoke(&config.open_store().unwrap(), "device-a").unwrap();
+            }
+        },
+        || w.a.push(),
+    );
+    assert_eq!(report.result, "unauthorized", "{report:?}");
+    assert_eq!(
+        w.hub.rows(
+            "SELECT COUNT(*) FROM hub_audit WHERE action = 'forget'",
+            &[]
+        )[0][0],
+        "1",
+        "the forget was applied before the device was revoked"
+    );
+    w.hub.wait_for_the_scrub();
+    assert_eq!(
+        w.hub.rows(
+            "SELECT COUNT(*) FROM hub_state WHERE key LIKE 'reindex:%'",
+            &[]
+        )[0][0],
+        "0"
+    );
+}
+
 // ── a push without a device ────────────────────────────────────────────
 
 /// One HTTP/1.1 request over a connection of its own: status and body.
@@ -1620,6 +1659,73 @@ fn raw_post(hub: &HubServer, path: &str, headers: &[(&str, &str)], body: &str) -
         .unwrap_or_else(|| panic!("no status line: {answer:?}"));
     let body = answer.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
     (status, body)
+}
+
+/// While one push of a device is being applied, a second push of the same
+/// device is answered 503 and applied not at all; another device's push
+/// goes through; and once the first has ended the device pushes again.
+#[test]
+fn s14c_a_device_has_one_push_in_flight_and_a_second_is_told_to_try_later() {
+    let hub = HubServer::start(AuthPolicy::BearerRequired);
+    let a = hub.add_device("device-a");
+    let b = hub.add_device("device-b");
+    let headers = |token: &str| {
+        vec![
+            ("x-rein-action".to_string(), "1".to_string()),
+            ("authorization".to_string(), format!("Bearer {token}")),
+        ]
+    };
+    let post = |token: &str, origin_id: &str| {
+        let headers = headers(token);
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        raw_post(
+            &hub,
+            "/api/sync/push",
+            &headers,
+            &format!(
+                r#"{{"protocol":1,"items":[{{"op":"withdraw","origin_id":"{origin_id}","rev":1}}]}}"#
+            ),
+        )
+    };
+    let (entered, has_entered) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let mut first = true;
+    with_before_item(
+        &hub,
+        move |_| {
+            if std::mem::replace(&mut first, false) {
+                let _ = entered.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(20));
+            }
+        },
+        || {
+            std::thread::scope(|scope| {
+                let pushing = scope.spawn(|| post(&a.token, "first"));
+                has_entered
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the first push is being applied");
+                let (status, body) = post(&a.token, "second");
+                assert_eq!(status, 503, "{body}");
+                if crate::mcp::rest::most_pushes_in_flight() > 1 {
+                    assert_eq!(post(&b.token, "other").0, 200);
+                }
+                release.send(()).unwrap();
+                assert_eq!(pushing.join().unwrap().0, 200);
+            })
+        },
+    );
+    assert_eq!(
+        hub.rows(
+            "SELECT origin_id FROM hub_uploads WHERE device_id = ?1 ORDER BY origin_id",
+            &[&a.device_id]
+        ),
+        [["first"]],
+        "the refused push was not applied"
+    );
+    assert_eq!(post(&a.token, "second").0, 200, "and is taken afterwards");
 }
 
 /// M3: a push without a device's token gets the one JSON 401 of the push

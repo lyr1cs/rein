@@ -432,8 +432,7 @@ pub fn settle_at_start(config: &ReinConfig) {
             return;
         }
     };
-    let recorded = pending(store.conn());
-    if recorded.is_done() || recorded.unread {
+    if pending(store.conn()).is_done() {
         return;
     }
     let left = settle(&store);
@@ -444,56 +443,185 @@ pub fn settle_at_start(config: &ReinConfig) {
     );
 }
 
-/// The databases for which a [`settle`] is waiting to start on its own
-/// thread, by path.
-static SETTLE_QUEUED: std::sync::Mutex<BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(BTreeSet::new());
+/// The databases a background [`settle`] is queued or running for, by
+/// path, each with whether it was asked for again since its thread last
+/// began a run.
+struct SettleQueue {
+    waiting: std::sync::Mutex<BTreeMap<std::path::PathBuf, bool>>,
+    /// Wakes a thread that waits before its next try.
+    asked: std::sync::Condvar,
+}
 
-/// Has [`settle`] run on a thread of its own, so that the caller can
-/// answer first. At most one waits to start at a time; one that starts
-/// does everything recorded by then. A plain thread the server never
-/// joins, not a task of the runtime's blocking pool, which a shutdown
-/// would wait for: if the process ends first, the record in the database
-/// stays and the next request or start settles it.
-pub fn settle_later(config: &ReinConfig) {
-    let queued = || {
-        SETTLE_QUEUED
+static SETTLE_QUEUE: SettleQueue = SettleQueue {
+    waiting: std::sync::Mutex::new(BTreeMap::new()),
+    asked: std::sync::Condvar::new(),
+};
+
+impl SettleQueue {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, BTreeMap<std::path::PathBuf, bool>> {
+        self.waiting
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    };
-    let path = config.resolve_db_path();
-    if !queued().insert(path.clone()) {
-        return;
-    }
-    let config = config.clone();
-    let started = path.clone();
-    let spawned = std::thread::Builder::new()
-        .name("rein-hub-scrub".to_string())
-        .spawn(move || {
-            // Taken off before the work: a removal recorded while this runs
-            // gets a run of its own.
-            queued().remove(&started);
-            match config.open_store() {
-                Ok(store) => {
-                    settle(&store);
-                }
-                Err(error) => {
-                    tracing::debug!(error = %error, "the store did not open for a scrub");
-                }
-            }
-        });
-    if spawned.is_err() {
-        queued().remove(&path);
-        tracing::warn!("no thread for the scrub after a forget; the next request runs it");
     }
 }
 
-/// [`settle`] without the scrub: for a caller that answers first and has
-/// the scrub run afterwards ([`receive_answering_first`]).
+/// Whether a background settle is queued or running for the database.
+#[cfg(test)]
+pub(crate) fn settle_queued(path: &std::path::Path) -> bool {
+    SETTLE_QUEUE.waiting().contains_key(path)
+}
+
+/// The first wait of a background settle that left work. Each further
+/// one is twice as long, up to [`SETTLE_RETRY_MOST`].
+const SETTLE_RETRY_FIRST: std::time::Duration = SCRUB_CHECKPOINT_WAIT;
+/// The longest wait between two tries of a background settle. What keeps
+/// a settle from finishing (a reader on the write-ahead log, an index
+/// writer another process holds, a rebuild of the index) ends on its own;
+/// a try that finds it still there costs one short wait for the database
+/// and at most one wait for the index writer.
+const SETTLE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+
+// Per database file: how many background settle threads were started.
+#[cfg(test)]
+pub(crate) static SETTLE_THREADS: std::sync::Mutex<BTreeMap<std::path::PathBuf, usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Has [`settle`] run on a thread of its own, so that the caller can
+/// answer first. One thread per database at a time. It runs [`settle`]
+/// and, while work is left recorded, waits and runs it again, each wait
+/// twice as long as the one before up to a minute, until nothing is
+/// recorded any more or the process ends. A call while it runs or waits
+/// has it run once more at once; before it ends it looks at the records
+/// again under the queue's lock, so what a request recorded meanwhile is
+/// not left behind.
+///
+/// A plain thread the server never joins, not a task of the runtime's
+/// blocking pool, which a shutdown would wait for: if the process ends
+/// first, the records in the database stay and the next request, operator
+/// command or start settles them.
+pub fn settle_later(config: &ReinConfig) {
+    settle_later_with(config, SETTLE_RETRY_FIRST, SETTLE_RETRY_MOST)
+}
+
+/// [`settle_later`] with the first and the longest wait between tries.
+fn settle_later_with(
+    config: &ReinConfig,
+    first_wait: std::time::Duration,
+    longest_wait: std::time::Duration,
+) {
+    let path = config.resolve_db_path();
+    {
+        let mut waiting = SETTLE_QUEUE.waiting();
+        if let Some(again) = waiting.get_mut(&path) {
+            *again = true;
+            SETTLE_QUEUE.asked.notify_all();
+            return;
+        }
+        waiting.insert(path.clone(), false);
+    }
+    let config = config.clone();
+    let queued = path.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rein-hub-settle".to_string())
+        .spawn(move || settle_until_done(&config, &queued, first_wait, longest_wait));
+    if spawned.is_err() {
+        SETTLE_QUEUE.waiting().remove(&path);
+        tracing::warn!(
+            "no thread for the hub's index and scrub work; the next request or start does it"
+        );
+    }
+}
+
+/// The body of the background settle's thread ([`settle_later`]).
+fn settle_until_done(
+    config: &ReinConfig,
+    path: &std::path::Path,
+    first_wait: std::time::Duration,
+    longest_wait: std::time::Duration,
+) {
+    #[cfg(test)]
+    {
+        *SETTLE_THREADS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(path.to_path_buf())
+            .or_default() += 1;
+    }
+    let mut wait = first_wait;
+    let mut warned = false;
+    loop {
+        if let Some(again) = SETTLE_QUEUE.waiting().get_mut(path) {
+            *again = false;
+        }
+        // A database that is gone has nothing to settle, and is not
+        // created here.
+        let left = if path.to_str() != Some(":memory:") && !path.exists() {
+            Settled::default()
+        } else {
+            match config.open_store() {
+                Ok(store) => settle(&store),
+                Err(error) => {
+                    tracing::debug!(error = %error, "the store did not open to settle hub work");
+                    Settled {
+                        unread: true,
+                        ..Settled::default()
+                    }
+                }
+            }
+        };
+        let mut waiting = SETTLE_QUEUE.waiting();
+        let asked_again = waiting.get(path).copied().unwrap_or(false);
+        if left.is_done() && !asked_again {
+            waiting.remove(path);
+            return;
+        }
+        if asked_again {
+            wait = first_wait;
+            continue;
+        }
+        if !warned {
+            warned = true;
+            tracing::warn!(
+                reindex_pending = left.reindex_pending,
+                scrub_pending = left.scrub_pending,
+                "hub index or scrub work could not be finished; it stays recorded and is \
+                 tried again until it is done"
+            );
+        }
+        let (waiting, _) = SETTLE_QUEUE
+            .asked
+            .wait_timeout_while(waiting, wait, |waiting| {
+                !waiting.get(path).copied().unwrap_or(false)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(waiting);
+        wait = wait.saturating_mul(2).min(longest_wait);
+    }
+}
+
+/// [`settle`] without the scrub: the index work alone, for an operator
+/// command between its batches.
 pub fn settle_indexes_only(store: &SqliteStore) -> Settled {
     let gate = index_gate(store);
     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     settle_gated(store, REINDEX_PASS, false)
+}
+
+/// [`settle_indexes_only`] for a caller that must not wait: the end of a
+/// request ([`receive_answering_first`]). When another thread of this
+/// process holds the index gate (a scrub that rewrites segments can hold
+/// it for seconds), nothing is done here and the records stay; the caller
+/// has [`settle_later`] do the work.
+fn settle_indexes_unless_held(store: &SqliteStore) -> Settled {
+    let gate = index_gate(store);
+    let held = match gate.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return pending(store.conn()),
+    };
+    let left = settle_gated(store, REINDEX_PASS, false);
+    drop(held);
+    left
 }
 
 /// The index half of [`settle`]: goes through every recorded refresh,
@@ -681,7 +809,11 @@ pub fn receive(
     device_id: &str,
     request: &PushRequest,
 ) -> ReinResult<PushResponse> {
-    receive_with(store, config, device_id, request, true).map(|received| received.response)
+    let received = receive_with(store, config, device_id, request, true)?;
+    if received.device_not_active {
+        return Err(device_not_active());
+    }
+    Ok(received.response)
 }
 
 /// What [`receive_answering_first`] did.
@@ -692,16 +824,27 @@ pub struct Received {
     /// another connection ([`Stopped::Busy`]): a write right after it
     /// would wait for the same lock.
     pub busy: bool,
-    /// The scrub measures are recorded as still to do: the caller has
-    /// [`settle`] run once the answer is on its way.
-    pub scrub_pending: bool,
+    /// The request stopped at an item that found its device revoked or
+    /// without a row ([`Stopped::DeviceNotActive`]): the caller answers as
+    /// it does a request without a device. The items before it stay
+    /// applied.
+    pub device_not_active: bool,
+    /// What is recorded as still to do when the answer leaves. When it is
+    /// anything, the caller has [`settle`] run once the answer is on its
+    /// way ([`settle_later`]).
+    pub left: Settled,
 }
 
-/// [`receive`] for a caller that answers before the scrub runs: the side
-/// indexes are brought up to date here, and the scrub, which rewrites
-/// index segments and can take seconds, is left recorded
-/// ([`KEY_SCRUB_PENDING`]) for a [`settle`] the caller starts after the
-/// answer. If that never runs, the next request's does it.
+/// [`receive`] for a caller that answers before the scrub runs, and that
+/// must not wait long before it answers. The side indexes are brought up
+/// to date here unless another thread of the process holds the index gate
+/// ([`settle_indexes_unless_held`]); the scrub, which rewrites index
+/// segments and can take seconds, is left recorded
+/// ([`KEY_SCRUB_PENDING`]). The answer says what is left
+/// ([`Received::left`]), also for a request that stopped at a busy
+/// database or a revoked device, and the caller starts [`settle_later`]
+/// for it. If that never runs, the next request, operator command or
+/// server start does the work.
 pub fn receive_answering_first(
     store: &SqliteStore,
     config: &ReinConfig,
@@ -720,30 +863,22 @@ fn receive_with(
 ) -> ReinResult<Received> {
     let outcome = apply_request(store, config, device_id, request)?;
     let busy = outcome.stopped == Some(Stopped::Busy);
-    let settled = if busy {
-        // The records of what there is to do cannot be removed while the
-        // database is held by someone else: the indexes are refreshed for
-        // what this request changed, and the next request settles.
-        let gate = index_gate(store);
-        let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        refresh_indexes(store, &outcome.changed);
-        Settled {
-            reindex_pending: outcome.changed.len(),
-            scrub_pending: false,
-            unread: false,
-        }
-    } else if scrub_now {
-        settle(store)
-    } else {
+    // After a request that stopped because the database is held by
+    // someone else the scrub is not tried: its checkpoint would wait for
+    // the same connection. The index work is, and its records stay if
+    // they cannot be removed.
+    let left = if !scrub_now {
+        settle_indexes_unless_held(store)
+    } else if busy {
         settle_indexes_only(store)
+    } else {
+        settle(store)
     };
-    if outcome.stopped == Some(Stopped::DeviceNotActive) {
-        return Err(device_not_active());
-    }
     Ok(Received {
         response: outcome.response,
         busy,
-        scrub_pending: settled.scrub_pending,
+        device_not_active: outcome.stopped == Some(Stopped::DeviceNotActive),
+        left,
     })
 }
 
@@ -848,15 +983,15 @@ pub fn scrub_after_forget(store: &SqliteStore) -> bool {
         Ok(_) => {
             tracing::warn!(
                 "the write-ahead log could not be emptied after a forget: another connection \
-                 is using it; it is tried again at the end of the next request"
+                 is using it; the scrub stays recorded and is tried again"
             );
             false
         }
         Err(error) => {
             tracing::debug!(error = %error, "checkpoint after a forget failed");
             tracing::warn!(
-                "the write-ahead log could not be emptied after a forget; it is tried again \
-                 at the end of the next request"
+                "the write-ahead log could not be emptied after a forget; the scrub stays \
+                 recorded and is tried again"
             );
             false
         }

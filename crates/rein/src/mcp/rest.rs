@@ -794,6 +794,57 @@ pub(crate) fn push_unavailable() -> BoxedResponse {
     )
 }
 
+/// How many pushes one database has applied at a time, over all devices:
+/// one fewer than the threads the runtime serves requests on (the
+/// machine's available parallelism), and at least one. A push is applied
+/// on the thread that serves it and keeps it for as long as its items
+/// take, so this leaves a thread for every other request.
+pub(crate) fn most_pushes_in_flight() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .max(1)
+}
+
+/// The pushes being applied now, as `(database, device)`.
+static PUSHES_IN_FLIGHT: std::sync::Mutex<
+    std::collections::BTreeSet<(std::path::PathBuf, String)>,
+> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The right to apply one push: held while its items are applied, given
+/// back when it is dropped.
+struct PushSlot(Option<(std::path::PathBuf, String)>);
+
+impl Drop for PushSlot {
+    fn drop(&mut self) {
+        if let Some(key) = self.0.take() {
+            PUSHES_IN_FLIGHT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
+        }
+    }
+}
+
+/// Takes the slot for a push of `device_id` on the database at `path`.
+/// `None` while that device has a push in flight there, and while `most`
+/// pushes are in flight on that database: the request is then answered
+/// 503 without being applied, which a device takes as "try later". A
+/// device pushes one request at a time, so its own pushes never meet the
+/// first rule.
+fn take_push_slot(path: &std::path::Path, device_id: &str, most: usize) -> Option<PushSlot> {
+    let mut in_flight = PUSHES_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (path.to_path_buf(), device_id.to_string());
+    if in_flight.contains(&key) || in_flight.iter().filter(|(db, _)| db == path).count() >= most {
+        return None;
+    }
+    in_flight.insert(key.clone());
+    Some(PushSlot(Some(key)))
+}
+
 /// `POST /api/sync/push`: a device of this hub uploads (`hub/server/`).
 ///
 /// In this order:
@@ -803,15 +854,21 @@ pub(crate) fn push_unavailable() -> BoxedResponse {
 /// 2. a body that is not a push request → 400, one in another protocol
 ///    version → 400, and one with more than `ingest::MAX_REQUEST_ITEMS`
 ///    items → 400 (no device sends that many);
-/// 3. a database that is not a hub, or lacks a hub server table → 503;
-/// 4. the items are applied (`ingest::receive`) and the answer is 200 with
-///    one result per item that was applied or refused, never cached. A
-///    request that stopped at an item that found the database busy is
-///    answered the same way, with the results up to there. One whose
-///    device was revoked or removed while it was applied is answered 401
-///    like any request without a device; what was applied before stays.
-///    The side indexes are up to date when the answer leaves; the scrub
-///    after a forget runs after it (`ingest::receive_answering_first`).
+/// 3. the device has a push in flight already, or as many pushes are in
+///    flight on this database as it takes at a time
+///    ([`take_push_slot`]) → 503, nothing applied;
+/// 4. a database that is not a hub, or lacks a hub server table → 503;
+/// 5. the items are applied (`ingest::receive_answering_first`) and the
+///    answer is 200 with one result per item that was applied or refused,
+///    never cached. A request that stopped at an item that found the
+///    database busy is answered the same way, with the results up to
+///    there. One whose device was revoked or removed while it was applied
+///    is answered 401 like any request without a device; what was applied
+///    before stays. The side indexes are brought up to date before the
+///    answer leaves, unless another thread of the server is at work on
+///    them; then, and for the scrub after a forget, the work is left
+///    recorded and done after the answer (`ingest::settle_later`), which
+///    tries again until nothing is recorded any more.
 ///
 /// A failure inside the server is a 500 with a fixed text. Who is asking
 /// is settled before any answer that says what this database is. The
@@ -845,6 +902,13 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
         );
         error_response(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_MESSAGE)
     };
+    let Some(_slot) = take_push_slot(
+        &config.resolve_db_path(),
+        &device_id,
+        most_pushes_in_flight(),
+    ) else {
+        return unavailable();
+    };
     tokio::task::block_in_place(|| {
         let store = match config.open_store() {
             Ok(store) => store,
@@ -867,22 +931,26 @@ fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) 
             Err(error) if error.kind() == crate::types::OpsErrorKind::Conflict => {
                 return unavailable()
             }
-            // The device was revoked or removed while its request was
-            // applied: the items before that stay, the rest is refused.
-            Err(error) if ingest::is_device_not_active(&error) => return push_unauthorized(),
             Err(error) => return failed("receive", &error),
         };
+        // Whatever the answer: what the request left recorded for the
+        // side indexes or the scrub is done once the answer is on its
+        // way, and tried again until it is done. (The scrub of a forget
+        // rewrites index segments, which can take seconds.)
+        if !received.left.is_done() {
+            ingest::settle_later(config);
+        }
+        // The device was revoked or removed while its request was
+        // applied: the items before that stay, the rest is refused.
+        if received.device_not_active {
+            return push_unauthorized();
+        }
         // Not after a request that stopped because the database was busy:
         // this write would wait for the same lock before the answer.
         if !received.busy {
             if let Err(error) = devices::touch_last_push(conn, &device_id) {
                 tracing::debug!(error = %error, "last push time not written");
             }
-        }
-        if received.scrub_pending {
-            // The scrub of a forget rewrites index segments, which can
-            // take seconds: it runs once the answer is on its way.
-            ingest::settle_later(config);
         }
         match serde_json::to_value(&received.response) {
             Ok(body) => json_response_no_store(StatusCode::OK, body),
@@ -2087,6 +2155,25 @@ fn mime_from_path(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    /// One push per device and database at a time, and no more than
+    /// `most` per database; a slot that is dropped is free again.
+    #[test]
+    fn a_push_slot_is_one_per_device_and_bounded_per_database() {
+        let here = std::path::Path::new("/a-test/slots-here.db");
+        let there = std::path::Path::new("/a-test/slots-there.db");
+        let first = take_push_slot(here, "device-a", 2).expect("free");
+        assert!(take_push_slot(here, "device-a", 2).is_none(), "in flight");
+        let second = take_push_slot(here, "device-b", 2).expect("another device");
+        assert!(take_push_slot(here, "device-c", 2).is_none(), "the bound");
+        let elsewhere = take_push_slot(there, "device-a", 2).expect("another database");
+        drop(first);
+        let third = take_push_slot(here, "device-c", 2).expect("a slot came free");
+        drop((second, third, elsewhere));
+        assert!(take_push_slot(here, "device-a", 1).is_some());
+        assert!(most_pushes_in_flight() >= 1);
+    }
+
     use super::*;
     use crate::store::SqliteStore;
     use crate::types::MemoryStore;
