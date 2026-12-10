@@ -24,8 +24,8 @@ pub const AUDIT_PURGE: &str = "purge";
 
 const NO_SUCH_DEVICE: &str = "no device has this name (`rein hub device list` shows them). \
 Nothing was changed";
-const NO_SUCH_UPLOAD: &str = "the hub has no upload record with this id for this device. \
-Nothing was changed";
+const NO_SUCH_UPLOAD: &str = "the hub has no upload record with this id for this device (`rein \
+hub origin <memory id>` shows the ids behind a memory). Nothing was changed";
 const NOT_REVOKED: &str = "this device is not revoked. Revoke it first (`rein hub device \
 revoke`), so that it cannot upload again while its uploads are removed. Nothing was changed";
 
@@ -454,4 +454,4 @@ pub fn render_failure(command: &'static str, error: &ReinError) -> String {
 
 #[cfg(test)]
 #[path = "operate_tests.rs"]
-mod tests;
+pub(super) mod tests;

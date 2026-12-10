@@ -941,7 +941,8 @@ pub(super) fn rederive(
 }
 
 /// How a group's stored memory differs from what its uploads derive to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DifferenceKind {
     /// The group has held uploads and a memory id, and no row with it.
     MissingRow,
@@ -956,7 +957,7 @@ pub enum DifferenceKind {
 }
 
 /// One group whose memory is not what its uploads derive to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GroupDifference {
     pub group_key: String,
     pub memory_id: Option<String>,
@@ -964,7 +965,7 @@ pub struct GroupDifference {
 }
 
 /// What [`verify`] found.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct VerifyReport {
     /// Groups looked at: those of `hub_groups` and those of held uploads.
     pub groups: usize,
@@ -978,6 +979,46 @@ impl VerifyReport {
     /// Whether every memory is exactly what the upload records derive to.
     pub fn is_clean(&self) -> bool {
         self.differences.is_empty() && self.memories_without_group.is_empty()
+    }
+
+    /// What `rein hub server verify` prints: counts, and no id or text.
+    pub fn render(&self) -> String {
+        if self.is_clean() {
+            return format!(
+                "Checked {} groups of uploads: every memory is what its uploads derive to.\n",
+                self.groups
+            );
+        }
+        let mut out = format!(
+            "Checked {} groups of uploads: {} are not what their uploads derive to.\n",
+            self.groups,
+            self.differences.len()
+        );
+        for (kind, what) in [
+            (DifferenceKind::MissingRow, "whose memory is missing"),
+            (DifferenceKind::Differs, "whose memory differs"),
+            (DifferenceKind::NoGroupRow, "without a group row"),
+            (DifferenceKind::EmptyGroup, "without any upload"),
+            (
+                DifferenceKind::Underivable,
+                "whose uploads cannot be combined",
+            ),
+        ] {
+            let count = self.differences.iter().filter(|d| d.kind == kind).count();
+            if count > 0 {
+                out.push_str(&format!("  {count} {what}\n"));
+            }
+        }
+        match self.memories_without_group.len() {
+            0 => {}
+            1 => out.push_str("1 memory that no group stands behind.\n"),
+            n => out.push_str(&format!("{n} memories that no group stands behind.\n")),
+        }
+        out.push_str(
+            "Nothing was changed. `--json` names the groups and memories; `rein hub origin \
+             <memory id>` shows the uploads behind one.\n",
+        );
+        out
     }
 }
 

@@ -15,7 +15,9 @@
 //! for, without touching the store. [`ingest`] applies what a device
 //! pushed: the upload records and, in the same transaction, the derived
 //! memories. [`operate`] is what the operator removes: one upload, all of
-//! a revoked device, or everything ([`disable`] with `purge`).
+//! a revoked device, or everything ([`disable`] with `purge`). [`origin`]
+//! answers who uploaded a memory, and [`verify`] checks every memory
+//! against its uploads.
 //!
 //! On a hub every ordinary write of a memory refuses
 //! ([`refuse_memory_write`], asked by `SqliteStore::guard_memory_write`);
@@ -30,6 +32,7 @@ mod e2e_tests;
 mod guard_tests;
 pub mod ingest;
 pub mod operate;
+pub mod origin;
 #[cfg(test)]
 mod scrub_tests;
 
@@ -66,6 +69,11 @@ not recreate one: an empty table would say the devices uploaded nothing. Nothing
 Restore the database from a backup, or use a new one";
 const STILL_HOLDS_ROWS: &str = "this hub still holds devices, upload records or derived \
 groups, so the database stays a hub. Nothing was changed";
+const NOTHING_TO_VERIFY: &str = "this database is not a hub: it has no upload records to check \
+its memories against";
+/// What `rein hub server verify` ends with when the report is not clean.
+pub const VERIFY_NOT_CLEAN: &str = "the memories of this hub are not what its upload records \
+derive to";
 pub(crate) const DEVICES_ACTIVE: &str =
     "this hub has devices that are not revoked. `--purge` removes what \
 every device uploaded: revoke each device first (`rein hub device revoke`). Nothing was changed";
@@ -73,7 +81,7 @@ every device uploaded: revoke each device first (`rein hub device revoke`). Noth
 /// Every sentence a `rein hub server` command refuses with by its own
 /// decision. Each is fixed text that names no path, id or stored value;
 /// [`render_failure`] shows these, and only these, as they are.
-pub const SERVER_REFUSALS: [&str; 7] = [
+pub const SERVER_REFUSALS: [&str; 8] = [
     DEVICE_SYNC_USED,
     NOT_EMPTY,
     QUEUE_PENDING,
@@ -81,6 +89,7 @@ pub const SERVER_REFUSALS: [&str; 7] = [
     TABLES_MISSING,
     STILL_HOLDS_ROWS,
     DEVICES_ACTIVE,
+    NOTHING_TO_VERIFY,
 ];
 
 /// Whether this database is a hub, as every guard and both refusals decide
@@ -379,6 +388,23 @@ pub fn disable(store: &SqliteStore, purge: bool) -> ReinResult<DisableOutcome> {
         state::remove(conn, state::KEY_ROLE)?;
         Ok(DisableOutcome::default())
     })
+}
+
+/// Derives every group again from its held uploads and compares the result
+/// with the stored memory ([`ingest::verify`]): what `rein hub server
+/// verify` reports. Reads only; nothing is repaired.
+///
+/// Refused on a database that is not a hub and when a hub server table is
+/// missing.
+pub fn verify(store: &SqliteStore) -> ReinResult<ingest::VerifyReport> {
+    let conn = store.conn();
+    if !missing_tables(conn)?.is_empty() {
+        return Err(ReinError::Config(TABLES_MISSING.into()));
+    }
+    if !is_hub(conn)? {
+        return Err(ReinError::Config(NOTHING_TO_VERIFY.into()));
+    }
+    ingest::verify(store)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -878,6 +904,128 @@ mod tests {
         let got = status(&store).unwrap();
         assert!(got.is_hub && !got.role_set);
         assert!(got.render().contains("rein hub server enable"));
+    }
+
+    fn with_uploads() -> operate::tests::Hub {
+        use operate::tests::{hub, upsert};
+        let hub = hub();
+        hub.push(
+            &hub.laptop,
+            vec![
+                upsert("o1", 1, "The deploy needs the VPN.", "codex"),
+                upsert("o2", 1, "Releases are cut on Thursdays.", "codex"),
+                upsert(
+                    "o3",
+                    1,
+                    "The staging database is refreshed nightly.",
+                    "codex",
+                ),
+            ],
+        );
+        hub
+    }
+
+    #[test]
+    fn verify_of_a_hub_that_is_what_its_uploads_derive_to_is_clean() {
+        let hub = with_uploads();
+        let report = verify(&hub.store).unwrap();
+        assert!(report.is_clean());
+        assert_eq!(report.groups, 3);
+        assert_eq!(
+            report.render(),
+            "Checked 3 groups of uploads: every memory is what its uploads derive to.\n"
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["groups"], 3);
+        assert_eq!(json["differences"], serde_json::json!([]));
+        assert_eq!(json["memories_without_group"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn verify_counts_what_differs_and_names_it_only_in_json() {
+        let hub = with_uploads();
+        let conn = hub.store.conn();
+        let id_of = |text: &str| -> String {
+            conn.query_row(
+                "SELECT id FROM memories WHERE content = ?1",
+                rusqlite::params![text],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let missing = id_of("The deploy needs the VPN.");
+        let changed = id_of("Releases are cut on Thursdays.");
+        conn.execute(
+            "DELETE FROM memories WHERE id = ?1",
+            rusqlite::params![missing],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE memories SET content = 'Releases are cut on Fridays.' WHERE id = ?1",
+            rusqlite::params![changed],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (id, layer, topic, summary, content, importance, source,
+                 strength, decay_lambda, created_at, updated_at, last_accessed)
+             VALUES ('stray', 'LTM', 'notes', 's', 'A stray memory.', 'medium', 'manual',
+                 1.0, 0.0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00',
+                 '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hub_groups (group_key, memory_id) VALUES ('no-upload', 'gone')",
+            [],
+        )
+        .unwrap();
+
+        let report = verify(&hub.store).unwrap();
+        assert!(!report.is_clean());
+        let text = report.render();
+        for expected in [
+            "Checked 4 groups of uploads: 3 are not what their uploads derive to.",
+            "1 whose memory is missing",
+            "1 whose memory differs",
+            "1 without any upload",
+            "1 memory that no group stands behind",
+        ] {
+            assert!(text.contains(expected), "{expected}:\n{text}");
+        }
+        // Counts only: no id, no text.
+        for hidden in [missing.as_str(), changed.as_str(), "stray", "Fridays"] {
+            assert!(!text.contains(hidden), "{hidden}:\n{text}");
+        }
+        let json = serde_json::to_value(&report).unwrap();
+        let kinds: std::collections::BTreeMap<String, String> = json["differences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d["memory_id"].as_str().unwrap().to_string(),
+                    d["kind"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(kinds[&missing], "missing_row");
+        assert_eq!(kinds[&changed], "differs");
+        assert_eq!(kinds["gone"], "empty_group");
+        assert_eq!(json["memories_without_group"], serde_json::json!(["stray"]));
+        assert!(!json.to_string().contains("Fridays"));
+    }
+
+    #[test]
+    fn verify_is_refused_where_there_is_nothing_to_check_against() {
+        let ordinary = store();
+        assert_eq!(refusal(verify(&ordinary)), NOTHING_TO_VERIFY);
+        let hub = with_uploads();
+        hub.store
+            .conn()
+            .execute_batch("DROP TABLE hub_upload_contributors")
+            .unwrap();
+        assert_eq!(refusal(verify(&hub.store)), TABLES_MISSING);
+        assert!(SERVER_REFUSALS.contains(&NOTHING_TO_VERIFY));
     }
 
     #[test]

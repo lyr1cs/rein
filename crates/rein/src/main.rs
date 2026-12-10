@@ -360,6 +360,13 @@ enum HubAction {
         #[command(subcommand)]
         action: HubUploadAction,
     },
+    /// On a hub: which devices, agents and projects uploaded a memory
+    Origin {
+        /// The memory's id on the hub
+        memory_id: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -368,7 +375,7 @@ enum HubUploadAction {
     Forget {
         /// Name of the device that uploaded it
         device: String,
-        /// The upload's id: the memory's id on that device
+        /// The upload's id (the memory's id on that device; `rein hub origin` shows it)
         origin_id: String,
     },
 }
@@ -403,6 +410,12 @@ enum HubServerAction {
     },
     /// Show whether this database is a hub and what it holds
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check every memory against the upload records it is derived from; changes nothing
+    Verify {
+        /// Also name the groups and memories that differ
         #[arg(long)]
         json: bool,
     },
@@ -723,7 +736,13 @@ async fn main() -> anyhow::Result<()> {
                     HubServerAction::Status { json } => {
                         commands::handle_hub_server_status(&store, json)?
                     }
+                    HubServerAction::Verify { json } => {
+                        commands::handle_hub_server_verify(&store, json)?
+                    }
                 },
+                HubAction::Origin { memory_id, json } => {
+                    commands::handle_hub_origin(&store, &memory_id, json)?
+                }
                 HubAction::Device { action } => match action {
                     HubDeviceAction::Add { name } => {
                         commands::handle_hub_device_add(&store, &name)?
@@ -917,6 +936,23 @@ mod tests {
             server(&["rein", "hub", "server", "status", "--json"]),
             HubServerAction::Status { json: true }
         ));
+        assert!(matches!(
+            server(&["rein", "hub", "server", "verify"]),
+            HubServerAction::Verify { json: false }
+        ));
+        assert!(matches!(
+            server(&["rein", "hub", "server", "verify", "--json"]),
+            HubServerAction::Verify { json: true }
+        ));
+        assert!(matches!(
+            parse(&["rein", "hub", "origin", "01JABC"]),
+            HubAction::Origin { memory_id, json: false } if memory_id == "01JABC"
+        ));
+        assert!(matches!(
+            parse(&["rein", "hub", "origin", "01JABC", "--json"]),
+            HubAction::Origin { json: true, .. }
+        ));
+        assert!(Cli::try_parse_from(["rein", "hub", "origin"]).is_err());
         assert!(Cli::try_parse_from(["rein", "hub", "server"]).is_err());
         let device = |args: &[&str]| match parse(args) {
             HubAction::Device { action } => action,

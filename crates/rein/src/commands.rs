@@ -612,6 +612,43 @@ pub fn handle_hub_device_revoke(store: &store::SqliteStore, name: &str) -> anyho
     Ok(())
 }
 
+/// Prints the report, with the ids only for `--json`. A hub that is not
+/// what its upload records derive to is returned as an error after the
+/// report, which makes the process exit with 1.
+pub fn handle_hub_server_verify(store: &store::SqliteStore, json: bool) -> anyhow::Result<()> {
+    let report = match rein::hub::server::verify(store) {
+        Ok(report) => report,
+        Err(error) => anyhow::bail!(rein::hub::server::render_failure("server verify", &error)),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.render());
+    }
+    if !report.is_clean() {
+        anyhow::bail!(rein::hub::server::VERIFY_NOT_CLEAN);
+    }
+    Ok(())
+}
+
+pub fn handle_hub_origin(
+    store: &store::SqliteStore,
+    memory_id: &str,
+    json: bool,
+) -> anyhow::Result<()> {
+    use rein::hub::server::origin;
+    let report = match origin::origin(store, memory_id) {
+        Ok(report) => report,
+        Err(error) => anyhow::bail!(origin::render_failure(&error)),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.render());
+    }
+    Ok(())
+}
+
 // `rein hub device purge` and `rein hub upload forget`: what they do and
 // every line of text is in `rein::hub::server::operate`.
 

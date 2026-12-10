@@ -7,7 +7,7 @@ use crate::hub::server::{devices, ingest};
 const T1: &str = "2026-03-02T10:00:00+00:00";
 
 /// A hub with the devices `laptop` and `desk`, as the commands make one.
-pub(super) struct Hub {
+pub(in crate::hub::server) struct Hub {
     pub store: SqliteStore,
     pub config: ReinConfig,
     pub laptop: String,
@@ -15,7 +15,7 @@ pub(super) struct Hub {
     _dir: tempfile::TempDir,
 }
 
-pub(super) fn hub() -> Hub {
+pub(in crate::hub::server) fn hub() -> Hub {
     let dir = tempfile::TempDir::new().unwrap();
     let mut config = ReinConfig::default();
     config.database.path = dir.path().join("hub.db").to_string_lossy().into_owned();
@@ -35,7 +35,12 @@ pub(super) fn hub() -> Hub {
     }
 }
 
-pub(super) fn upsert(origin_id: &str, rev: u64, content: &str, agent: &str) -> PushItem {
+pub(in crate::hub::server) fn upsert(
+    origin_id: &str,
+    rev: u64,
+    content: &str,
+    agent: &str,
+) -> PushItem {
     PushItem::Upsert {
         origin_id: origin_id.into(),
         rev,
@@ -61,7 +66,11 @@ pub(super) fn upsert(origin_id: &str, rev: u64, content: &str, agent: &str) -> P
 }
 
 impl Hub {
-    pub(super) fn push(&self, device_id: &str, items: Vec<PushItem>) -> Vec<PushResult> {
+    pub(in crate::hub::server) fn push(
+        &self,
+        device_id: &str,
+        items: Vec<PushItem>,
+    ) -> Vec<PushResult> {
         let request = PushRequest {
             protocol: HUB_PROTOCOL_VERSION,
             items,
@@ -71,7 +80,7 @@ impl Hub {
             .results
     }
 
-    pub(super) fn rows(&self, sql: &str) -> Vec<String> {
+    pub(in crate::hub::server) fn rows(&self, sql: &str) -> Vec<String> {
         let mut stmt = self.store.conn().prepare(sql).unwrap();
         let columns = stmt.column_count();
         let rows = stmt
