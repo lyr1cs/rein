@@ -592,46 +592,28 @@ fn load_row(conn: &Connection, memory_id: &str) -> rusqlite::Result<Option<Row>>
 }
 
 /// Whether an outbox row other than `memory_id`'s own lists it in
-/// `supersedes`. Exact ids, read from the JSON array.
+/// `supersedes`, and that row's own memory is live (exists, not superseded,
+/// not deprecated). Exact ids, read from the JSON array.
+///
+/// Only a live memory is ever upserted, and only an upsert removes the ids
+/// it names. A listing row whose memory is not live sends a withdraw or
+/// nothing, so it must not keep anything waiting: in a chain A, B, C the
+/// row of B still lists A, and A waits for C alone.
 fn listed_elsewhere(conn: &Connection, memory_id: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (
             SELECT 1 FROM hub_outbox o
              WHERE o.memory_id != ?1
+               AND EXISTS (SELECT 1 FROM memories m
+                            WHERE m.id = o.memory_id
+                              AND m.superseded_by IS NULL
+                              AND m.status != 'deprecated')
                AND json_valid(o.supersedes)
                AND json_type(o.supersedes) = 'array'
                AND EXISTS (SELECT 1 FROM json_each(o.supersedes) j WHERE j.value = ?1))",
         rusqlite::params![memory_id],
         |row| row.get(0),
     )
-}
-
-/// The ids `memory_id`'s own outbox row lists, as far as they can be read:
-/// the text values of its `supersedes` array, which are exactly the ids
-/// [`listed_elsewhere`] finds there, also when the list as a whole is not
-/// one [`Pending`] accepts (an array with other values among the ids).
-/// Empty when there is no row, when the value is not a JSON array, and on
-/// any error: this is for an entry that already failed to resolve, and must
-/// not fail in its turn.
-pub fn listed_as_far_as_readable(conn: &Connection, memory_id: &str) -> Vec<String> {
-    // `CASE` decides before `json_each` sees the value: a value that is not
-    // JSON reaches it as NULL, which has no elements.
-    let read = (|| -> rusqlite::Result<Vec<String>> {
-        let mut stmt = conn.prepare(
-            "SELECT j.value
-               FROM json_each((SELECT CASE WHEN json_valid(o.supersedes)
-                                           THEN CASE WHEN json_type(o.supersedes) = 'array'
-                                                     THEN o.supersedes END
-                                      END
-                                 FROM hub_outbox o WHERE o.memory_id = ?1)) j
-              WHERE j.type = 'text'",
-        )?;
-        let rows = stmt
-            .query_map(rusqlite::params![memory_id], |row| row.get(0))?
-            .collect();
-        rows
-    })();
-    read.unwrap_or_default()
 }
 
 /// The text the hub should hold. A row the cold strip cut down to its
@@ -827,21 +809,15 @@ pub fn still_current(conn: &Connection, p: &Pending, needs_live: bool) -> ReinRe
 /// a transaction that may roll back. Without `draw_rev` nothing is written
 /// and `rev` is 0, for a dry run.
 pub fn resolve(store: &SqliteStore, p: &Pending, draw_rev: bool) -> ReinResult<Resolution> {
-    resolve_marking(store, p, draw_rev, true, &mut Vec::new())
+    resolve_marking(store, p, draw_rev, &mut Vec::new())
 }
 
 /// [`resolve`] for an item that is to be sent: draws its `rev`, and returns
 /// with the resolution what the draw changed in `hub_sent`, so that it can
 /// be taken back if the item is not sent after all ([`restore_marks`]).
-///
-/// Without `defer` the entry is never left to a successor's upsert
-/// ([`Resolution::Defer`]): it resolves as if no other entry listed it. A
-/// push does that for an id whose successor's upsert it sent and the hub
-/// did not take (rejected or unanswered), and for one whose successor's
-/// entry could not be resolved.
-pub fn resolve_to_send(store: &SqliteStore, p: &Pending, defer: bool) -> ReinResult<Drawn> {
+pub fn resolve_to_send(store: &SqliteStore, p: &Pending) -> ReinResult<Drawn> {
     let mut marks = Vec::new();
-    let resolution = resolve_marking(store, p, true, defer, &mut marks)?;
+    let resolution = resolve_marking(store, p, true, &mut marks)?;
     Ok(Drawn { resolution, marks })
 }
 
@@ -849,7 +825,6 @@ fn resolve_marking(
     store: &SqliteStore,
     p: &Pending,
     draw_rev: bool,
-    defer: bool,
     marks: &mut Vec<Mark>,
 ) -> ReinResult<Resolution> {
     let conn = store.conn();
@@ -858,9 +833,14 @@ fn resolve_marking(
     let row = load_row(conn, id)?;
     let live = row.as_ref().is_some_and(Row::is_live);
 
-    // A forgotten id is never deferred: its `forget` must reach the hub,
-    // and a survivor's upsert leaves it out (see `replaced` below).
-    if defer && !live && !p.forgotten && sent.is_held() && listed_elsewhere(conn, id)? {
+    // A replaced id the hub holds waits for the live memory that lists it,
+    // whose upsert removes it at the hub in the same step as the new text
+    // arrives. It waits for as long as that row is pending, whatever
+    // happens to the upsert meanwhile: the hub keeping the older text is
+    // better than the hub holding neither. A forgotten id is never
+    // deferred: its `forget` must reach the hub, and a survivor's upsert
+    // leaves it out (see `replaced` below).
+    if !live && !p.forgotten && sent.is_held() && listed_elsewhere(conn, id)? {
         return Ok(Resolution::Defer);
     }
     let Some(row) = row else {
