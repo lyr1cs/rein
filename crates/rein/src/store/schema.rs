@@ -20,33 +20,87 @@ const OAUTH_SCHEMA_VERSION: i64 = 2;
 
 static SQLITE_VEC_INIT: Once = Once::new();
 
-/// DDL for every trigger that hangs off the `memories` table.
+/// The condition, on the `old` row of a `memories` trigger, under which the
+/// full-text rows of an id cannot be found through the full-text index
+/// and are looked for row by row instead ([`MEMORIES_TRIGGERS_SQL`]): the
+/// id is not text, holds no ASCII letter or digit (so it may tokenize to
+/// nothing), or holds a NUL byte (where a full-text query string ends).
+/// No id rein draws is one of these.
+macro_rules! fts_id_not_matchable {
+    () => {
+        "(typeof(old.id) != 'text' \
+          OR old.id NOT GLOB '*[0-9A-Za-z]*' \
+          OR instr(CAST(old.id AS BLOB), X'00') > 0)"
+    };
+}
+
+/// Removes from `memories_fts` every row whose `id` is `old.id`, inside a
+/// `memories` trigger. Two statements that together delete exactly the
+/// rows `DELETE FROM memories_fts WHERE id = old.id` deletes, which is
+/// what the triggers ran up to schema version 7:
+///
+/// 1. The rows the full-text index finds for the id as a phrase in the
+///    `id` column, of which only those whose `id` equals `old.id` go. An
+///    id that is text, has a letter or digit and no NUL tokenizes to at
+///    least one token, and every row with the same id has the same tokens
+///    in that column, so the index finds all of them. For any other id the
+///    phrase is a fixed one (`x`): the statement stays valid and, with the
+///    equality, deletes nothing it should not.
+/// 2. For exactly those other ids, the old statement: every row is looked
+///    at. The condition names no column of the table, so SQLite decides it
+///    once and does not start the scan when it is false.
+///
+/// `id = ?` on an FTS5 table is not an index lookup: the old statement
+/// read every row of the full-text table for each deleted or edited
+/// memory.
+macro_rules! fts_delete_old_id {
+    () => {
+        concat!(
+            "DELETE FROM memories_fts \
+              WHERE memories_fts MATCH ('id : \"' || replace(CASE WHEN ",
+            fts_id_not_matchable!(),
+            " THEN 'x' ELSE old.id END, '\"', '\"\"') || '\"') \
+                AND id = old.id; \
+             DELETE FROM memories_fts WHERE id = old.id AND ",
+            fts_id_not_matchable!(),
+            "; "
+        )
+    };
+}
+
+/// DDL for every trigger that hangs off the `memories` table, in the form
+/// of schema version 8 (`replace_memories_fts_triggers`).
 ///
 /// Any migration that renames/drops `memories` MUST re-run this block —
 /// SQLite tears down all triggers when the owning table is dropped, and
 /// if any trigger is missing after the migration, its side-effects
 /// (FTS population, `memory_canonical_state` backfill) silently stop
 /// firing for every row inserted afterward.
-const MEMORIES_TRIGGERS_SQL: &str = "\
-    CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN \
+///
+/// The baseline bring-up creates `memories_au` and `memories_ad` in their
+/// first form (one `DELETE ... WHERE id = old.id`); migration 8 drops the
+/// two and creates them from this block.
+const MEMORIES_TRIGGERS_SQL: &str = concat!(
+    "CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN \
         INSERT INTO memories_fts(id, topic, summary, content, keywords) \
         VALUES (new.id, new.topic, new.summary, new.content, new.keywords); \
     END; \
     CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories \
         WHEN old.content != new.content OR old.topic != new.topic \
           OR old.summary != new.summary OR old.keywords != new.keywords \
-    BEGIN \
-        DELETE FROM memories_fts WHERE id = old.id; \
-        INSERT INTO memories_fts(id, topic, summary, content, keywords) \
+    BEGIN ",
+    fts_delete_old_id!(),
+    "INSERT INTO memories_fts(id, topic, summary, content, keywords) \
         VALUES (new.id, new.topic, new.summary, new.content, new.keywords); \
     END; \
-    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN \
-        DELETE FROM memories_fts WHERE id = old.id; \
-    END; \
+    CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN ",
+    fts_delete_old_id!(),
+    "END; \
     CREATE TRIGGER IF NOT EXISTS memories_canonical_ai AFTER INSERT ON memories BEGIN \
         INSERT OR IGNORE INTO memory_canonical_state(memory_id, canonical_id) \
         VALUES (new.id, new.id); \
-    END;";
+    END;"
+);
 
 /// Initialize sqlite-vec extension. Must be called before creating any connection.
 ///
@@ -185,7 +239,36 @@ const MIGRATIONS: &[Migration] = &[
         // CREATE TABLE / INDEX IF NOT EXISTS only; writes no data.
         idempotent: true,
     },
+    Migration {
+        version: MEMORIES_FTS_TRIGGERS_SCHEMA_VERSION,
+        name: "replace_memories_fts_triggers",
+        up: replace_memories_fts_triggers,
+        // DROP TRIGGER IF EXISTS and CREATE TRIGGER of fixed DDL; writes
+        // no data. A replay leaves the same two triggers.
+        idempotent: true,
+    },
 ];
+
+const MEMORIES_FTS_TRIGGERS_SCHEMA_VERSION: i64 = 8;
+
+/// v8 forward migration: `memories_au` and `memories_ad` find the
+/// full-text rows of the memory through the full-text index instead of
+/// reading the whole full-text table (`fts_delete_old_id`, which says why
+/// the rows removed are exactly the same). On every database: a device
+/// pays the scan for each edited or deleted memory, a hub for each derived
+/// row it replaces or removes.
+///
+/// No row is written and no other trigger is touched. The delete itself
+/// goes through FTS5 as before, so the table's `secure-delete` setting
+/// keeps deciding what a delete leaves in the index.
+///
+/// Runs inside `apply_migrations`' `BEGIN IMMEDIATE` per the `Migration`
+/// CONTRACT (no own transaction, no pragma toggles).
+fn replace_memories_fts_triggers(conn: &Connection) -> ReinResult<()> {
+    conn.execute_batch("DROP TRIGGER IF EXISTS memories_au; DROP TRIGGER IF EXISTS memories_ad;")?;
+    conn.execute_batch(MEMORIES_TRIGGERS_SQL)?;
+    Ok(())
+}
 
 /// v2 forward migration: durable `(subject, predicate, object)` fact table for
 /// #A5 triple persistence.
@@ -5083,7 +5166,7 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
     #[test]
     fn hub_server_migration_creates_tables_keeps_device_tables_and_is_idempotent() {
         init_sqlite_vec();
-        assert_eq!(max_known_schema_version(MIGRATIONS), 7);
+        assert_eq!(MIGRATIONS[5].version, 7);
         let conn = Connection::open_in_memory().expect("open memory db");
         init_schema_with_migrations(&conn, 4, &MIGRATIONS[..5]).expect("initialize through v6");
         assert_eq!(schema_user_version(&conn).unwrap(), 6);
@@ -5106,7 +5189,7 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         let triggers = objects("trigger");
         let tables_before = objects("table");
 
-        init_schema(&conn, 4).expect("apply v7");
+        init_schema_with_migrations(&conn, 4, &MIGRATIONS[..6]).expect("apply v7");
         assert_eq!(schema_user_version(&conn).unwrap(), 7);
         let added: Vec<String> = objects("table")
             .into_iter()
@@ -5175,7 +5258,7 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
         create_hub_server_tables(&conn).expect("second run of the migration body");
         assert_eq!(hub_server_rows(&conn), rows);
         set_schema_user_version(&conn, 6).unwrap();
-        init_schema(&conn, 4).expect("re-apply v7");
+        init_schema_with_migrations(&conn, 4, &MIGRATIONS[..6]).expect("re-apply v7");
         assert_eq!(schema_user_version(&conn).unwrap(), 7);
         assert_eq!(hub_server_rows(&conn), rows);
         assert_eq!(hub_rows(&conn), device_rows);
@@ -5536,5 +5619,325 @@ session_artifacts: artifact_kind, created_at, ended_at, episode_id, id, is_subag
             1,
             "{log}"
         );
+    }
+
+    // ── v8: the full-text delete of the `memories` triggers ──────────────
+
+    /// The triggers as every version before v8 created them.
+    const OLD_FTS_TRIGGERS_SQL: &str = "\
+        DROP TRIGGER IF EXISTS memories_au; \
+        DROP TRIGGER IF EXISTS memories_ad; \
+        CREATE TRIGGER memories_au AFTER UPDATE ON memories \
+            WHEN old.content != new.content OR old.topic != new.topic \
+              OR old.summary != new.summary OR old.keywords != new.keywords \
+        BEGIN \
+            DELETE FROM memories_fts WHERE id = old.id; \
+            INSERT INTO memories_fts(id, topic, summary, content, keywords) \
+            VALUES (new.id, new.topic, new.summary, new.content, new.keywords); \
+        END; \
+        CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN \
+            DELETE FROM memories_fts WHERE id = old.id; \
+        END;";
+
+    /// Ids of every shape a memory id can have: what rein draws, and what
+    /// only a careless import would write. Ids that are a part of another
+    /// (as text, and as a run of tokens), ids without one letter or digit,
+    /// ids that are full-text query syntax, ids with quotes, and ids with
+    /// a NUL byte.
+    fn awkward_ids() -> Vec<String> {
+        let mut ids: Vec<String> = [
+            "01KP0000000000000000000001",
+            "01KP0000000000000000000002",
+            "a",
+            "a b",
+            "b a",
+            "a b c",
+            "a-b",
+            "a.b",
+            "A B",
+            "b",
+            "x",
+            "",
+            " ",
+            "-",
+            "---",
+            "()",
+            "*",
+            "\"",
+            "\"\"",
+            "\"a\"",
+            "a\"b",
+            "a\" OR \"b",
+            "'",
+            "a'b",
+            "a AND b",
+            "a OR b",
+            "NOT a",
+            "NEAR(a b)",
+            "a*",
+            "^a",
+            "id:a",
+            "id : a",
+            "topic:a",
+            "{id topic}:a",
+            "a + b",
+            "über",
+            "uber",
+            "记忆",
+            "记忆 a",
+            "ａ",
+            "mem-1",
+            "mem-10",
+            "mem-1-1",
+            "1",
+            "%",
+            "_",
+            "a\\b",
+            "a\nb",
+            "a\tb",
+        ]
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+        ids.push("a\0b".to_string());
+        ids.push("\0".to_string());
+        ids.push("\0a".to_string());
+        ids.push("a\0".to_string());
+        ids.push("a\0\"".to_string());
+        ids.push(format!("long-{}", "z".repeat(5000)));
+        ids
+    }
+
+    /// A database whose `memories` triggers are in the given form, holding
+    /// one memory per awkward id and, for some of them, further rows of
+    /// the full-text table under the same id (which nothing in rein
+    /// writes, and the old trigger removed with the rest).
+    fn fts_fixture(old_form: bool) -> Connection {
+        init_sqlite_vec();
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema(&conn, 4).expect("init schema");
+        if old_form {
+            conn.execute_batch(OLD_FTS_TRIGGERS_SQL).unwrap();
+        }
+        for (n, id) in awkward_ids().iter().enumerate() {
+            conn.execute(
+                "INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, \
+                 source, decay_lambda, created_at, updated_at, last_accessed) \
+                 VALUES (?1, 'LTM', ?2, 's', ?3, '[]', 'medium', 'manual', 0.02, 't', 't', 't')",
+                rusqlite::params![id, format!("topic{n}"), format!("content{n} of {id}")],
+            )
+            .expect("insert memory");
+            if n % 3 == 0 {
+                for copy in 0..2 {
+                    conn.execute(
+                        "INSERT INTO memories_fts (id, topic, summary, content, keywords) \
+                         VALUES (?1, ?2, 's', 'c', '[]')",
+                        rusqlite::params![id, format!("copy{copy}of{n}")],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        // Rows whose text names other ids, in every column: found by a
+        // full-text match for those ids, and not theirs.
+        conn.execute_batch(
+            "INSERT INTO memories_fts (id, topic, summary, content, keywords) \
+             VALUES ('decoy', 'a b', 'mem-1', '01KP0000000000000000000001', 'a'); \
+             INSERT INTO memories_fts (id, topic, summary, content, keywords) \
+             VALUES ('a b decoy', 'x', 'x', 'x', 'x'); \
+             INSERT INTO memories_fts (id, topic, summary, content, keywords) \
+             VALUES ('decoy a b', 'x', 'x', 'x', 'x');",
+        )
+        .unwrap();
+        // A memory without an id, and one whose id is not text.
+        conn.execute_batch(
+            "INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, \
+             source, decay_lambda, created_at, updated_at, last_accessed) \
+             VALUES (NULL, 'LTM', 'nullid', 's', 'c', '[]', 'medium', 'manual', 0.02, 't', 't', 't'); \
+             INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, \
+             source, decay_lambda, created_at, updated_at, last_accessed) \
+             VALUES (X'6162', 'LTM', 'blobid', 's', 'c', '[]', 'medium', 'manual', 0.02, 't', 't', 't');",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Every row of the full-text table, as bytes where a value is not
+    /// plain text.
+    fn fts_rows(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rowid, quote(CAST(id AS BLOB)), typeof(id), topic, content \
+                   FROM memories_fts ORDER BY rowid",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(format!(
+                    "{}|{}|{}|{}|{}",
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    /// I5: the v8 triggers remove from the full-text table exactly the
+    /// rows the old ones removed, for a delete and for an update, whatever
+    /// the id is: checked after every single statement against a database
+    /// that has the old triggers.
+    #[test]
+    fn the_v8_fts_triggers_remove_exactly_the_rows_the_old_ones_removed() {
+        let old = fts_fixture(true);
+        let new = fts_fixture(false);
+        let trigger: String = new
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'memories_ad'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            trigger.contains("MATCH"),
+            "the new form is installed: {trigger}"
+        );
+        assert_eq!(fts_rows(&old), fts_rows(&new), "the fixtures are the same");
+        let before = fts_rows(&new).len();
+
+        // Updates first, of every second id, then deletes of all.
+        for (n, id) in awkward_ids().iter().enumerate() {
+            if n % 2 == 0 {
+                for conn in [&old, &new] {
+                    let changed = conn
+                        .execute(
+                            "UPDATE memories SET content = content || ' edited' WHERE id = ?1",
+                            rusqlite::params![id],
+                        )
+                        .unwrap_or_else(|e| panic!("update of {id:?}: {e}"));
+                    assert_eq!(changed, 1, "{id:?}");
+                }
+                assert_eq!(fts_rows(&old), fts_rows(&new), "after the update of {id:?}");
+            }
+        }
+        for id in awkward_ids() {
+            for conn in [&old, &new] {
+                let deleted = conn
+                    .execute("DELETE FROM memories WHERE id = ?1", rusqlite::params![id])
+                    .unwrap_or_else(|e| panic!("delete of {id:?}: {e}"));
+                assert_eq!(deleted, 1, "{id:?}");
+            }
+            assert_eq!(fts_rows(&old), fts_rows(&new), "after the delete of {id:?}");
+        }
+        for conn in [&old, &new] {
+            conn.execute_batch(
+                "UPDATE memories SET content = 'edited' WHERE id IS NULL; \
+                 UPDATE memories SET content = 'edited' WHERE topic = 'blobid'; \
+                 DELETE FROM memories WHERE id IS NULL; \
+                 DELETE FROM memories WHERE topic = 'blobid';",
+            )
+            .unwrap();
+        }
+        assert_eq!(fts_rows(&old), fts_rows(&new), "ids that are not text");
+        let left = fts_rows(&new);
+        assert!(left.len() < before);
+        // Only what no memory with a text id stood behind is left: the
+        // three decoys, and the rows of the memory without an id, which
+        // neither form removes (`id = NULL` is never true).
+        assert_eq!(
+            left.iter().filter(|row| row.contains("|text|")).count(),
+            3,
+            "{left:?}"
+        );
+        assert!(
+            left.iter()
+                .all(|row| row.contains("|text|") || row.contains("|null|")),
+            "{left:?}"
+        );
+    }
+
+    /// I5: with the full-text table set to remove entries on delete
+    /// (`secure-delete`, which a hub sets), a delete through the v8
+    /// trigger leaves no term of the row in the index, like the old one.
+    #[test]
+    fn the_v8_fts_triggers_keep_secure_delete() {
+        for old_form in [true, false] {
+            let conn = fts_fixture(old_form);
+            conn.execute_batch(
+                "INSERT INTO memories_fts(memories_fts, rank) VALUES('secure-delete', 1); \
+                 CREATE VIRTUAL TABLE temp.terms USING fts5vocab(main, memories_fts, 'row'); \
+                 INSERT INTO memories (id, layer, topic, summary, content, keywords, importance, \
+                 source, decay_lambda, created_at, updated_at, last_accessed) \
+                 VALUES ('01KPSECURE', 'LTM', 't', 's', 'quokkaword', '[]', 'medium', 'manual', \
+                         0.02, 't', 't', 't');",
+            )
+            .unwrap();
+            let terms = |term: &str| -> i64 {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM temp.terms WHERE term = ?1",
+                    rusqlite::params![term],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(terms("quokkaword"), 1);
+            assert_eq!(terms("01kpsecure"), 1);
+            conn.execute("DELETE FROM memories WHERE id = '01KPSECURE'", [])
+                .unwrap();
+            assert_eq!(terms("quokkaword"), 0, "old form: {old_form}");
+            assert_eq!(terms("01kpsecure"), 0, "old form: {old_form}");
+        }
+    }
+
+    /// v8 replaces the two triggers on a database of any earlier version,
+    /// changes no row, and a second open changes nothing.
+    #[test]
+    fn the_v8_migration_replaces_the_fts_triggers_and_is_idempotent() {
+        init_sqlite_vec();
+        assert_eq!(max_known_schema_version(MIGRATIONS), 8);
+        let conn = Connection::open_in_memory().expect("open memory db");
+        init_schema_with_migrations(&conn, 4, &MIGRATIONS[..6]).expect("initialize through v7");
+        assert_eq!(schema_user_version(&conn).unwrap(), 7);
+        insert_memory_with_keywords(&conn, "m1", "2026-01-01T00:00:00+00:00", "[]");
+        let trigger_sql = |conn: &Connection| -> Vec<(String, String)> {
+            conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let before = trigger_sql(&conn);
+        let fts_before = fts_rows(&conn);
+        assert!(before
+            .iter()
+            .all(|(_, sql)| !sql.contains("memories_fts MATCH")));
+
+        init_schema(&conn, 4).expect("apply v8");
+        assert_eq!(schema_user_version(&conn).unwrap(), 8);
+        let after = trigger_sql(&conn);
+        assert_eq!(
+            after.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            before.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            "the same triggers"
+        );
+        for ((name, was), (_, is)) in before.iter().zip(&after) {
+            let replaced = name == "memories_ad" || name == "memories_au";
+            assert_eq!(was != is, replaced, "{name}");
+            assert_eq!(is.contains("memories_fts MATCH"), replaced, "{name}");
+        }
+        assert_eq!(fts_rows(&conn), fts_before, "no row changed");
+
+        init_schema(&conn, 4).expect("reopen");
+        assert_eq!(trigger_sql(&conn), after);
+        // A new database ends with the same triggers.
+        let fresh = Connection::open_in_memory().expect("open memory db");
+        init_schema(&fresh, 4).expect("init schema");
+        assert_eq!(trigger_sql(&fresh), after);
     }
 }

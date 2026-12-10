@@ -1387,43 +1387,146 @@ fn tantivy_is_refreshed_once_after_the_request() {
 }
 
 /// A first upload of 500 items and an edit of all of them, on a file
-/// database with its side indexes: each request is answered far inside
-/// the 30 seconds a device waits.
+/// database with its side indexes: every item is answered and the indexes
+/// hold the edit. (What a request costs as the hub grows is pinned by
+/// `an_edit_costs_no_more_on_a_hub_that_holds_5000_memories`, in work done
+/// and not in seconds.)
 #[test]
-fn a_request_of_500_items_is_answered_well_inside_the_device_timeout() {
+fn a_request_of_500_items_is_applied_and_indexed() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = file_hub(&dir);
-    let items = |rev: u64, tail: &str| -> Vec<PushItem> {
-        (0..500u64)
-            .map(|n| {
-                upsert(
-                    &format!("o{n}"),
-                    rev + n,
-                    &format!("fact number {n} {tail}"),
-                )
-            })
-            .collect()
-    };
     for (rev, tail) in [(1, "walrus"), (1000, "giraffe")] {
-        let started = std::time::Instant::now();
-        let response = push(&store, A, items(rev, tail));
-        let took = started.elapsed();
+        let response = push(&store, A, numbered_facts(rev, tail));
         assert_eq!(response.results.len(), 500);
         assert!(response
             .results
             .iter()
             .all(|result| result.status == PushStatus::Stored));
-        // About 2 s alone; 9 s when the whole suite runs next to it, and
-        // more with the scrub tests' index merges among them.
-        assert!(
-            took < std::time::Duration::from_secs(20),
-            "{tail}: {took:?}"
-        );
     }
     assert_eq!(memory_ids(&store).len(), 500);
     assert_eq!(tantivy_hits(&dir, "giraffe").len(), 10);
     assert!(tantivy_hits(&dir, "walrus").is_empty());
     clean(&store);
+}
+
+/// 500 upserts `o0`..`o499` with revs from `rev`, each with its own text.
+fn numbered_facts(rev: u64, tail: &str) -> Vec<PushItem> {
+    (0..500u64)
+        .map(|n| {
+            upsert(
+                &format!("o{n}"),
+                rev + n,
+                &format!("fact number {n} {tail}"),
+            )
+        })
+        .collect()
+}
+
+/// Counts the work SQLite does on a connection: one tick per 100 virtual
+/// machine instructions, from `sqlite3_progress_handler`. A full scan of a
+/// table, or of the full-text table from a trigger, runs instructions for
+/// every row it passes, so this grows with the table where wall time only
+/// suggests it.
+struct WorkCounter<'a> {
+    conn: &'a rusqlite::Connection,
+    ticks: Box<std::sync::atomic::AtomicU64>,
+}
+
+impl<'a> WorkCounter<'a> {
+    fn start(conn: &'a rusqlite::Connection) -> Self {
+        unsafe extern "C" fn tick(counter: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: `counter` is the boxed counter of the `WorkCounter`
+            // that installed this handler and removes it when dropped.
+            let counter = unsafe { &*(counter as *const std::sync::atomic::AtomicU64) };
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        let ticks = Box::new(std::sync::atomic::AtomicU64::new(0));
+        // SAFETY: the handle is this connection's, used on this thread; the
+        // counter outlives the handler, which `drop` removes.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                conn.handle(),
+                100,
+                Some(tick),
+                &*ticks as *const std::sync::atomic::AtomicU64 as *mut std::ffi::c_void,
+            );
+        }
+        Self { conn, ticks }
+    }
+
+    fn ticks(&self) -> u64 {
+        self.ticks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for WorkCounter<'_> {
+    fn drop(&mut self) {
+        // SAFETY: as in `start`; this takes the handler off again.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                self.conn.handle(),
+                0,
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+/// The work of applying an edit of 500 uploads (each moves to a new group:
+/// one memory removed, one created) on a hub that holds `preloaded` other
+/// memories.
+fn work_of_an_edit(preloaded: u64) -> u64 {
+    let store = hub();
+    let mut next = 0u64;
+    while next < preloaded {
+        let items: Vec<PushItem> = (next..next + 500)
+            .map(|n| {
+                upsert(
+                    &format!("p{n}"),
+                    n + 1,
+                    &format!("preloaded fact {n} zebra"),
+                )
+            })
+            .collect();
+        assert_eq!(push(&store, B, items).results.len(), 500);
+        next += 500;
+    }
+    assert_eq!(
+        push(&store, A, numbered_facts(1, "walrus")).results.len(),
+        500
+    );
+    let counter = WorkCounter::start(store.conn());
+    let outcome = apply_request(
+        &store,
+        &config(),
+        A,
+        &request(numbered_facts(1000, "giraffe")),
+    )
+    .unwrap();
+    let work = counter.ticks();
+    drop(counter);
+    assert_eq!(outcome.response.results.len(), 500);
+    assert_eq!(outcome.changed.len(), 1000, "500 removed and 500 created");
+    assert_eq!(memory_ids(&store).len() as u64, preloaded + 500);
+    clean(&store);
+    work
+}
+
+/// I5: replacing or removing a derived memory scans no table. An edit of
+/// 500 uploads does about the same work on a hub that holds 5 000 other
+/// memories as on one that holds none; with a scan of `memories` or of the
+/// full-text table per removed row it does several times more.
+#[test]
+fn an_edit_costs_no_more_on_a_hub_that_holds_5000_memories() {
+    let small = work_of_an_edit(0);
+    let large = work_of_an_edit(5000);
+    assert!(small > 0, "the counter counted");
+    assert!(
+        large * 10 <= small * 13,
+        "an edit of 500 uploads: {small} ticks on an empty hub, {large} with 5000 memories"
+    );
 }
 
 /// A failure in the side indexes never fails the answer.

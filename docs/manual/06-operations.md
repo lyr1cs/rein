@@ -1564,7 +1564,7 @@ next enable can tell the hub about them.
 
 ### Before you upgrade
 
-This version moves the database to schema version 7 on first open, whether or
+This version moves the database to schema version 8 on first open, whether or
 not you enable hub sync or run a hub. The upgrade is one-way: a database
 opened once by this version can no longer be opened by rein 1.5.x, so keep a
 copy of `~/.rein/memories.db` from before the upgrade if you may want to go
@@ -2057,8 +2057,11 @@ schema version 4. If you roll the binary back to v1.2.x, roll back the config
 file with it and keep a pre-upgrade database copy — the newer-stamped
 artifacts are intentionally not readable by older binaries.
 
-v1.6.0 moves the database to schema version 7 (version 5 adds the
+v1.6.0 moves the database to schema version 8 (version 5 adds the
 `memory_provenance` table, version 6 the hub outbox tables, version 7 the hub
-server tables); the config schema version is unchanged. The same guard
+server tables, and version 8 replaces the two triggers that take an edited or
+deleted memory out of the SQLite full-text table, so that they find its rows
+through the full-text index instead of reading the whole table; no row
+changes); the config schema version is unchanged. The same guard
 applies: rein 1.5.x refuses such a database. See [Hub Sync](#hub-sync) and
 [Running A Hub](#running-a-hub).
