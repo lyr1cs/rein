@@ -596,7 +596,7 @@ pub fn render_failure(command: &'static str, error: &ReinError) -> String {
 
 /// The kind of a local error, in words that quote nothing: the variant,
 /// and for a failure SQLite reported its result code by name.
-fn failure_kind(error: &ReinError) -> String {
+pub(crate) fn failure_kind(error: &ReinError) -> String {
     match error {
         ReinError::Kinded { inner, .. } => failure_kind(inner),
         ReinError::Database(rusqlite::Error::SqliteFailure(failure, _)) => {

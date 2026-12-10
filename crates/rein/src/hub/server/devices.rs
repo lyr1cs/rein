@@ -104,7 +104,7 @@ fn token_hash(token: &str) -> String {
 
 /// Whether `token` has the form [`add`] gives one: the prefix and the
 /// URL-safe base64 of [`TOKEN_RANDOM_BYTES`] bytes, unpadded.
-fn well_formed(token: &str) -> bool {
+pub fn well_formed(token: &str) -> bool {
     // 4 characters per 3 bytes, the last group short.
     const BODY: usize = (TOKEN_RANDOM_BYTES * 4).div_ceil(3);
     token.len() <= MAX_TOKEN_BYTES

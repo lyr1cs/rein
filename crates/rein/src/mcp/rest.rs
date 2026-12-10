@@ -83,6 +83,13 @@ where
     Ok(buf.freeze())
 }
 
+/// The device a push request was authenticated as: put into the request's
+/// extensions by the HTTP server for `POST /api/sync/push`
+/// (`mcp/device_push.rs`), and required by that route's handler. Nothing
+/// in a request's headers or body can set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushDevice(pub String);
+
 fn json_response(status: StatusCode, body: serde_json::Value) -> BoxedResponse {
     let json_bytes = serde_json::to_vec(&body).unwrap_or_default();
     // AGPL §13: every network response carries a pointer to the source.
@@ -405,6 +412,14 @@ where
         }
     }
 
+    // The device push decides who is asking, and wants the mutation marker,
+    // before a byte of the body is read, like the inventory routes above.
+    if crate::auth::policy::is_device_push(req.method(), req.uri().path()) {
+        if let Err(resp) = require_push_device(&req) {
+            return resp;
+        }
+    }
+
     let is_body_method = matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE,
@@ -672,6 +687,7 @@ async fn handle_api<B>(
             },
             Err(response) => response,
         },
+        (&Method::POST, "/api/sync/push") => api_sync_push(req, literal_body.as_deref(), config),
         (&Method::DELETE, "/api/session") => match require_mutation_marker(req) {
             Ok(()) => api_clear_session(config),
             Err(response) => response,
@@ -709,6 +725,103 @@ async fn handle_api<B>(
 
         _ => error_response(StatusCode::NOT_FOUND, "unknown API endpoint"),
     }
+}
+
+/// What a device push needs before its body is looked at: the device the
+/// server authenticated the request as ([`PushDevice`]), else 401 with a
+/// body that says nothing more, the same for a missing, malformed, unknown
+/// or revoked token and for a caller the auth policy let through on
+/// another credential; then the mutation marker, else 403.
+#[allow(clippy::result_large_err)] // BoxedResponse is already a boxed body.
+fn require_push_device<B>(req: &Request<B>) -> Result<String, BoxedResponse> {
+    let Some(PushDevice(device_id)) = req.extensions().get::<PushDevice>() else {
+        return Err(json_response_no_store(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "unauthorized" }),
+        ));
+    };
+    require_mutation_marker(req)?;
+    Ok(device_id.clone())
+}
+
+/// `POST /api/sync/push`: a device of this hub uploads (`hub/server/`).
+///
+/// In this order:
+/// 1. no authenticated device → 401, the mutation marker missing → 403
+///    ([`require_push_device`]; `handle_api_request` has run it before
+///    reading the body, where a body over the cap is a 413);
+/// 2. a body that is not a push request → 400, and one in another protocol
+///    version → 400;
+/// 3. a database that is not a hub, or lacks a hub server table → 503;
+/// 4. the items are applied (`ingest::receive`) and the answer is 200 with
+///    one result per item that was applied or refused, never cached.
+///
+/// A failure inside the server is a 500 with a fixed text. Who is asking
+/// is settled before any answer that says what this database is. The
+/// device is the one the token named; nothing in the body is read for it.
+fn api_sync_push<B>(req: &Request<B>, body: Option<&[u8]>, config: &ReinConfig) -> BoxedResponse {
+    use crate::hub::protocol::{PushRequest, HUB_PROTOCOL_VERSION};
+    use crate::hub::server::{devices, ingest};
+
+    let device_id = match require_push_device(req) {
+        Ok(device_id) => device_id,
+        Err(response) => return response,
+    };
+    let Some(Ok(request)) = body.map(serde_json::from_slice::<PushRequest>) else {
+        return error_response(StatusCode::BAD_REQUEST, "the body is not a push request");
+    };
+    if request.protocol != HUB_PROTOCOL_VERSION {
+        return error_response(StatusCode::BAD_REQUEST, ingest::UNSUPPORTED_PROTOCOL);
+    }
+    let unavailable = || {
+        json_response_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "this server cannot receive a push now" }),
+        )
+    };
+    // Error texts can name paths and stored values: the kind is logged,
+    // the text at debug.
+    let failed = |step: &'static str, error: &crate::types::error::ReinError| {
+        tracing::debug!(error = %error, step, "device push failed inside the server");
+        tracing::warn!(
+            kind = %crate::hub::admin::failure_kind(error),
+            step,
+            "device push failed inside the server"
+        );
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_MESSAGE)
+    };
+    tokio::task::block_in_place(|| {
+        let store = match config.open_store() {
+            Ok(store) => store,
+            Err(error) => return failed("open", &error),
+        };
+        let conn = store.conn();
+        match crate::hub::server::missing_tables(conn) {
+            Ok(missing) if missing.is_empty() => {}
+            Ok(_) => return unavailable(),
+            Err(error) => return failed("tables", &error),
+        }
+        match crate::hub::server::is_hub_for_write(conn) {
+            Ok(true) => {}
+            Ok(false) => return unavailable(),
+            Err(error) => return failed("role", &error),
+        }
+        let response = match ingest::receive(&store, config, &device_id, &request) {
+            Ok(response) => response,
+            // The role went between the check and the first item.
+            Err(error) if error.kind() == crate::types::OpsErrorKind::Conflict => {
+                return unavailable()
+            }
+            Err(error) => return failed("receive", &error),
+        };
+        if let Err(error) = devices::touch_last_push(conn, &device_id) {
+            tracing::debug!(error = %error, "last push time not written");
+        }
+        match serde_json::to_value(&response) {
+            Ok(body) => json_response_no_store(StatusCode::OK, body),
+            Err(error) => failed("answer", &error.into()),
+        }
+    })
 }
 
 fn handle_memoir_path(

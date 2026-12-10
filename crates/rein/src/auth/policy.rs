@@ -26,6 +26,12 @@ impl AuthPolicy {
         if ctx.method == hyper::Method::DELETE && ctx.path == "/api/session" {
             return AuthDecision::Allow;
         }
+        // A device of this hub pushing: every policy takes it, from any
+        // peer. The flag counts for that one request only; without it the
+        // policy's own rule decides, and the handler still wants a device.
+        if ctx.device_token_valid && is_device_push(ctx.method, ctx.path) {
+            return AuthDecision::Allow;
+        }
         if ctx.gui_enabled && !ctx.path.starts_with("/api/") && !ctx.path.starts_with("/mcp") {
             return AuthDecision::Allow;
         }
@@ -80,6 +86,18 @@ pub struct HttpAuthContext<'a> {
     pub request_host_is_loopback: bool,
     pub rein_http_token: Option<&'a str>,
     pub oauth_bearer_valid: bool,
+    /// The request carries the token of a device of this hub (see
+    /// [`is_device_push`]). The caller sets it for a device push only.
+    pub device_token_valid: bool,
+}
+
+/// The one path a device token opens, after `/v1` was rewritten to `/api`.
+pub const DEVICE_PUSH_PATH: &str = "/api/sync/push";
+
+/// Whether this is the request a device pushes with: `POST` to exactly
+/// [`DEVICE_PUSH_PATH`].
+pub fn is_device_push(method: &hyper::Method, path: &str) -> bool {
+    method == hyper::Method::POST && path == DEVICE_PUSH_PATH
 }
 
 pub fn is_oauth_endpoint(path: &str) -> bool {
@@ -163,6 +181,7 @@ mod tests {
             request_host_is_loopback: true,
             rein_http_token: Some("secret"),
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(
@@ -182,6 +201,7 @@ mod tests {
             request_host_is_loopback: false,
             rein_http_token: Some("secret"),
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(
@@ -201,6 +221,7 @@ mod tests {
             request_host_is_loopback: false,
             rein_http_token: Some("secret"),
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(
@@ -233,6 +254,7 @@ mod tests {
             request_host_is_loopback: false,
             rein_http_token: None,
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(AuthPolicy::Public.evaluate_http(&ctx), AuthDecision::Allow);
@@ -256,6 +278,7 @@ mod tests {
                 request_host_is_loopback: false,
                 rein_http_token: None,
                 oauth_bearer_valid: false,
+                device_token_valid: false,
             };
 
             assert_eq!(
@@ -276,6 +299,7 @@ mod tests {
             request_host_is_loopback: false,
             rein_http_token: Some("owner-secret"),
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(
@@ -295,6 +319,7 @@ mod tests {
             request_host_is_loopback: false,
             rein_http_token: Some("owner-secret"),
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(AuthPolicy::OAuth.evaluate_http(&ctx), AuthDecision::Allow);
@@ -316,6 +341,7 @@ mod tests {
                 request_host_is_loopback: false,
                 rein_http_token: Some("owner-secret"),
                 oauth_bearer_valid: false,
+                device_token_valid: false,
             };
             assert_eq!(
                 AuthPolicy::OAuth.evaluate_http(&missing_ctx),
@@ -331,6 +357,7 @@ mod tests {
                 request_host_is_loopback: false,
                 rein_http_token: Some("owner-secret"),
                 oauth_bearer_valid: false,
+                device_token_valid: false,
             };
 
             assert_eq!(
@@ -351,6 +378,7 @@ mod tests {
             request_host_is_loopback: false,
             rein_http_token: None,
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(
@@ -370,6 +398,7 @@ mod tests {
             request_host_is_loopback: false,
             rein_http_token: None,
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(
@@ -385,11 +414,137 @@ mod tests {
             request_host_is_loopback: false,
             rein_http_token: None,
             oauth_bearer_valid: false,
+            device_token_valid: false,
         };
 
         assert_eq!(
             AuthPolicy::OAuth.evaluate_http(&wrong_method),
             AuthDecision::Deny(hyper::StatusCode::UNAUTHORIZED)
         );
+    }
+
+    const POLICIES: [AuthPolicy; 4] = [
+        AuthPolicy::LoopbackOnly,
+        AuthPolicy::BearerRequired,
+        AuthPolicy::OAuth,
+        AuthPolicy::Public,
+    ];
+
+    fn decide(
+        policy: AuthPolicy,
+        method: &hyper::Method,
+        path: &str,
+        gui_enabled: bool,
+        device_token_valid: bool,
+    ) -> AuthDecision {
+        let headers = hyper::HeaderMap::new();
+        policy.evaluate_http(&HttpAuthContext {
+            method,
+            path,
+            gui_enabled,
+            headers: &headers,
+            request_host_is_loopback: false,
+            rein_http_token: Some("secret"),
+            oauth_bearer_valid: false,
+            device_token_valid,
+        })
+    }
+
+    #[test]
+    fn a_device_push_is_post_to_exactly_the_push_path() {
+        assert!(is_device_push(&hyper::Method::POST, "/api/sync/push"));
+        for (method, path) in [
+            (hyper::Method::GET, "/api/sync/push"),
+            (hyper::Method::PUT, "/api/sync/push"),
+            (hyper::Method::DELETE, "/api/sync/push"),
+            (hyper::Method::OPTIONS, "/api/sync/push"),
+            (hyper::Method::POST, "/api/sync/push/"),
+            (hyper::Method::POST, "/api/sync/push/x"),
+            (hyper::Method::POST, "/api/sync/pushx"),
+            (hyper::Method::POST, "/api/sync/other"),
+            (hyper::Method::POST, "/api/sync"),
+            (hyper::Method::POST, "/API/sync/push"),
+            (hyper::Method::POST, "/v1/sync/push"),
+            (hyper::Method::POST, "//api/sync/push"),
+            (hyper::Method::POST, "/api/sync/push%2F"),
+            (hyper::Method::POST, "/mcp"),
+        ] {
+            assert!(!is_device_push(&method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_valid_device_token_opens_the_push_under_every_policy() {
+        for policy in POLICIES {
+            assert_eq!(
+                decide(policy, &hyper::Method::POST, "/api/sync/push", false, true),
+                AuthDecision::Allow,
+                "{policy:?}"
+            );
+        }
+        // Without it the policy's own rule decides.
+        for (policy, expected) in [
+            (
+                AuthPolicy::LoopbackOnly,
+                AuthDecision::Deny(hyper::StatusCode::UNAUTHORIZED),
+            ),
+            (
+                AuthPolicy::BearerRequired,
+                AuthDecision::Deny(hyper::StatusCode::UNAUTHORIZED),
+            ),
+            (
+                AuthPolicy::OAuth,
+                AuthDecision::Deny(hyper::StatusCode::UNAUTHORIZED),
+            ),
+            (AuthPolicy::Public, AuthDecision::Allow),
+        ] {
+            assert_eq!(
+                decide(policy, &hyper::Method::POST, "/api/sync/push", false, false),
+                expected,
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// The flag opens the device push and nothing else: set on any other
+    /// request it changes no decision.
+    #[test]
+    fn the_device_flag_changes_no_decision_for_any_other_request() {
+        for policy in POLICIES {
+            for gui_enabled in [false, true] {
+                for (method, path) in [
+                    (hyper::Method::GET, "/api/sync/push"),
+                    (hyper::Method::POST, "/api/sync/push/"),
+                    (hyper::Method::POST, "/api/sync/other"),
+                    (hyper::Method::GET, "/api/memories"),
+                    (hyper::Method::POST, "/api/feedback"),
+                    (hyper::Method::POST, "/api/providers/reveal"),
+                    (hyper::Method::POST, "/mcp"),
+                    (hyper::Method::GET, "/mcp"),
+                    (hyper::Method::GET, "/"),
+                    (hyper::Method::GET, "/assets/index.js"),
+                    (hyper::Method::POST, "/oauth/token"),
+                ] {
+                    assert_eq!(
+                        decide(policy, &method, path, gui_enabled, true),
+                        decide(policy, &method, path, gui_enabled, false),
+                        "{policy:?} {method} {path} gui={gui_enabled}"
+                    );
+                }
+            }
+            for (method, path) in [
+                (hyper::Method::GET, "/api/memories"),
+                (hyper::Method::POST, "/mcp"),
+                (hyper::Method::GET, "/"),
+            ] {
+                if policy != AuthPolicy::Public {
+                    assert_eq!(
+                        decide(policy, &method, path, false, true),
+                        AuthDecision::Deny(hyper::StatusCode::UNAUTHORIZED),
+                        "{policy:?} {method} {path}"
+                    );
+                }
+            }
+        }
     }
 }

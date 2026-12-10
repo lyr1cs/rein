@@ -477,7 +477,7 @@ fn validate_http_request_host(
     Ok(host)
 }
 
-fn is_mutating_http_surface_request(method: &hyper::Method, path: &str) -> bool {
+pub(super) fn is_mutating_http_surface_request(method: &hyper::Method, path: &str) -> bool {
     matches!(
         *method,
         hyper::Method::POST | hyper::Method::PUT | hyper::Method::PATCH | hyper::Method::DELETE
@@ -496,7 +496,7 @@ fn is_mutating_http_surface_request(method: &hyper::Method, path: &str) -> bool 
 /// path-independent. The browser session cookie (`rein_http_token`) is
 /// deliberately scoped to `Path=/api` (see `session_cookie_value`), so cookie /
 /// GUI auth uses `/api`, not `/v1`.
-fn normalize_versioned_api_path<B>(req: &mut hyper::Request<B>) {
+pub(super) fn normalize_versioned_api_path<B>(req: &mut hyper::Request<B>) {
     let Some(target) = req.uri().path().strip_prefix("/v1/").map(|rest| {
         let query = req
             .uri()
@@ -650,7 +650,10 @@ fn forwarded_client_ip(headers: &hyper::HeaderMap) -> Option<std::net::IpAddr> {
 /// caller there. Forwarding headers are honored only when the TCP peer is
 /// loopback: a caller connecting directly cannot choose its own bucket by
 /// sending them. The key is the parsed address, never raw header text.
-fn registration_rate_limit_key(peer: std::net::IpAddr, headers: &hyper::HeaderMap) -> String {
+pub(super) fn registration_rate_limit_key(
+    peer: std::net::IpAddr,
+    headers: &hyper::HeaderMap,
+) -> String {
     if peer.is_loopback() {
         if let Some(forwarded) = forwarded_client_ip(headers) {
             return forwarded.to_string();
@@ -1431,18 +1434,29 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
                     cfg.server.public_url.as_deref(),
                     req.headers(),
                 );
-                let oauth_bearer_valid = runtime_auth_policy == crate::auth::AuthPolicy::OAuth
-                    && crate::auth::oauth::verify_bearer(&cfg, req.headers());
-                let auth_ctx = crate::auth::policy::HttpAuthContext {
-                    method: &method,
-                    path: &path,
-                    gui_enabled,
-                    headers: req.headers(),
-                    request_host_is_loopback,
-                    rein_http_token: token.as_deref(),
-                    oauth_bearer_valid,
-                };
-                match runtime_auth_policy.evaluate_http(&auth_ctx) {
+                // The device of a `POST /api/sync/push` is resolved here,
+                // once, and handed to the REST layer with the request
+                // (`mcp/device_push.rs`).
+                let pre = crate::mcp::device_push::pre_dispatch(
+                    runtime_auth_policy,
+                    &cfg,
+                    &crate::mcp::device_push::Incoming {
+                        method: &method,
+                        path: &path,
+                        headers: req.headers(),
+                        gui_enabled,
+                        request_host_is_loopback,
+                        rein_http_token: token.as_deref(),
+                    },
+                );
+                if pre.device_push_refused {
+                    crate::mcp::device_push::PUSH_AUTH_FAILURES.note(
+                        &registration_rate_limit_key(peer_addr.ip(), req.headers()),
+                        std::time::Instant::now(),
+                    );
+                }
+                pre.attach(&mut req);
+                match pre.decision {
                     crate::auth::AuthDecision::Allow | crate::auth::AuthDecision::OAuthEndpoint => {
                     }
                     crate::auth::AuthDecision::Deny(status) => {
@@ -1502,10 +1516,7 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
                 // entry point since they never consult the body. /mcp and unknown
                 // paths fall through to MCP dispatch with the original body.
                 if path.starts_with("/api/") {
-                    if runtime_auth_policy == crate::auth::AuthPolicy::Public
-                        && is_mutating_http_surface_request(&method, &path)
-                        && !request_host_is_loopback
-                    {
+                    if pre.public_mutation_blocked {
                         return Ok::<_, std::convert::Infallible>(plain_http_response(
                             hyper::StatusCode::FORBIDDEN,
                             "unauthenticated public HTTP REST cannot mutate state",
