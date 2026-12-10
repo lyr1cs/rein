@@ -1479,6 +1479,19 @@ where
 /// Start the MCP server over HTTP (Streamable HTTP / SSE).
 /// Accessible via Tailscale or LAN for remote memory queries.
 pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
+    let bind = format!("{}:{}", config.server.sse_bind, config.server.sse_port);
+    let config_clone = config.clone();
+
+    // Bearer token authentication
+    let auth_token = config.http_token();
+    let auth_policy = config.resolve_auth_policy()?;
+    // A hub is reached by other machines, usually through a proxy on this
+    // host: it is not served under a policy that trusts a caller by where
+    // it connects from.
+    if let Some(refusal) = crate::hub::server::start_refusal(&config, auth_policy) {
+        anyhow::bail!(refusal);
+    }
+
     if should_spawn_background_warmup(&config, StartupSurface::Http) {
         spawn_background_warmup(&config);
     } else {
@@ -1487,13 +1500,6 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
         let at_start = config.clone();
         std::thread::spawn(move || crate::hub::server::ingest::settle_at_start(&at_start));
     }
-
-    let bind = format!("{}:{}", config.server.sse_bind, config.server.sse_port);
-    let config_clone = config.clone();
-
-    // Bearer token authentication
-    let auth_token = config.http_token();
-    let auth_policy = config.resolve_auth_policy()?;
     match startup_auth_policy_warning(auth_token.is_some(), &config, auth_policy) {
         Some(StartupAuthPolicyWarning::ExplicitTokenIgnored) => {
             tracing::warn!(
@@ -2831,5 +2837,35 @@ rein_update: props[content,id,importance] req[content,id]";
         let mut req = hyper::Request::builder().uri("/mcp").body(()).unwrap();
         normalize_versioned_api_path(&mut req);
         assert_eq!(req.uri().path(), "/mcp");
+    }
+
+    /// I2: `run_http` refuses to start on a hub database under
+    /// `loopback_only` or `public`, before it binds or starts anything.
+    #[tokio::test]
+    async fn the_http_server_does_not_start_on_a_hub_under_loopback_only_or_public() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = ReinConfig::default();
+        config.database.path = dir.path().join("hub.db").to_string_lossy().into_owned();
+        config.hooks.buffer_dir = dir.path().join("buffer").to_string_lossy().into_owned();
+        config.embedding.provider = "none".to_string();
+        config.server.background_warmup = false;
+        config.server.sse_bind = "127.0.0.1".to_string();
+        config.server.sse_port = 0;
+        {
+            let store = config.open_store().unwrap();
+            crate::hub::server::enable(&store, &config).unwrap();
+        }
+        for auth in [
+            crate::config::AuthPolicyConfig::LoopbackOnly,
+            crate::config::AuthPolicyConfig::Public,
+        ] {
+            config.server.auth = Some(auth);
+            let refused =
+                tokio::time::timeout(std::time::Duration::from_secs(20), run_http(config.clone()))
+                    .await
+                    .expect("it refuses instead of serving")
+                    .expect_err("a hub is not served under this policy");
+            assert_eq!(refused.to_string(), crate::hub::server::HUB_NEEDS_AUTH);
+        }
     }
 }

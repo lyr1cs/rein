@@ -522,10 +522,83 @@ pub const ALLOWED_HOSTS_EMPTY: &str = "`[server].allowed_hosts` names no host: a
 reaches this hub under another host name than the one it listens on (through a TLS proxy or a \
 tunnel) is refused until that name is listed";
 
+/// Why the HTTP server does not start on a hub under the `loopback_only`
+/// or `public` auth policy, and what `rein doctor` reports for a hub whose
+/// config resolves to one of the two. Fixed text.
+///
+/// Both policies trust a caller by where it connects from. A hub is
+/// reached by other machines, usually through a TLS proxy or a tunnel on
+/// the same host, and to the server every caller behind such a proxy
+/// connects from loopback.
+pub const HUB_NEEDS_AUTH: &str = "this database is a hub, and a hub is not served under \
+`[server].auth = \"loopback_only\"` or `\"public\"`: behind a TLS proxy or tunnel on the same \
+host every remote caller would count as local. A hub needs `[server].auth = \
+\"bearer_required\"` (with REIN_HTTP_TOKEN) or `\"oauth\"`";
+
+/// Why the HTTP server does not start under `loopback_only` or `public`
+/// when the database could not be asked whether it is a hub. Fixed text.
+pub const HUB_UNKNOWN: &str = "the database could not be read to see whether it is a hub, and \
+under `[server].auth = \"loopback_only\"` or `\"public\"` the server does not start without \
+knowing: a hub needs `\"bearer_required\"` or `\"oauth\"`. Start it again once no other \
+process holds the database";
+
+/// Whether `policy` asks every caller for a credential, which is what a
+/// hub needs ([`HUB_NEEDS_AUTH`]).
+pub fn policy_serves_a_hub(policy: crate::auth::AuthPolicy) -> bool {
+    matches!(
+        policy,
+        crate::auth::AuthPolicy::BearerRequired | crate::auth::AuthPolicy::OAuth
+    )
+}
+
+/// Why the HTTP server must not start with `config` under `policy`, if
+/// there is a reason: [`HUB_NEEDS_AUTH`] when the database is a hub and
+/// the policy is `loopback_only` or `public`, [`HUB_UNKNOWN`] when under
+/// one of those two the database is there and could not be asked.
+///
+/// Asked through a read-only connection of its own that initialises
+/// nothing, so a database file that is not there yet (a first start) is
+/// not created and is no hub. Whether it is a hub is asked the way every
+/// write path asks ([`is_hub_for_write`]): the role row, or a row in a
+/// hub server table, so a hub that lost its role setting stays one.
+///
+/// Checked when the server starts. A database that is made a hub while a
+/// server under one of the two policies is running is not noticed until
+/// that server is started again; `rein doctor` reports it
+/// ([`diagnose`]).
+pub fn start_refusal(config: &ReinConfig, policy: crate::auth::AuthPolicy) -> Option<&'static str> {
+    if policy_serves_a_hub(policy) {
+        return None;
+    }
+    let path = config.resolve_db_path();
+    if path.to_str() == Some(":memory:") || !path.exists() {
+        return None;
+    }
+    let asked = (|| -> ReinResult<bool> {
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        is_hub_for_write(&conn)
+    })();
+    match asked {
+        Ok(false) => None,
+        Ok(true) => Some(HUB_NEEDS_AUTH),
+        Err(error) => {
+            // The error's text can name the database's path.
+            tracing::debug!(error = %error, "the hub role could not be read at start");
+            Some(HUB_UNKNOWN)
+        }
+    }
+}
+
 /// The status of the hub role with what is wrong with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerDiagnosis {
     pub status: ServerStatus,
+    /// What makes the hub unsafe to run as configured. Fixed sentences.
+    pub failures: Vec<String>,
     /// What needs the operator. Counts and table names; no id, no text.
     pub warnings: Vec<String>,
     /// Advice that is no fault. Only for a hub.
@@ -535,6 +608,10 @@ pub struct ServerDiagnosis {
 /// What `rein doctor` reports as `hub_server`. Reads only, with a fixed
 /// number of statements: it does not derive the groups (`rein hub server
 /// verify` does), it counts what can be seen without that.
+///
+/// Failure, on a hub: a config whose auth policy resolves to
+/// `loopback_only` or `public` ([`HUB_NEEDS_AUTH`]); the HTTP server does
+/// not start like that ([`start_refusal`]).
 ///
 /// Warnings: a hub server table that is missing (nothing recreates it; a
 /// push is answered 503 on a hub; ordinary memory writes do not depend on
@@ -546,6 +623,7 @@ pub struct ServerDiagnosis {
 pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDiagnosis> {
     let status = status(store)?;
     let conn = store.conn();
+    let mut failures = Vec::new();
     let mut warnings = Vec::new();
     let mut hints = Vec::new();
     if !status.missing_tables.is_empty() {
@@ -574,9 +652,17 @@ pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDi
     if !status.is_hub {
         return Ok(ServerDiagnosis {
             status,
+            failures,
             warnings,
             hints,
         });
+    }
+    // A config whose policy does not resolve starts no server at all.
+    if config
+        .resolve_auth_policy()
+        .is_ok_and(|policy| !policy_serves_a_hub(policy))
+    {
+        failures.push(HUB_NEEDS_AUTH.into());
     }
     if !status.role_set {
         warnings.push(ROLE_LOST.into());
@@ -638,6 +724,7 @@ pub fn diagnose(store: &SqliteStore, config: &ReinConfig) -> ReinResult<ServerDi
     }
     Ok(ServerDiagnosis {
         status,
+        failures,
         warnings,
         hints,
     })
@@ -1441,5 +1528,94 @@ mod tests {
         assert_eq!(missing_tables(store.conn()).unwrap(), HUB_SERVER_TABLES);
         write_cycle(&store, "Releases are cut on Thursdays.");
         assert!(!is_hub(store.conn()).unwrap());
+    }
+
+    fn file_config(hub: bool) -> (ReinConfig, tempfile::TempDir) {
+        let (mut config, tmp) = isolated_config();
+        config.embedding.provider = "none".to_string();
+        config.embedding.dimensions = 8;
+        let store = config.open_store().unwrap();
+        if hub {
+            enable(&store, &config).unwrap();
+        }
+        (config, tmp)
+    }
+
+    /// I2: on a hub the HTTP server starts only under a policy that asks
+    /// every caller for a credential.
+    #[test]
+    fn a_hub_is_not_served_under_loopback_only_or_public() {
+        use crate::auth::AuthPolicy;
+        let (hub, _hub_dir) = file_config(true);
+        let (plain, _plain_dir) = file_config(false);
+        for policy in [AuthPolicy::LoopbackOnly, AuthPolicy::Public] {
+            assert_eq!(
+                start_refusal(&hub, policy),
+                Some(HUB_NEEDS_AUTH),
+                "{policy:?}"
+            );
+            assert_eq!(start_refusal(&plain, policy), None, "{policy:?}");
+            assert!(!policy_serves_a_hub(policy));
+        }
+        for policy in [AuthPolicy::BearerRequired, AuthPolicy::OAuth] {
+            assert_eq!(start_refusal(&hub, policy), None, "{policy:?}");
+            assert_eq!(start_refusal(&plain, policy), None, "{policy:?}");
+            assert!(policy_serves_a_hub(policy));
+        }
+        // A hub that lost its role setting is a hub by its rows.
+        {
+            let store = hub.open_store().unwrap();
+            devices::add(&store, "laptop").unwrap();
+            state::remove(store.conn(), state::KEY_ROLE).unwrap();
+        }
+        assert_eq!(
+            start_refusal(&hub, AuthPolicy::LoopbackOnly),
+            Some(HUB_NEEDS_AUTH)
+        );
+        // A database that is not there yet is no hub, and is not created.
+        let (mut absent, absent_dir) = isolated_config();
+        absent.database.path = absent_dir
+            .path()
+            .join("later.db")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(start_refusal(&absent, AuthPolicy::LoopbackOnly), None);
+        assert!(!absent_dir.path().join("later.db").exists());
+        // One that cannot be read is not served without knowing.
+        let mut unreadable = absent.clone();
+        unreadable.database.path = absent_dir.path().to_string_lossy().into_owned();
+        assert_eq!(
+            start_refusal(&unreadable, AuthPolicy::Public),
+            Some(HUB_UNKNOWN)
+        );
+        assert_eq!(start_refusal(&unreadable, AuthPolicy::OAuth), None);
+        // The sentences name no path.
+        for text in [HUB_NEEDS_AUTH, HUB_UNKNOWN] {
+            assert!(!text.contains('/'), "{text}");
+        }
+    }
+
+    /// I2: `rein doctor` reports the same for a hub whose config resolves
+    /// to one of the two policies.
+    #[test]
+    fn diagnose_fails_a_hub_whose_config_does_not_ask_for_a_credential() {
+        let (mut config, _dir) = file_config(true);
+        let store = config.open_store().unwrap();
+        assert!(diagnose(&store, &config).unwrap().failures.is_empty());
+        for auth in [
+            crate::config::AuthPolicyConfig::LoopbackOnly,
+            crate::config::AuthPolicyConfig::Public,
+        ] {
+            config.server.auth = Some(auth);
+            assert_eq!(
+                diagnose(&store, &config).unwrap().failures,
+                [HUB_NEEDS_AUTH.to_string()]
+            );
+        }
+        // On a database that is no hub the policy is nobody's business here.
+        let (mut plain, _plain_dir) = file_config(false);
+        plain.server.auth = Some(crate::config::AuthPolicyConfig::LoopbackOnly);
+        let store = plain.open_store().unwrap();
+        assert!(diagnose(&store, &plain).unwrap().failures.is_empty());
     }
 }

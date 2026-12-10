@@ -1248,17 +1248,13 @@ fn s01_first_upload_and_one_memory_for_a_text_two_devices_have() {
     first_upload(&world(AuthPolicy::BearerRequired));
 }
 
-/// The same under every auth policy of the server: a device's token opens
-/// the push whatever the policy is.
+/// The same under the other auth policy a hub is served under (the HTTP
+/// server does not start on a hub under `loopback_only` or `public`,
+/// `hub::server::start_refusal`): a device's token opens the push whatever
+/// the policy is.
 #[test]
-fn s01_first_upload_under_every_auth_policy() {
-    for policy in [
-        AuthPolicy::LoopbackOnly,
-        AuthPolicy::OAuth,
-        AuthPolicy::Public,
-    ] {
-        first_upload(&world(policy));
-    }
+fn s01_first_upload_under_oauth() {
+    first_upload(&world(AuthPolicy::OAuth));
 }
 
 #[test]

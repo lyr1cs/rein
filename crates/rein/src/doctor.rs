@@ -4070,6 +4070,15 @@ fn check_hub_server(store: &crate::store::SqliteStore, config: &ReinConfig) -> D
     } else {
         "not a hub".to_string()
     };
+    if !diagnosis.failures.is_empty() {
+        let mut found = diagnosis.failures.clone();
+        found.extend(diagnosis.warnings.iter().cloned());
+        return fail_in(
+            DoctorCategory::Configuration,
+            "hub_server",
+            format!("{summary}; {}", found.join("; ")),
+        );
+    }
     if !diagnosis.warnings.is_empty() {
         return warn_in(
             DoctorCategory::Configuration,
@@ -4349,6 +4358,18 @@ mod tests {
             check_hub_server(&store, &config).message,
             "hub: 1 active and 1 revoked devices, 0 held uploads, 0 groups"
         );
+
+        // I2: a hub whose config resolves to a policy that asks no caller
+        // for a credential is a failure, not a warning.
+        config.server.auth = Some(crate::config::AuthPolicyConfig::LoopbackOnly);
+        let check = check_hub_server(&store, &config);
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(
+            check.message.contains(crate::hub::server::HUB_NEEDS_AUTH),
+            "{}",
+            check.message
+        );
+        config.server.auth = None;
 
         crate::hub::state::remove(store.conn(), crate::hub::state::KEY_ROLE).unwrap();
         let check = check_hub_server(&store, &config);
