@@ -313,6 +313,9 @@ pub struct HubStatus {
     /// When a request that held a single item last got no answer in
     /// time.
     pub slow_item_at: Option<String>,
+    /// How many pushes still leave that item out before it is sent
+    /// again; `None` when no such item is recorded.
+    pub slow_item_left_out_for: Option<u64>,
 }
 
 /// [`HubStatus::request_limit`].
@@ -368,6 +371,7 @@ pub(crate) fn status_with(
                 items: limit.items,
             }),
         slow_item_at: state::get(conn, state::KEY_SLOW_ITEM_AT)?,
+        slow_item_left_out_for: crate::hub::push::SlowItem::read(conn).map(|slow| slow.left),
     })
 }
 
@@ -375,9 +379,12 @@ impl HubStatus {
     /// What `rein hub status` prints.
     pub fn render(&self) -> String {
         let on_off = |on: bool| if on { "on" } else { "off" };
+        // Values of `hub_state`, which anything that can write the
+        // database can set: printed like what a device supplied.
+        let shown = |value: &str| crate::hub::server::printable(value);
         let last = match (&self.last_push_at, &self.last_push_result) {
-            (Some(at), Some(result)) => format!("{result} at {at}"),
-            (None, Some(result)) => result.clone(),
+            (Some(at), Some(result)) => format!("{} at {}", shown(result), shown(at)),
+            (None, Some(result)) => shown(result),
             _ => "never".to_string(),
         };
         let mut out = format!(
@@ -398,7 +405,9 @@ impl HubStatus {
             self.held,
             self.tombstones,
             last,
-            self.last_reconcile_at.as_deref().unwrap_or("never"),
+            self.last_reconcile_at
+                .as_deref()
+                .map_or_else(|| "never".to_string(), shown),
         );
         if let Some(limit) = self.request_limit {
             out.push_str(&format!(
@@ -408,9 +417,15 @@ impl HubStatus {
             ));
         }
         if let Some(at) = &self.slow_item_at {
+            let next = match self.slow_item_left_out_for {
+                Some(0) | None => "the next push sends it again, in a request of its own".into(),
+                Some(1) => "the next push leaves it out, and the one after sends it again".into(),
+                Some(n) => format!("the next {n} pushes leave it out before one sends it again"),
+            };
             out.push_str(&format!(
-                "slow item:     a request with a single item got no answer in time at {at}; \
-                 the item stays pending and every push sends it again\n"
+                "slow item:     a request with a single item got no answer in time at {}; \
+                 the item stays pending, and {next}\n",
+                shown(at)
             ));
         }
         out
@@ -494,7 +509,8 @@ pub(crate) fn diagnose_with(
 
 /// The warning while `rein hub status` shows a slow item.
 pub const SLOW_ITEM: &str = "a request that held a single item got no answer within the time \
-a request is given. The item stays pending and every push sends it again, after the others. \
+a request is given. The item stays pending and is sent again alone, after one push that leaves \
+it out and after twice as many each further time (`rein hub status` says how many are left). \
 Either the connection is too slow for an item of its size, or the hub takes too long to answer \
 (`rein doctor` on the hub)";
 
@@ -1599,6 +1615,53 @@ mod tests {
         assert_eq!(outbox::RECONCILES.with(std::cell::Cell::get), runs + 3);
     }
 
+    /// What `rein hub status` prints out of `hub_state` (times and the
+    /// last result) cannot move the cursor or start a line: a control
+    /// character is printed as an escape, as in the device list.
+    #[test]
+    fn status_escapes_what_the_settings_hold() {
+        let store = SqliteStore::in_memory().unwrap();
+        let conn = store.conn();
+        state::set(conn, state::KEY_LAST_PUSH_AT, "then\u{1b}[2J").unwrap();
+        state::set(conn, state::KEY_LAST_PUSH_RESULT, "ok\u{1b}[1m").unwrap();
+        state::set(conn, state::KEY_LAST_RECONCILE_AT, "once\u{7}").unwrap();
+        state::set(
+            conn,
+            state::KEY_SLOW_ITEM_AT,
+            "2026\u{1b}[31m\nslow item:     a forged line",
+        )
+        .unwrap();
+        state::set(conn, state::KEY_SLOW_ITEM, "4:3:7:some-memory").unwrap();
+        let status = status(&store, &ReinConfig::default()).unwrap();
+        assert_eq!(status.slow_item_left_out_for, Some(3));
+        let shown = status.render();
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{7}'),
+            "{shown:?}"
+        );
+        assert_eq!(
+            shown
+                .lines()
+                .filter(|line| line.starts_with("slow item:"))
+                .count(),
+            1,
+            "{shown:?}"
+        );
+        for escaped in [
+            "then\\u{1b}[2J",
+            "ok\\u{1b}[1m",
+            "once\\u{7}",
+            "2026\\u{1b}[31m\\u{a}slow item:",
+        ] {
+            assert!(shown.contains(escaped), "{escaped}: {shown:?}");
+        }
+        assert!(
+            shown.contains("the next 3 pushes leave it out"),
+            "{shown:?}"
+        );
+        assert!(!shown.contains("some-memory"), "{shown:?}");
+    }
+
     #[test]
     fn status_of_a_database_that_never_enabled_hub_sync() {
         let store = SqliteStore::in_memory().unwrap();
@@ -1618,6 +1681,7 @@ mod tests {
                 last_reconcile_at: None,
                 request_limit: None,
                 slow_item_at: None,
+                slow_item_left_out_for: None,
             }
         );
         assert_eq!(
@@ -1942,8 +2006,21 @@ mod tests {
             enable(&store, &with_token(), &opts(&stub.url)).unwrap();
             ltm(&store, "secret-memory-text");
             let refused = push_after_gc_with(&store, &with_token(), test_settings());
-            // A hub that answers and accepts nothing.
-            let deaf = StubServer::start_with(|_| (200, r#"{"protocol":1,"results":[]}"#.into()));
+            // A hub that answers every item and accepts none.
+            let deaf = StubServer::start_with(|req| {
+                let results: Vec<serde_json::Value> = req.json()["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|item| {
+                        serde_json::json!({"origin_id": item["origin_id"], "status": "rejected"})
+                    })
+                    .collect();
+                (
+                    200,
+                    serde_json::json!({"protocol": 1, "results": results}).to_string(),
+                )
+            });
             state::set(store.conn(), state::KEY_HUB_URL, &deaf.url).unwrap();
             let not_accepted = push_after_gc_with(&store, &with_token(), test_settings());
             let diagnosis = diagnose(&store, &with_token()).unwrap();
