@@ -1183,7 +1183,7 @@ for MCP connectors, and several of them do not serve a hub as they stand:
 
 - A hub does not start under `auth = "public"` or `"loopback_only"`.
   Recipes A.0, A and B, and Caddyfile A and nginx A of Recipe C, run rein
-  under `"public"`.
+  under `"public"` as written in their default option.
 - Caddyfile B and nginx B of Recipe C write their own `Authorization`
   header on the way to rein, and so does the bearer injection Recipe A
   describes as its Option 1b. That replaces the device's token, and every
@@ -1200,13 +1200,29 @@ removes nothing.
 
 ```toml
 [server]
-auth = "bearer_required"            # or "oauth"
+auth = "bearer_required"            # or "oauth", see below
 allowed_hosts = ["hub.example"]     # the host name devices and you use
 ```
 
 With `bearer_required`, store the owner token once with `rein keys set
 REIN_HTTP_TOKEN`. Then `rein serve --sse` on `127.0.0.1:8680`, as in the
-other recipes.
+other recipes. A static bearer cannot be used by a claude.ai connector
+(its dialog has no field for one): under `bearer_required` the hub serves
+its devices and your own clients that can send the header, not claude.ai.
+
+`"oauth"` is not this block with one word changed. It needs a rein binary
+built with the GUI, `rein serve --gui` instead of `rein serve --sse`, and
+the `[server]` settings of
+[Recipe E](#recipe-e-built-in-oauth-provider-recommended-for-v030)
+(`public_url`, the owner token for the approval page); set it up as written
+there, and keep `allowed_hosts` as above.
+
+The proxy configurations below are the part that differs for a hub. DNS for
+the host name, the certificate (which needs ports 80 and 443 of the host
+reachable) and running the proxy as a service are as in
+[Recipe C](#recipe-c-self-hosted-with-caddy--lets-encrypt); running rein
+itself as a service is under
+[Always-on requirements](#always-on-requirements).
 
 **Caddy:**
 

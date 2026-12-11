@@ -1246,6 +1246,18 @@ taken out of its request by the check before sending is in none of the
 counts; it is still pending. `remaining` is the number of queue entries left.
 In a dry run the first three count what would be sent.
 
+**When the hub cannot apply an item.** An item that fails inside the hub
+(damage on the hub's side: a row it cannot read or write) gets no result,
+and the items after it in the request are still applied and answered. The
+device records what was answered, moves the unanswered item to the tail and
+ends the push `unreachable`, because the answer was short of an item. The
+next push sends that item again, last. So while the damage lasts, every push
+ends `unreachable` although everything else arrives, and the pending count
+stays at the items the hub cannot apply. The device cannot tell this from a
+busy hub; the hub's log can: it has the warning `pushed items could not be
+applied and were left unanswered` with a count, once per request. Run `rein
+doctor` and `rein hub server verify` on the hub.
+
 **When a request gets no answer in time.** A device gives one request 30
 seconds, from its start to the end of the answer; sending the body is part of
 that. (Making the connection has 5 seconds of its own; a connection that
@@ -1963,9 +1975,14 @@ prints are the two arguments of `rein hub upload forget`.
   4. On the device: `rein hub enable --hub <url> --reset`. A plain `rein hub
      enable` uploads only what was pending, because the device still believes
      the hub holds the rest.
-  5. On the device: `rein hub push`, until it ends `ok` and `rein hub status`
-     shows nothing pending. (Purging before everything is uploaded again
-     removes, until it is, the memories only this device had uploaded.)
+  5. On the device: `rein hub push`, again until `rein hub status` shows
+     `pending: 0`. The pending count is what says the queue is drained, not
+     the result of the push: a push that delivered everything it could can
+     still end `unreachable` or `not_accepted` (an item the hub rejects or
+     cannot apply, an item that gets no answer in time; see "Push
+     results"). If the count stops falling above zero, look there before
+     you go on. (Purging before everything is uploaded again removes,
+     until it is, the memories only this device had uploaded.)
   6. On the hub: `rein hub device purge <old name>`.
 
   Until step 6 the uploads of the old device id stay at the hub and stay
