@@ -1218,8 +1218,7 @@ the `[server]` settings of
 there, and keep `allowed_hosts` as above.
 
 The proxy configurations below are the part that differs for a hub. DNS for
-the host name, the certificate (which needs ports 80 and 443 of the host
-reachable) and running the proxy as a service are as in
+the host name, the certificate and running the proxy as a service are as in
 [Recipe C](#recipe-c-self-hosted-with-caddy--lets-encrypt); running rein
 itself as a service is under
 [Always-on requirements](#always-on-requirements).

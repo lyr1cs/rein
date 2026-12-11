@@ -71,7 +71,7 @@ Config schema unchanged.
   service started with 256 descriptors (launchd's default) is not held to
   those; if the system refuses, the limit stays. The number of connections
   is logged at start. When every connection is in use, the next 128 clients
-  wait, connected, in the listener's queue, a connect beyond those fails (macOS)
+  (currently) wait, connected, in the listener's queue, a connect beyond those fails (macOS)
   or waits unanswered (Linux), and one warning per ten minutes says how
   often every connection was in use.
 - `rein proxy` waits after a connection could not be accepted (5

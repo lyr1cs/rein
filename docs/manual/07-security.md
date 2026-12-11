@@ -229,7 +229,7 @@ at `POST /api/sync/push`. See "Running A Hub" in
   - the server has a bounded number of connections open at a time, taken from
     the process's open-file limit after the server has raised the soft limit
     to the hard one (on macOS to `kern.maxfilesperproc` at most). The first
-    128 further clients wait, connected, in the listener's queue (fewer
+    128 further clients (currently) wait, connected, in the listener's queue (fewer
     where the system's own bound is lower); a connect beyond that fails on
     macOS (the connection is reset) and waits unanswered on Linux; the
     server logs one warning per ten minutes with how often every connection
@@ -250,10 +250,12 @@ at `POST /api/sync/push`. See "Running A Hub" in
     cleartext) can have many requests in flight. A device token cannot use
     that: a device has one push applied at a time, and the token lookups
     are the eight above. Under `"bearer_required"` a caller without the
-    owner token opens no database connection on any route. Under `"oauth"`
-    the OAuth endpoints (`/oauth/register`, `/oauth/authorize`,
-    `/oauth/token`, `/oauth/revoke`) and the check of a bearer the server
-    has not seen open one for any caller, each for the length of one call
+    owner token opens nothing beyond such a lookup, on any route. Under
+    `"oauth"` the OAuth endpoints (`/oauth/register`, `/oauth/authorize`,
+    `/oauth/token`, `/oauth/revoke`) open a database connection for any
+    caller, and so does the check of every bearer that is not among those
+    the server verified in the last 30 seconds (one that is not valid is
+    looked up each time it is sent), each for the length of one call
     that does not wait for anything else, so at most one per thread of the
     server at a time whatever the number of requests in flight. Beyond
     that, the callers who can have more database connections open than the
