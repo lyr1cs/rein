@@ -630,7 +630,7 @@ Invariants").
 - `rein hub status [--json]` shows the switch, the hub's host name, whether the
   token is set, how many items are pending (and, after a request got no
   answer in time, a `requests:` and a `slow item:` line, `request_limit`,
-  `slow_item_at` and `slow_item_left_out_for` in the JSON; see "Push
+  and `slow_item_at` in the JSON; see "Push
   results"), how many memories the hub holds or
   may hold (`held`), `tombstones`, the time and result of the last push, and
   the time of the last reconciliation (`reconciled` in the text,
@@ -1255,30 +1255,36 @@ next push holds its requests to half the items and half the bytes of the one
 that got no answer. That is repeated down to one item per request. The limit
 is kept in the database (`hub_state`, `request_limit`), so it holds across
 pushes and processes, and it doubles again after every push that ran to its
-end, until it is the full size. A push that was stopped only by a single
-item that got no answer (next paragraph) counts as one that ran to its end
-for this. A 503, a 429, a 408 or 500 from the hub, a refusal, a refused
-connection or an answer that covered only a part of a request does not
-change it.
+end with every request answered, until it is the full size. A push that
+stopped for any reason does not double it. A 503, a 429, a 408 or 500 from
+the hub, a refusal, a refused connection or an answer that covered only a
+part of a request does not change it. `rein hub enable --moved` and `--reset`
+remove the limit and the note of the next paragraph: the way to the hub is
+another one.
 
 When a request that holds a single item gets no answer in time, that item
 cannot be sent in a smaller request. It moves to the tail of the queue
-(counted as `unanswered`) and the push stops. The next push leaves the item
-out and sends everything else; the push after that sends it again, in a
-request of its own. Each further time it gets no answer, twice as many
-pushes leave it out as the time before (1, 2, 4, and so on, counted in
-pushes that got as far as the item, not in time). So an item that never
-gets through costs its 30 seconds in fewer and fewer pushes, and it does
-not hold the requests of everything else to one item. A change to the
-memory makes it an item like any other again. `rein hub status` shows a
-`slow item:` line with the time and how many pushes still leave the item
-out (`slow_item_at` and `slow_item_left_out_for` in the JSON), and `rein
-doctor` a warning, until the item was answered or a push went through the
-whole queue and left nothing out. The cause is either a connection too slow
-for an item of its size (an item with 256 KiB of content needs about 70
-kbit/s of uplink to arrive in 30 seconds) or a hub that takes too long to
-answer; rein does not delete the item. `rein hub status` also shows a
-`requests:` line while requests are held to less than the full size.
+(counted as `unanswered`), the push stops and ends `unreachable`. The next
+push tries everything again in order, that item included, last. `rein hub
+status` shows a `slow item:` line with the time (`slow_item_at` in the
+JSON), and `rein doctor` a warning, until a push went through the whole
+queue. The cause is either a connection too slow for an item of its size (an
+item with 256 KiB of content needs about 70 kbit/s of uplink to arrive in 30
+seconds) or a hub that takes too long to answer; rein does not delete the
+item and does not skip it. `rein hub status` also shows a `requests:` line
+while requests are held to less than the full size.
+
+What this costs while the cause lasts: every push sends everything else
+first, then spends its 30 seconds on that item and ends `unreachable`, so
+`rein hub status` shows `unreachable` as the last result although the other
+items arrived (the pending count says how many are left: one, when that item
+is all that is waiting). Because such a push did not run to its end, the
+size of the requests does not grow back either: the other items keep going
+out one per request, which is slower and loses nothing. What you can do:
+push from a faster connection; run `rein doctor` on the hub if the
+connection is not the cause; or change the memory. An edit that shortens it
+makes a smaller item, and deleting or forgetting it replaces the upload with
+a removal, which is a few hundred bytes.
 
 **How each item's answer is handled.**
 
@@ -1632,8 +1638,9 @@ For maintainers; the names are those in `crates/rein/src/hub/`.
   `allow_http`, `push_after_gc`, the canonical `db_path` the switch was
   enabled for, the last push time and result, `last_reconcile_at`,
   `healed_at` (the marker of a recreated table), the `rev` counter,
-  `request_limit`, `slow_item_at` and `slow_item` (what a request that got no
-  answer in time left, see "Push results"), and on a hub database `role` and the
+  `request_limit` and `slow_item_at` (what a request that got no
+  answer in time left, see "Push results"; a `slow_item` row, which nothing
+  reads, is removed by the next push), and on a hub database `role` and the
   records of index and scrub work that is still to do (`reindex:<memory id>`,
   `scrub_pending`; see "Running A Hub"). A
   value that is not text reads as missing (`state::get`); the counter has its

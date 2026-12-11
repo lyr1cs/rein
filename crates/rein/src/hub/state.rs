@@ -53,9 +53,8 @@ pub const KEY_REQUEST_LIMIT: &str = "request_limit";
 /// When a request that held a single item last got no answer in time
 /// (RFC 3339). Removed by a push that ran through the whole queue.
 pub const KEY_SLOW_ITEM_AT: &str = "slow_item_at";
-/// Which entry last got no answer in time in a request of its own, and
-/// how many pushes leave it out before it is tried again
-/// (`push::SlowItem`).
+/// Never read and never written. A database can hold this row; a push
+/// and `rein hub enable` remove it.
 pub const KEY_SLOW_ITEM: &str = "slow_item";
 /// When the outbox was last reconciled (RFC 3339):
 /// [`crate::hub::outbox::reconcile`] writes it in the transaction of the

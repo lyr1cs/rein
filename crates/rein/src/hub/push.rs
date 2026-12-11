@@ -122,67 +122,6 @@ impl RequestLimit {
     }
 }
 
-/// The entry that last got no answer in time in a request of its own
-/// ([`Pusher::timed_out`]), and when it is tried again. Kept in
-/// `hub_state` ([`state::KEY_SLOW_ITEM`]) as
-/// `<skip>:<left>:<seq>:<memory id>`.
-///
-/// Sending it with every push would end every push at its timeout. So
-/// it is left out of the next push, then tried again alone; each further
-/// try that gets no answer leaves it out of twice as many pushes as the
-/// one before. Nothing else spaces the tries: no clock, and no number
-/// that was chosen. An entry that was marked again since (its memory
-/// changed, so the item may be another size) has another `seq` and is not
-/// left out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SlowItem {
-    /// How many pushes leave the entry out after its last try.
-    pub skip: u64,
-    /// How many of them are still to come. At zero the next push sends
-    /// it, in a request of its own.
-    pub left: u64,
-    /// The entry's `seq` as that try left it, at the tail.
-    seq: i64,
-    memory_id: String,
-}
-
-impl SlowItem {
-    /// The recorded entry; `None` without a record and for one that
-    /// cannot be read, which leaves nothing out.
-    pub(crate) fn read(conn: &rusqlite::Connection) -> Option<Self> {
-        let stored = state::get(conn, state::KEY_SLOW_ITEM).ok().flatten()?;
-        let mut parts = stored.splitn(4, ':');
-        Some(Self {
-            skip: parts.next()?.parse().ok()?,
-            left: parts.next()?.parse().ok()?,
-            seq: parts.next()?.parse().ok()?,
-            memory_id: parts.next().filter(|id| !id.is_empty())?.to_string(),
-        })
-    }
-
-    fn store(&self, conn: &rusqlite::Connection) -> ReinResult<()> {
-        state::set(
-            conn,
-            state::KEY_SLOW_ITEM,
-            &format!(
-                "{}:{}:{}:{}",
-                self.skip, self.left, self.seq, self.memory_id
-            ),
-        )
-    }
-
-    /// Whether `pending` is the entry as the try left it.
-    fn is(&self, pending: &Pending) -> bool {
-        self.memory_id == pending.memory_id && self.seq == pending.seq
-    }
-
-    /// Takes the record and the time of the try away.
-    fn forget(conn: &rusqlite::Connection) -> ReinResult<()> {
-        state::remove(conn, state::KEY_SLOW_ITEM_AT)?;
-        state::remove(conn, state::KEY_SLOW_ITEM)
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PushOptions {
     /// Resolve and count, send nothing, change nothing.
@@ -422,28 +361,19 @@ fn push_checked(
     // far the outbox goes: what this marks is walked by this push.
     reconcile_if_due(store, chrono::Utc::now());
 
+    state::remove(conn, state::KEY_SLOW_ITEM)?;
     pusher.run(page_size)?;
-    // Every request of this push was answered in time, or the one that
-    // was not held a single item, which says nothing about how much a
-    // request can hold. Not after any other stop: a request that got no
-    // answer, a hub that could not take the push or answered only a part
-    // of a request.
-    if (pusher.stopped.is_none() || pusher.stopped_at_a_slow_item)
-        && pusher.sent_any
-        && pusher.limit != RequestLimit::FULL
-    {
-        pusher.limit.grown().store(conn)?;
-    }
-    if pusher.slow_left_out {
-        // One of the pushes that leave the slow entry out has passed it.
-        if let Some(mut slow) = pusher.slow.take() {
-            slow.left = slow.left.saturating_sub(1);
-            slow.store(conn)?;
+    if pusher.stopped.is_none() {
+        // The push ran to its end and every request was answered whole
+        // and in time.
+        if pusher.sent_any && pusher.limit != RequestLimit::FULL {
+            pusher.limit.grown().store(conn)?;
         }
-    } else if pusher.stopped.is_none() && pusher.queued < pusher.max_items {
-        // It went through the whole queue and left nothing out: whatever
-        // entry once got no answer alone is not waiting any more.
-        SlowItem::forget(conn)?;
+        // And it went through the whole queue, so whatever item once got
+        // no answer alone was among them.
+        if pusher.queued < pusher.max_items {
+            state::remove(conn, state::KEY_SLOW_ITEM_AT)?;
+        }
     }
     let mut report = pusher.report;
     report.result = outcome(pusher.stopped, pusher.sent_any, &report);
@@ -736,14 +666,6 @@ struct Pusher<'a> {
     /// them in `not_removed` ([`outbox::settle_with`]), in the order they
     /// were heard of, each once.
     unremoved: Vec<String>,
-    /// The entry that last got no answer in time alone, as recorded when
-    /// the push started or by this push ([`SlowItem`]).
-    slow: Option<SlowItem>,
-    /// Whether the walk passed that entry and left it out.
-    slow_left_out: bool,
-    /// Whether what stopped the push was a request of one item that got
-    /// no answer in time.
-    stopped_at_a_slow_item: bool,
 }
 
 impl<'a> Pusher<'a> {
@@ -770,9 +692,6 @@ impl<'a> Pusher<'a> {
             repaired: std::cell::Cell::new(false),
             nothing: Vec::new(),
             unremoved: Vec::new(),
-            slow: SlowItem::read(store.conn()),
-            slow_left_out: false,
-            stopped_at_a_slow_item: false,
         }
     }
 
@@ -812,34 +731,8 @@ impl<'a> Pusher<'a> {
                         continue;
                     }
                 };
-                // The entry that last got no answer alone: left out while
-                // pushes are still to pass it, and in a request of its own
-                // when its turn has come, so that no other item shares its
-                // fate.
-                let slow_turn = match &self.slow {
-                    Some(slow) if slow.is(&p) && slow.left > 0 => {
-                        self.slow_left_out = true;
-                        continue;
-                    }
-                    Some(slow) => slow.is(&p),
-                    None => false,
-                };
-                if slow_turn {
-                    self.flush()?;
-                    if self.stopped.is_some() {
-                        break 'walk;
-                    }
-                }
                 if let Some(waiting) = self.look(p, false)? {
                     deferred.push(waiting);
-                }
-                if slow_turn {
-                    self.flush()?;
-                    if self.stopped.is_none() {
-                        // Answered in time, or no longer to be sent.
-                        SlowItem::forget(self.store.conn())?;
-                        self.slow = None;
-                    }
                 }
             }
             // Before the next page is read: what is settled is not on it.
@@ -1356,43 +1249,18 @@ impl<'a> Pusher<'a> {
     /// A request of one item cannot be made smaller. The item goes to the
     /// tail like any that went out and got no usable answer
     /// ([`Pusher::unanswered`]), so the rest of the queue is not behind
-    /// it; the time is recorded for `rein hub status`
-    /// ([`state::KEY_SLOW_ITEM_AT`]), and the entry with how many pushes
-    /// leave it out before it is tried again ([`SlowItem`]): one after a
-    /// first try, twice as many as before after each further one. The
-    /// size of the requests is not what kept this one from an answer, so
-    /// the push counts as one that ran to its end for it
-    /// (`stopped_at_a_slow_item`).
+    /// it, and the time is recorded for `rein hub status`
+    /// ([`state::KEY_SLOW_ITEM_AT`]). The next push sends it again, in
+    /// its turn.
     fn timed_out(&mut self, sent: &[&Queued]) -> ReinResult<()> {
         let conn = self.store.conn();
         if let [alone] = sent {
             self.unanswered(alone)?;
-            let id = &alone.pending.memory_id;
-            let skip = match &self.slow {
-                Some(slow) if slow.memory_id == *id => slow.skip.saturating_mul(2),
-                _ => 1,
-            };
-            // Its row as the move to the tail left it.
-            if let Some(now) = outbox::pending_entry(self.store, id)? {
-                let slow = SlowItem {
-                    skip,
-                    left: skip,
-                    seq: now.seq,
-                    memory_id: id.clone(),
-                };
-                slow.store(conn)?;
-                self.slow = Some(slow);
-                // The note is this entry's now. If the walk left another
-                // one out before, that one's note is gone with its count,
-                // and this one's is not to be counted down for it.
-                self.slow_left_out = false;
-            }
             state::set(
                 conn,
                 state::KEY_SLOW_ITEM_AT,
                 &chrono::Utc::now().to_rfc3339(),
             )?;
-            self.stopped_at_a_slow_item = true;
         } else {
             self.limit
                 .after_timeout(request_body(sent).len(), sent.len())
@@ -2073,25 +1941,20 @@ mod tests {
     }
 
     /// An item that gets no answer in time even alone goes to the tail,
-    /// is left out of the next push and tried again, alone, by the one
-    /// after; each further try without an answer leaves it out of twice
-    /// as many pushes. The pushes that leave it out deliver everything
-    /// else, and their requests grow back to more than one item: one slow
-    /// item does not hold every request to one. Once it gets through, the
-    /// note goes.
+    /// so the rest of the queue is not behind it, and the status says so
+    /// until a push has gone through the whole queue.
     #[test]
-    fn an_item_that_times_out_alone_is_left_out_of_more_and_more_pushes() {
+    fn an_item_that_times_out_alone_goes_to_the_tail_and_is_reported() {
         let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (let_go, hold) = held_answers();
-        let is_heavy = |item: &Value| {
-            item["content"]
-                .as_str()
-                .is_some_and(|c| c.contains("heavy"))
-        };
         let stub = StubServer::start_with({
             let slow = slow.clone();
             move |req| {
-                let heavy = items(req).iter().any(is_heavy);
+                let heavy = items(req).iter().any(|item| {
+                    item["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("heavy"))
+                });
                 if heavy && slow.load(std::sync::atomic::Ordering::SeqCst) {
                     hold();
                 }
@@ -2109,176 +1972,44 @@ mod tests {
             )
             .unwrap()
         };
-        let limit = |store: &SqliteStore| RequestLimit::read(store.conn()).items;
-        // The number of items of each request so far.
-        let sizes = |stub: &StubServer| -> Vec<usize> {
-            stub.requests().iter().map(|req| items(req).len()).collect()
-        };
 
         // Both in one request: no answer in time; then one item each.
         assert_eq!(push_impatiently(&store).result, "unreachable");
-        assert_eq!(limit(&store), 1);
+        assert_eq!(RequestLimit::read(store.conn()).items, 1);
         assert_eq!(status(&store).status.slow_item_at, None);
         let_go.send(()).unwrap();
 
-        // The heavy one alone gets none either: to the tail, and noted.
+        // The heavy one alone gets none either: to the tail.
         let report = push_impatiently(&store);
         assert_eq!(report.result, "unreachable", "{report:?}");
         assert_eq!(report.unanswered, 1);
         assert_eq!(outbox_ids(&store), [light.clone(), heavy.clone()]);
         let found = status(&store);
         assert!(found.status.slow_item_at.is_some());
-        assert_eq!(found.status.slow_item_left_out_for, Some(1));
         assert!(
             found.warnings.iter().any(|w| w.contains("a single item")),
             "{:?}",
             found.warnings
         );
-        let shown = found.status.render();
-        assert!(shown.contains("slow item:"), "{shown}");
-        assert!(shown.contains("the next push leaves it out"), "{shown}");
-        assert!(!shown.contains(&heavy));
-        // A request of one item that got no answer says nothing about how
-        // much a request can hold: the limit grows as after a push that
-        // ran to its end.
-        assert_eq!(limit(&store), 2);
+        assert!(found.status.render().contains("slow item:"));
+        assert!(!found.status.render().contains(&heavy));
         let_go.send(()).unwrap();
-        assert_eq!(sizes(&stub), [2, 1]);
 
-        // The next push leaves it out and delivers the light one: no
-        // request for the heavy one, and nothing to wait for.
+        // The light one is delivered although the heavy one still is not.
         let report = push_impatiently(&store);
-        assert_eq!(report.result, "ok", "{report:?}");
-        assert_eq!(report.upserted, 1);
+        assert_eq!(report.upserted, 1, "{report:?}");
         assert!(held(&store, &light) && !held(&store, &heavy));
-        assert_eq!(sizes(&stub), [2, 1, 1]);
-        assert!(!stub.requests()[2].body.contains("heavy"));
-        let found = status(&store).status;
-        assert!(found.slow_item_at.is_some(), "still noted");
-        assert_eq!(found.slow_item_left_out_for, Some(0));
-        assert!(found.render().contains("the next push sends it again"));
-        assert_eq!(limit(&store), 4);
-
-        // Its turn: it goes alone, although others are pending and a
-        // request may hold four. No answer again: left out of two pushes.
-        let more = [ltm(&store, "light two"), ltm(&store, "light three")];
-        let report = push_impatiently(&store);
-        assert_eq!(report.result, "unreachable", "{report:?}");
-        assert_eq!(sizes(&stub), [2, 1, 1, 1]);
-        assert!(stub.requests()[3].body.contains("heavy"));
-        assert_eq!(status(&store).status.slow_item_left_out_for, Some(2));
+        assert!(status(&store).status.slow_item_at.is_some(), "still so");
         let_go.send(()).unwrap();
 
-        // Two pushes leave it out. The first delivers the others in one
-        // request of two items.
-        let report = push_impatiently(&store);
-        assert_eq!(report.result, "ok", "{report:?}");
-        assert_eq!(report.upserted, 2);
-        assert!(more.iter().all(|id| held(&store, id)));
-        assert_eq!(sizes(&stub), [2, 1, 1, 1, 2]);
-        assert_eq!(status(&store).status.slow_item_left_out_for, Some(1));
-        let report = push_impatiently(&store);
-        assert_eq!(report.result, "ok", "{report:?}");
-        assert_eq!(report.remaining, 1);
-        assert_eq!(sizes(&stub), [2, 1, 1, 1, 2], "nothing was sent");
-        assert_eq!(status(&store).status.slow_item_left_out_for, Some(0));
-
-        // Its turn again, and now it gets through: the note goes.
+        // Once it gets through, a push that went through the whole queue
+        // takes the note away.
         slow.store(false, std::sync::atomic::Ordering::SeqCst);
         let report = push_impatiently(&store);
         assert_eq!(report.result, "ok", "{report:?}");
         assert!(held(&store, &heavy));
-        assert_eq!(sizes(&stub), [2, 1, 1, 1, 2, 1]);
-        let found = status(&store).status;
-        assert_eq!(found.slow_item_at, None);
-        assert_eq!(found.slow_item_left_out_for, None);
-        assert!(!found.render().contains("slow item:"));
-        assert_eq!(
-            state::get(store.conn(), state::KEY_SLOW_ITEM).unwrap(),
-            None
-        );
-    }
-
-    /// The note of a slow item leaves out the entry it was written for
-    /// and nothing else: an entry that was marked again since (another
-    /// `seq`), and a note that cannot be read, leave nothing out, and a
-    /// push that went through the whole queue takes the note away.
-    #[test]
-    fn a_slow_item_note_for_another_seq_or_one_that_cannot_be_read_leaves_nothing_out() {
-        for note in ["4:4:{other_seq}:{id}", "nonsense", "4:4:x:{id}", "4:4:7:"] {
-            let stub = accepting_stub();
-            let store = hub_store(&stub.url);
-            let id = ltm(&store, "one");
-            let other_seq = seq_of(&store, &id).unwrap() + 100;
-            let note = note
-                .replace("{other_seq}", &other_seq.to_string())
-                .replace("{id}", &id);
-            state::set(store.conn(), state::KEY_SLOW_ITEM, &note).unwrap();
-            state::set(
-                store.conn(),
-                state::KEY_SLOW_ITEM_AT,
-                "2026-01-01T00:00:00Z",
-            )
-            .unwrap();
-            let report = push(&store);
-            assert_eq!((report.result, report.upserted), ("ok", 1), "{note}");
-            assert_eq!(
-                state::get(store.conn(), state::KEY_SLOW_ITEM).unwrap(),
-                None,
-                "{note}"
-            );
-            assert_eq!(
-                state::get(store.conn(), state::KEY_SLOW_ITEM_AT).unwrap(),
-                None,
-                "{note}"
-            );
-        }
-        // The note as written for the entry does leave it out, once.
-        let stub = accepting_stub();
-        let store = hub_store(&stub.url);
-        let id = ltm(&store, "one");
-        let seq = seq_of(&store, &id).unwrap();
-        state::set(
-            store.conn(),
-            state::KEY_SLOW_ITEM,
-            &format!("1:1:{seq}:{id}"),
-        )
-        .unwrap();
-        let report = push(&store);
-        assert_eq!((report.upserted, report.remaining), (0, 1));
-        assert!(stub.requests().is_empty());
-        assert_eq!(push(&store).upserted, 1);
-    }
-
-    /// There is one note. When the walk has left the noted entry out and
-    /// another entry then gets no answer alone, the note becomes that
-    /// one's, with one push to leave it out: it is not counted down for
-    /// the entry that was left out before.
-    #[test]
-    fn a_second_slow_item_takes_the_note_with_its_own_count() {
-        let (let_go, hold) = held_answers();
-        let stub = StubServer::start_with(move |req| {
-            hold();
-            accept(req)
-        });
-        let store = hub_store(&stub.url);
-        let earlier = ltm(&store, "left out by the note");
-        let seq = seq_of(&store, &earlier).unwrap();
-        state::set(
-            store.conn(),
-            state::KEY_SLOW_ITEM,
-            &format!("4:3:{seq}:{earlier}"),
-        )
-        .unwrap();
-        let other = ltm(&store, "gets no answer alone");
-        let report = push_impatiently(&store);
-        let_go.send(()).unwrap();
-        assert_eq!(report.result, "unreachable", "{report:?}");
-        assert_eq!(stub.requests().len(), 1);
-        assert_eq!(
-            state::get(store.conn(), state::KEY_SLOW_ITEM).unwrap(),
-            Some(format!("1:1:{}:{other}", seq_of(&store, &other).unwrap()))
-        );
+        assert_eq!(status(&store).status.slow_item_at, None);
+        assert!(!status(&store).status.render().contains("slow item:"));
     }
 
     /// A hub that answers 200 with fewer results than the request held
@@ -2520,7 +2251,6 @@ mod tests {
             (1, 0, 1)
         );
         assert_eq!(report.unanswered, 1);
-        assert_eq!(stub.requests().len(), 1, "not sent again in the same push");
         assert!(held(&store, &a));
         assert!(maybe(&store, &b));
         assert!(
@@ -4571,12 +4301,6 @@ mod tests {
     fn an_unchanged_memory_is_sent_again_after_a_lost_answer() {
         for shape in LOST {
             let (store, stub, m, lost_rev) = unanswered_upsert(shape);
-            if shape == Lost::Timeout {
-                // An item that got no answer in time alone is left out of
-                // the next push, and sent by the one after.
-                let left_out = push(&store);
-                assert_eq!((left_out.upserted, left_out.remaining), (0, 1));
-            }
             let report = push(&store);
             assert_eq!((report.result, report.upserted), ("ok", 1), "{shape:?}");
             let now = items_after(&stub, 1);
@@ -4720,13 +4444,6 @@ mod tests {
             set_status("deprecated");
             let lost = lost_push(&store, &stub, &losing, shape);
             assert_eq!(lost[0]["op"], "withdraw", "{shape:?}");
-            if shape == Lost::Timeout {
-                // An item that got no answer in time alone is left out of
-                // the next push.
-                let left_out = push(&store);
-                assert_eq!((left_out.withdrawn, left_out.remaining), (0, 1));
-                assert_eq!(stub.requests().len(), 2, "nothing was sent");
-            }
             // Still not live: the withdraw is simply sent again.
             let again = lost_push(&store, &stub, &losing, shape);
             assert_eq!(again[0]["op"], "withdraw", "{shape:?}");
@@ -4740,6 +4457,59 @@ mod tests {
             assert_eq!(now[0]["op"], "upsert");
             assert!(rev_of(&now[0]) > rev_of(&again[0]));
             assert!(held(&store, &m));
+        }
+    }
+
+    /// A forget that got no answer in time in a request of its own is
+    /// sent again by the very next push: no push leaves it out.
+    #[test]
+    fn a_forget_that_times_out_alone_is_sent_again_by_the_next_push() {
+        let (stub, losing) = losing_stub(Lost::Timeout);
+        let store = hub_store(&stub.url);
+        let m = ltm(&store, "to forget");
+        assert_eq!(push(&store).upserted, 1);
+        store.delete_forgetting(&m).unwrap();
+
+        let lost = lost_push(&store, &stub, &losing, Lost::Timeout);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert_eq!(lost[0]["op"], "forget");
+        let noted = |store: &SqliteStore| {
+            state::get(store.conn(), state::KEY_SLOW_ITEM_AT)
+                .unwrap()
+                .is_some()
+        };
+        assert!(noted(&store));
+
+        let report = push(&store);
+        assert_eq!((report.result, report.forgotten), ("ok", 1), "{report:?}");
+        let now = items_after(&stub, 2);
+        assert_eq!(now.len(), 1, "{now:?}");
+        assert_eq!(now[0]["op"], "forget");
+        assert_eq!(now[0]["origin_id"], m.as_str());
+        assert!(rev_of(&now[0]) > rev_of(&lost[0]));
+        assert!(outbox_ids(&store).is_empty());
+        assert!(!noted(&store));
+    }
+
+    /// A `slow_item` row in `hub_state` leaves nothing out, whatever it
+    /// holds, and a push removes it.
+    #[test]
+    fn a_slow_item_row_leaves_nothing_out_and_is_removed() {
+        for note in ["1:1:{seq}:{id}", "4:3:{seq}:{id}", "nonsense"] {
+            let stub = accepting_stub();
+            let store = hub_store(&stub.url);
+            let id = ltm(&store, "one");
+            let note = note
+                .replace("{seq}", &seq_of(&store, &id).unwrap().to_string())
+                .replace("{id}", &id);
+            state::set(store.conn(), state::KEY_SLOW_ITEM, &note).unwrap();
+            let report = push(&store);
+            assert_eq!((report.result, report.upserted), ("ok", 1), "{note}");
+            assert_eq!(
+                state::get(store.conn(), state::KEY_SLOW_ITEM).unwrap(),
+                None,
+                "{note}"
+            );
         }
     }
 

@@ -187,6 +187,14 @@ pub(crate) fn enable_with(
         } else {
             None
         };
+        if opts.reset || opts.moved {
+            // What the way to the old hub taught: how much a request may
+            // hold, and that an item got no answer alone. The way to this
+            // hub is another one.
+            state::remove(conn, state::KEY_REQUEST_LIMIT)?;
+            state::remove(conn, state::KEY_SLOW_ITEM_AT)?;
+        }
+        state::remove(conn, state::KEY_SLOW_ITEM)?;
         state::set(conn, state::KEY_ENABLED, "1")?;
         state::set(conn, state::KEY_EVER_ENABLED, "1")?;
         // The user has run `enable` again, which is what the marker of a
@@ -313,9 +321,6 @@ pub struct HubStatus {
     /// When a request that held a single item last got no answer in
     /// time.
     pub slow_item_at: Option<String>,
-    /// How many pushes still leave that item out before it is sent
-    /// again; `None` when no such item is recorded.
-    pub slow_item_left_out_for: Option<u64>,
 }
 
 /// [`HubStatus::request_limit`].
@@ -371,7 +376,6 @@ pub(crate) fn status_with(
                 items: limit.items,
             }),
         slow_item_at: state::get(conn, state::KEY_SLOW_ITEM_AT)?,
-        slow_item_left_out_for: crate::hub::push::SlowItem::read(conn).map(|slow| slow.left),
     })
 }
 
@@ -417,14 +421,9 @@ impl HubStatus {
             ));
         }
         if let Some(at) = &self.slow_item_at {
-            let next = match self.slow_item_left_out_for {
-                Some(0) | None => "the next push sends it again, in a request of its own".into(),
-                Some(1) => "the next push leaves it out, and the one after sends it again".into(),
-                Some(n) => format!("the next {n} pushes leave it out before one sends it again"),
-            };
             out.push_str(&format!(
                 "slow item:     a request with a single item got no answer in time at {}; \
-                 the item stays pending, and {next}\n",
+                 the item stays pending and every push sends it again\n",
                 shown(at)
             ));
         }
@@ -509,8 +508,7 @@ pub(crate) fn diagnose_with(
 
 /// The warning while `rein hub status` shows a slow item.
 pub const SLOW_ITEM: &str = "a request that held a single item got no answer within the time \
-a request is given. The item stays pending and is sent again alone, after one push that leaves \
-it out and after twice as many each further time (`rein hub status` says how many are left). \
+a request is given. The item stays pending and every push sends it again, after the others. \
 Either the connection is too slow for an item of its size, or the hub takes too long to answer \
 (`rein doctor` on the hub)";
 
@@ -987,6 +985,47 @@ mod tests {
         assert!(!again.push_after_gc);
         assert_eq!(get(&store, state::KEY_ALLOW_HTTP).as_deref(), Some("1"));
         assert_eq!(get(&store, state::KEY_PUSH_AFTER_GC).as_deref(), Some("0"));
+    }
+
+    /// What pushes to the hub enabled before recorded about the way to it
+    /// (the size a request is held to, an item that got no answer alone)
+    /// goes with `--reset` and with `--moved`; enabling the same hub again
+    /// keeps it.
+    #[test]
+    fn enable_with_reset_or_moved_forgets_what_the_old_way_to_the_hub_taught() {
+        let learned = |store: &SqliteStore| {
+            (
+                get(store, state::KEY_REQUEST_LIMIT),
+                get(store, state::KEY_SLOW_ITEM_AT),
+                get(store, state::KEY_SLOW_ITEM),
+            )
+        };
+        type Options = fn(&str) -> EnableOptions;
+        let cases: [(&str, Options, bool); 4] = [
+            ("https://hub.example", opts, true),
+            ("https://other.example", moved, false),
+            ("https://hub.example", moved, false),
+            ("https://other.example", reset, false),
+        ];
+        for (url, how, kept) in cases {
+            let store = SqliteStore::in_memory().unwrap();
+            enable(&store, &with_token(), &opts("https://hub.example")).unwrap();
+            let conn = store.conn();
+            state::set(conn, state::KEY_REQUEST_LIMIT, "4096:1").unwrap();
+            state::set(conn, state::KEY_SLOW_ITEM_AT, "2026-01-01T00:00:00Z").unwrap();
+            state::set(conn, state::KEY_SLOW_ITEM, "1:1:7:some-memory").unwrap();
+            enable(&store, &with_token(), &how(url)).unwrap();
+            let expected = if kept {
+                (
+                    Some("4096:1".to_string()),
+                    Some("2026-01-01T00:00:00Z".to_string()),
+                    None,
+                )
+            } else {
+                (None, None, None)
+            };
+            assert_eq!(learned(&store), expected, "{url}");
+        }
     }
 
     #[test]
@@ -1631,9 +1670,7 @@ mod tests {
             "2026\u{1b}[31m\nslow item:     a forged line",
         )
         .unwrap();
-        state::set(conn, state::KEY_SLOW_ITEM, "4:3:7:some-memory").unwrap();
         let status = status(&store, &ReinConfig::default()).unwrap();
-        assert_eq!(status.slow_item_left_out_for, Some(3));
         let shown = status.render();
         assert!(
             !shown.contains('\u{1b}') && !shown.contains('\u{7}'),
@@ -1655,11 +1692,6 @@ mod tests {
         ] {
             assert!(shown.contains(escaped), "{escaped}: {shown:?}");
         }
-        assert!(
-            shown.contains("the next 3 pushes leave it out"),
-            "{shown:?}"
-        );
-        assert!(!shown.contains("some-memory"), "{shown:?}");
     }
 
     #[test]
@@ -1681,7 +1713,6 @@ mod tests {
                 last_reconcile_at: None,
                 request_limit: None,
                 slow_item_at: None,
-                slow_item_left_out_for: None,
             }
         );
         assert_eq!(
