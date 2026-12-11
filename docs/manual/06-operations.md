@@ -2173,6 +2173,9 @@ push, removal command or server start does it.
   removed by the judge worker, which runs only with `[ars.llm_judge] enabled`
   (off by default); without it the files keep what was written. Leave these
   settings off on a hub.
+- A recall on the hub records the first 200 characters of its query
+  (`feedback_events`) and caches the query's vector (`embed_cache`). A query
+  that quotes a memory's text keeps that quote after the memory is forgotten.
 - Backups, file system snapshots, and whatever the storage keeps of
   overwritten or truncated blocks are outside rein's reach.
 - If another connection is reading the database when the scrub runs, the
@@ -2270,6 +2273,20 @@ configuration resolves to `[server].auth = "loopback_only"` or `"public"` on a
 hub (see "Network and tokens"). It adds a note when
 `[server].allowed_hosts` names no host. The check counts; `rein hub server
 verify` compares content.
+
+Other checks on a hub's host, and what they mean there:
+
+- `adaptive_pipeline_last_run` is OK: the pipeline does not run on a hub.
+- `claude_hooks` and `codex_hooks` warn when a coding agent on the host has
+  no rein hooks. Do not follow their hint on a hub's host unless
+  those hooks write to another database: a hub drains no hook queue, so jobs
+  queued against a hub database stay, with their text, and `queues` then
+  warns for as long as they are there.
+- `extract_provider` warns without a key although a hub extracts nothing;
+  `[extract] provider = "none"` clears it.
+- `vector_store` and `hnsw` warn while uploads wait for their vectors, which
+  are written at a server start and by `rein gc` (see "Vectors on a hub").
+  With `[embedding] provider = "none"` they warn for as long as that is set.
 
 ### Upgrading a hub
 
