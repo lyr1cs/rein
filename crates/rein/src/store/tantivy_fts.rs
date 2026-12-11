@@ -58,14 +58,29 @@ fn writer_wait() -> std::time::Duration {
     WRITER_WAIT
 }
 
+/// How many merges tantivy runs at once at most: the threads of its merge
+/// pool (`NUM_MERGE_THREADS` in `indexer/segment_updater.rs` of tantivy
+/// 0.22, which does not export it).
+const TANTIVY_MERGE_THREADS: usize = 4;
+
 /// How many files of the index this process can have open at once while
-/// it writes: a rebuild writes with up to [`BATCH_WRITER_MAX_THREADS`]
-/// threads, each a segment of its own, while one merge writes another; a
-/// segment is one file per component; and the writer holds its lock file
-/// and the index's meta file. A segment that is only read holds no
+/// it writes. Segments are written by one writer at a time, in one of two
+/// ways, and the larger is counted:
+///
+/// - a rebuild writes with up to [`BATCH_WRITER_MAX_THREADS`] threads, each
+///   a segment of its own, with automatic merges off, and then one merge
+///   writes another;
+/// - every other write has one indexing thread (its heap,
+///   [`SINGLE_WRITER_HEAP_BYTES`], is what tantivy gives one thread at
+///   least), while the merges the merge policy scheduled, up to
+///   [`TANTIVY_MERGE_THREADS`] at once, each write a segment.
+///
+/// A segment is one file per component, and the writer holds its lock
+/// file and the index's meta file. A segment that is only read holds no
 /// descriptor: its files are mapped and closed.
 pub(crate) fn descriptors_while_writing() -> usize {
-    (BATCH_WRITER_MAX_THREADS + 1) * tantivy::SegmentComponent::iterator().count() + 2
+    let segments = (BATCH_WRITER_MAX_THREADS + 1).max(1 + TANTIVY_MERGE_THREADS);
+    segments * tantivy::SegmentComponent::iterator().count() + 2
 }
 
 /// One document for [`TantivyFts::write_many`]; `keywords` is the stored

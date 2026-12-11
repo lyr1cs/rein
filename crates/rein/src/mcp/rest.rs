@@ -706,11 +706,11 @@ async fn handle_api<B>(
             Ok(()) => api_oauth_clients(config),
             Err(response) => response,
         },
-        (&Method::POST, p) if p.starts_with("/api/oauth/clients/") && p.ends_with("/revoke") => {
+        (&Method::POST, p) if oauth_client_to_revoke(p).is_some() => {
             match require_mutation_marker(req) {
                 Ok(()) => match require_owner_token(config, req) {
                     Ok(()) => {
-                        let rest = &p["/api/oauth/clients/".len()..p.len() - "/revoke".len()];
+                        let rest = oauth_client_to_revoke(p).unwrap_or_default();
                         let client_id = percent_decode_lossy(rest.trim_end_matches('/'));
                         api_oauth_revoke_client(config, &client_id)
                     }
@@ -796,6 +796,15 @@ fn require_push_device<B>(req: &Request<B>) -> Result<String, BoxedResponse> {
 /// behind the request. The same body whatever the reason.
 pub(crate) fn push_unauthorized() -> BoxedResponse {
     json_response_no_store(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }))
+}
+
+/// The client id part of `/api/oauth/clients/<id>/revoke`, as it stands in
+/// the path; `None` for any other path. `/api/oauth/clients/revoke` is
+/// another path: its prefix and its suffix share the slash, and it names
+/// no client.
+fn oauth_client_to_revoke(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/oauth/clients/")?
+        .strip_suffix("/revoke")
 }
 
 /// The one 503 of the device push: this server cannot receive it now. The
@@ -2264,6 +2273,40 @@ mod tests {
             .expect("answered without waiting for the body");
             assert_eq!(response.status(), expected, "marker: {marker}");
         }
+    }
+
+    /// `POST /api/oauth/clients/revoke` names no client: it is no route,
+    /// and is answered like any path that is none, whoever asks. (Its
+    /// prefix and suffix overlap by the slash.)
+    #[tokio::test]
+    async fn a_revoke_path_without_a_client_id_is_not_a_route() {
+        assert_eq!(
+            oauth_client_to_revoke("/api/oauth/clients/abc/revoke"),
+            Some("abc")
+        );
+        assert_eq!(oauth_client_to_revoke("/api/oauth/clients/revoke"), None);
+        assert_eq!(
+            oauth_client_to_revoke("/api/oauth/clients//revoke"),
+            Some("")
+        );
+        assert_eq!(oauth_client_to_revoke("/api/oauth/clients/abc"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ReinConfig::default();
+        config.database.path = dir.path().join("m.db").to_string_lossy().into_owned();
+        config.secrets.insert(
+            "REIN_HTTP_TOKEN".to_string(),
+            "owner-token-3f2a".to_string(),
+        );
+        let req = hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri("/api/oauth/clients/revoke")
+            .header("x-rein-action", "1")
+            .header("authorization", "Bearer owner-token-3f2a")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let response = handle_api_request(req, &config).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     /// One push per device and database at a time, and no more than

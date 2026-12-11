@@ -259,7 +259,10 @@ async fn accept_proxy_connections<A>(
                 .serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(stream), service)
                 .await
                 {
-                    tracing::warn!("proxy connection error: {e}");
+                    // A client that goes away or sends what is no request
+                    // is no fault of the proxy's: not at WARN, which any
+                    // caller could fill, and the error's text only here.
+                    tracing::debug!("proxy connection error: {e}");
                 }
             }
         },
@@ -2380,9 +2383,90 @@ mod tests {
             .await
             .expect("the loop ends when told to stop")
             .unwrap();
-        // Waits of 50, 100 and 200 milliseconds fit into 400.
+        // Waits of 5, 10, 20, 40, 80 and 160 milliseconds fit into 400,
+        // the next one of 320 does not: seven asks at most, and far from
+        // the thousands of a loop that asks again at once.
         let asked = listener.asked.load(Ordering::SeqCst);
-        assert!((2..=5).contains(&asked), "asked {asked} times");
+        assert!((2..=7).contains(&asked), "asked {asked} times");
+    }
+
+    /// A listener that gives one connection, then none.
+    struct OneConnection {
+        conn: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
+    }
+
+    impl crate::mcp::server::Accepts for OneConnection {
+        type Conn = tokio::io::DuplexStream;
+        async fn accept(&self) -> std::io::Result<(Self::Conn, std::net::SocketAddr)> {
+            let conn = self.conn.lock().unwrap().take();
+            match conn {
+                Some(conn) => Ok((conn, "127.0.0.1:9".parse().unwrap())),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// A connection that sends what is no HTTP request ends with an
+    /// error. Any caller can cause that at any rate: nothing is logged
+    /// for it at INFO or above.
+    #[tokio::test]
+    async fn a_connection_error_of_the_proxy_is_not_logged_at_warn() {
+        use tokio::io::AsyncWriteExt;
+        let captured = crate::hub::tests::Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        // A second dispatcher, so that the capture is not taken for the
+        // only one and cached as the global default.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let _capturing = tracing::dispatcher::set_default(&capture);
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let listener = Arc::new(OneConnection {
+            conn: std::sync::Mutex::new(Some(server)),
+        });
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let accepting = tokio::spawn({
+            let listener = listener.clone();
+            async move {
+                accept_proxy_connections(
+                    &*listener,
+                    async {
+                        let _ = stopped.await;
+                    },
+                    test_config(),
+                    reqwest::Client::new(),
+                    None,
+                    Arc::new(ProxyState {
+                        metrics: ProxyMetrics::new(),
+                    }),
+                )
+                .await;
+            }
+        });
+        client
+            .write_all(b"\x01\x02 this is no request\r\n\r\n")
+            .await
+            .unwrap();
+        // The proxy answers what it can and closes: read until it does.
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read_to_end(&mut client, &mut answer),
+        )
+        .await
+        .expect("the proxy closed the connection");
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), accepting)
+            .await
+            .expect("the loop ends when told to stop")
+            .unwrap();
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log, "", "nothing at INFO or above");
     }
 
     fn find_header_end_for_test(buf: &[u8]) -> Option<usize> {
