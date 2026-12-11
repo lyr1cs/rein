@@ -40,8 +40,10 @@ pub fn default_pool_size() -> usize {
         .map(|n| n.get())
         .unwrap_or(4);
     // min(8, max(2, par / 2)). The upper cap reflects a pragmatic
-    // per-process fd budget; real high-concurrency tuning goes via
-    // REIN_POOL_SIZE.
+    // per-process fd budget. Nothing overrides it: no environment
+    // variable or setting is read for the pool size, so this is also
+    // what the HTTP server reserves descriptors for
+    // (`mcp::server::connection_cap_for`).
     (par / 2).clamp(2, 8)
 }
 

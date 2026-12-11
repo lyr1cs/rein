@@ -196,7 +196,9 @@ pub fn handle_register(body: &[u8], config: &ReinConfig, rate_limit_key: &str) -
     let store = match config.open_store() {
         Ok(store) => store,
         Err(err) => {
-            tracing::warn!(error = %err, "oauth client registration could not open the store");
+            // The error can name the database path.
+            tracing::debug!(error = %err, "oauth client registration could not open the store");
+            tracing::warn!("oauth client registration could not open the store");
             return oauth_error(
                 hyper::StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -335,6 +337,41 @@ mod tests {
             &key,
         );
         assert_eq!(response.status, hyper::StatusCode::CREATED);
+    }
+
+    /// A registration that cannot open the store is answered 500 and
+    /// logged at WARN without the error's text, which can name the
+    /// database path.
+    #[test]
+    fn dcr_store_open_failure_is_logged_without_the_database_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A directory where the database file should be: the open fails.
+        let not_a_file = dir.path().join("zq-private-dir");
+        std::fs::create_dir(&not_a_file).expect("create dir");
+        let mut config = ReinConfig::default();
+        config.database.path = not_a_file.display().to_string();
+        let body = serde_json::json!({
+            "redirect_uris": ["https://claude.ai/callback"],
+        });
+        let captured = crate::hub::tests::Captured::default();
+        let capture = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(captured.clone())
+                .finish(),
+        );
+        let response = tracing::dispatcher::with_default(&capture, || {
+            handle_register(
+                serde_json::to_vec(&body).expect("json").as_slice(),
+                &config,
+                &format!("test-{}", ulid::Ulid::new()),
+            )
+        });
+        assert_eq!(response.status, hyper::StatusCode::INTERNAL_SERVER_ERROR);
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN"), "{log}");
+        assert!(!log.contains("zq-private-dir"), "{log}");
     }
 
     fn register_named(config: &ReinConfig, name: &str) -> OAuthResponse {

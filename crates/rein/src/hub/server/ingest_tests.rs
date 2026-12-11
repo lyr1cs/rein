@@ -3598,14 +3598,78 @@ fn a_start_that_leaves_work_has_the_background_settle_try_again() {
     wait_until("the thread has ended", || !settle_is_queued(&store));
 }
 
+/// The files in the full-text index's directory that belong to a segment
+/// (their name starts with a segment's id) and that `meta.json` does not
+/// name: no search reads them, and nothing takes them away.
+fn segment_files_the_index_does_not_name(dir: &tempfile::TempDir) -> Vec<String> {
+    let index = dir.path().join("hub.tantivy");
+    let meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(index.join("meta.json")).unwrap()).unwrap();
+    let named: Vec<String> = meta["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|segment| segment["segment_id"].as_str().unwrap().replace('-', ""))
+        .collect();
+    let mut orphans: Vec<String> = std::fs::read_dir(&index)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            let stem = name.split('.').next().unwrap_or("");
+            stem.len() == 32
+                && stem.bytes().all(|b| b.is_ascii_hexdigit())
+                && !named.iter().any(|id| id == stem)
+        })
+        .collect();
+    orphans.sort();
+    orphans
+}
+
+/// A process was killed between the two renames of a rebuild's swap: the
+/// index directory is gone and the one that was moved aside holds a
+/// document whose forget is recorded. A start puts that directory back
+/// before it settles, so the forget is done on the index that holds the
+/// document, not on a new empty one, and no directory keeps the document.
+#[test]
+fn a_start_after_an_interrupted_swap_settles_the_index_that_was_moved_aside() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    assert_eq!(pending_keys(&store).len(), 2, "a refresh and the scrub");
+    drop(store);
+    let index = dir.path().join("hub.tantivy");
+    let moved_aside = dir.path().join("hub.tantivy.old");
+    std::fs::rename(&index, &moved_aside).unwrap();
+    let orphan = dir.path().join("hub.tantivy.new");
+    std::fs::create_dir(&orphan).unwrap();
+
+    settle_at_start(&file_config(&dir));
+
+    assert!(!moved_aside.exists(), "put back");
+    assert!(!orphan.exists());
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0);
+    assert_eq!(pending_keys(&open(&dir)), Vec::<String>::new());
+    // The restore asks for a rebuild.
+    assert_eq!(dirty_markers(&dir), ["hub.tantivy.dirty"]);
+}
+
 /// A store that had the full-text index open before a rebuild put a new
-/// one in its place writes into the one that is in place: a removal and
-/// an upload it settles afterwards are in the index a search opens.
+/// one in its place writes into the one that is in place, and opens it
+/// for that: a removal and an upload it settles afterwards are in the
+/// index a search opens, what the rebuild indexed is still found, and no
+/// file of the rebuilt segment is left in the directory unnamed, where a
+/// forgotten document would outlive its scrub.
 #[test]
 fn a_store_that_had_the_index_open_before_a_rebuild_writes_the_new_one() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = file_hub(&dir);
-    push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+    push(
+        &store,
+        A,
+        vec![
+            upsert("a1", 1, "the okapi fact"),
+            upsert("a3", 2, "the zebu fact"),
+        ],
+    );
     assert_eq!(tantivy_hits(&dir, "okapi").len(), 1);
     {
         let other = SqliteStore::new(&dir.path().join("hub.db"), "test-model", 8).unwrap();
@@ -3613,22 +3677,42 @@ fn a_store_that_had_the_index_open_before_a_rebuild_writes_the_new_one() {
         assert!(
             matches!(
                 rebuilt,
-                crate::search::warmup::TantivyRebuildOutcome::Rebuilt { indexed: 1, .. }
+                crate::search::warmup::TantivyRebuildOutcome::Rebuilt { indexed: 2, .. }
             ),
             "{rebuilt:?}"
         );
     }
     assert_eq!(tantivy_hits(&dir, "okapi").len(), 1);
+    assert_eq!(tantivy_hits(&dir, "zebu").len(), 1);
     push(
         &store,
         A,
-        vec![forget("a1", 2), upsert("a2", 3, "the quagga fact")],
+        vec![forget("a1", 3), upsert("a2", 4, "the quagga fact")],
     );
     assert_eq!(pending_keys(&store), Vec::<String>::new());
     assert_eq!(dirty_markers(&dir), Vec::<String>::new());
     assert!(tantivy_hits(&dir, "okapi").is_empty());
     assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0);
     assert_eq!(tantivy_hits(&dir, "quagga").len(), 1);
+    assert_eq!(
+        tantivy_hits(&dir, "zebu").len(),
+        1,
+        "what the rebuild wrote"
+    );
+    assert_eq!(
+        segment_files_the_index_does_not_name(&dir),
+        Vec::<String>::new()
+    );
+
+    // And after one more forget and its scrub.
+    push(&store, A, vec![forget("a2", 5)]);
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(tantivy_term_frequency(&dir, "quagga"), 0);
+    assert_eq!(tantivy_hits(&dir, "zebu").len(), 1);
+    assert_eq!(
+        segment_files_the_index_does_not_name(&dir),
+        Vec::<String>::new()
+    );
 }
 
 /// Takes the lock on `name` in `dir` through an open file of its own, as
@@ -3678,6 +3762,26 @@ fn a_settle_during_a_rebuild_waits_for_no_index_and_marks_none() {
     assert_eq!(tantivy_hits(&dir, "okapi"), [id.clone()], "not written");
     assert!(in_hnsw(&dir, &id));
     drop(rebuilding);
+    assert_eq!(settle(&store), Settled::default());
+    assert!(tantivy_hits(&dir, "okapi").is_empty());
+    assert!(!in_hnsw(&dir, &id));
+}
+
+/// A full-text index that could not be written for another reason than a
+/// rebuild (here a write that fails) does not keep the vector index from
+/// being brought up to date in the same pass. The record stays until both
+/// are done.
+#[test]
+fn a_failed_full_text_write_does_not_keep_the_vector_index_waiting() {
+    use crate::store::sqlite::FAIL_TANTIVY_BATCH;
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = removal_without_index_refresh(&dir, withdraw("a1", 2));
+    FAIL_TANTIVY_BATCH.with(|fail| fail.set(true));
+    let left = settle(&store);
+    FAIL_TANTIVY_BATCH.with(|fail| fail.set(false));
+    assert_eq!(left.reindex_pending, 1, "left recorded: {left:?}");
+    assert_eq!(tantivy_hits(&dir, "okapi"), [id.clone()], "not written");
+    assert!(!in_hnsw(&dir, &id), "the vector index was written");
     assert_eq!(settle(&store), Settled::default());
     assert!(tantivy_hits(&dir, "okapi").is_empty());
     assert!(!in_hnsw(&dir, &id));

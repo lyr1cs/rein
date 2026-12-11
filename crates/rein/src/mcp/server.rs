@@ -1067,7 +1067,10 @@ fn spawn_background_warmup(config: &ReinConfig) {
         // And again once the warmup is over, however it ended: while its
         // rebuild ran the indexes could not be written, and what that left
         // recorded would otherwise wait for the background settle's next
-        // try, up to a minute later.
+        // try, up to a minute later. (A warmup that panics is caught only
+        // where a panic unwinds, the test profile. The release profile is
+        // built with `panic = "abort"`: the process ends there and the
+        // next start settles what is recorded.)
         crate::hub::server::ingest::settle_at_start(&warmup_config);
         if let Err(panic) = warmed {
             std::panic::resume_unwind(panic);
@@ -1899,7 +1902,8 @@ pub(crate) async fn accept_loop<A, F, Fut>(
 /// - three per database connection that is not a request's own
 ///   (`other_connections`: the pooled ones, and the read-only ones that
 ///   look device tokens up): the database file, its write-ahead log and
-///   its shared-memory file;
+///   its shared-memory file (neither kind initialises the schema, so
+///   neither opens the migration lock file);
 /// - `index_files`: the files of the full-text index that are open at
 ///   once while it is written
 ///   (`store::tantivy_fts::descriptors_while_writing`);
@@ -1937,6 +1941,14 @@ pub(crate) fn connection_cap(
 ///
 /// Not counted:
 ///
+/// - the fourth file a store has open while it is being opened: every
+///   open of a file-backed store (`SqliteStore::new`, so
+///   `ReinConfig::open_store`) creates and locks `<db>.migrate.lock`
+///   (`MigrationLock` in `store/schema.rs`: a blocking `flock` without a
+///   timeout) and closes it when the schema check returns. For that time
+///   a connection holds five descriptors, not four, and the open waits
+///   for whoever holds that lock (another open, for as long as its
+///   schema check or migration takes).
 /// - the further requests an HTTP/2 connection has in flight at once
 ///   (hyper's default lets a client open 200 streams; the server speaks
 ///   HTTP/2 only to a client that starts with it in cleartext, by prior

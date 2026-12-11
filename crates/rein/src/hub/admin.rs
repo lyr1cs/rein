@@ -416,14 +416,14 @@ impl HubStatus {
         if let Some(limit) = self.request_limit {
             out.push_str(&format!(
                 "requests:      held to {} items and {} bytes each, since one got no answer in \
-                 time; twice as much after each push that runs to its end\n",
+                 time; twice as much after each push that runs to its end and sent something\n",
                 limit.items, limit.bytes
             ));
         }
         if let Some(at) = &self.slow_item_at {
             out.push_str(&format!(
                 "slow item:     a request with a single item got no answer in time at {}; \
-                 the item stays pending and every push sends it again\n",
+                 the item stays pending at the end of the queue and every push sends it again\n",
                 shown(at)
             ));
         }
@@ -508,7 +508,8 @@ pub(crate) fn diagnose_with(
 
 /// The warning while `rein hub status` shows a slow item.
 pub const SLOW_ITEM: &str = "a request that held a single item got no answer within the time \
-a request is given. The item stays pending and every push sends it again, after the others. \
+a request is given. The item stays pending at the end of the queue: every push sends it again after what was \
+queued before it, and what is queued after it waits for the push that follows. \
 Either the connection is too slow for an item of its size, or the hub takes too long to answer \
 (`rein doctor` on the hub)";
 

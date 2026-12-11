@@ -566,6 +566,16 @@ fn settle_retrying(
 /// not be done is handed to the background settle ([`settle_later`]).
 /// Opens the store only to look; a database without such a record is left
 /// alone. Never fails.
+///
+/// Before the settle, what an interrupted rebuild of the full-text index
+/// left is put in order (`search::warmup::cleanup_tantivy_staging`): a
+/// process killed between the two renames of the swap leaves no index
+/// directory and the old one moved aside, and a settle that found it so
+/// would open a new empty index, clear its records against that, and
+/// leave the old directory with the documents it was to remove. The
+/// cleanup moves the old directory back and marks the index for a
+/// rebuild. It does nothing while another process holds the rebuild lock;
+/// the settle then finds a rebuild running and leaves the records.
 pub fn settle_at_start(config: &ReinConfig) {
     let store = match config.open_store() {
         Ok(store) => store,
@@ -576,6 +586,9 @@ pub fn settle_at_start(config: &ReinConfig) {
     };
     if pending(store.conn()).is_done() {
         return;
+    }
+    if store.db_path().to_str() != Some(":memory:") {
+        crate::search::warmup::cleanup_tantivy_staging(store.db_path());
     }
     let left = settle(&store);
     tracing::info!(
@@ -645,6 +658,10 @@ pub(crate) static SETTLE_WAITS: std::sync::Mutex<
 /// later [`settle_later`] for the database would only mark it as asked
 /// for again and start no thread. The records stay in the database: the
 /// next call starts a new thread for them.
+///
+/// This runs only where a panic unwinds (the test profile). The release
+/// profile is built with `panic = "abort"`: there a panic ends the
+/// process, nothing is dropped, and the next start settles the records.
 struct QueuedSettle<'a>(&'a std::path::Path);
 
 impl Drop for QueuedSettle<'_> {
@@ -664,9 +681,13 @@ impl Drop for QueuedSettle<'_> {
 /// and, while work is left recorded, waits and runs it again, each wait
 /// twice as long as the one before up to a minute, until nothing is
 /// recorded any more or the process ends. A call while it runs or waits
-/// has it run once more at once; before it ends it looks at the records
-/// again under the queue's lock, so what a request recorded meanwhile is
-/// not left behind.
+/// has it run once more at once: a call during a run makes the waits
+/// start from the first again, while a call that ends a wait early only
+/// ends that wait, and the next one is still twice as long. Before the
+/// thread ends it reads, under the queue's lock, whether it was asked
+/// for again since its run began (the flag a call sets, not the records
+/// in the database), so what a request recorded meanwhile is not left
+/// behind.
 ///
 /// A plain thread the server never joins, not a task of the runtime's
 /// blocking pool, which a shutdown would wait for: if the process ends
@@ -745,8 +766,10 @@ fn settle_later_if_pending_with(
 
 /// Queues the background settle for the database and starts its thread.
 /// When one is queued or running already: with `wake` it is asked to run
-/// once more at once (and starts its waits from the first again),
-/// without it nothing is done. Returns whether a thread was started.
+/// once more at once (its waits start from the first again when the call
+/// came during a run; a call that ends a wait early leaves the next wait
+/// twice as long as the one it ended), without it nothing is done.
+/// Returns whether a thread was started.
 fn queue_settle(
     config: &ReinConfig,
     first_wait: std::time::Duration,
@@ -853,6 +876,10 @@ fn settle_until_done(
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         drop(waiting);
+        // Also when a call ended the wait early: the flag it set is
+        // cleared at the top of the loop before the run, so the run that
+        // follows does not see it and the waits go on growing. Only a
+        // call that comes during a run starts them from the first again.
         wait = wait.saturating_mul(2).min(longest_wait);
     }
 }
@@ -905,9 +932,12 @@ fn settle_indexes_unless_held(store: &SqliteStore) -> Settled {
 /// does the (harmless) work again.
 ///
 /// Stops at the first pass Tantivy could not be written for: every later
-/// one would wait for the same writer. HNSW is not asked for in that pass
-/// either: what keeps Tantivy from being written (a rebuild in another
-/// process) usually holds the HNSW lock next, and the call comes again.
+/// one would wait for the same writer. When it was a rebuild in another
+/// process that kept Tantivy from being written, HNSW is not asked for in
+/// that pass either: that process usually holds the HNSW lock next, and
+/// the call comes again. After any other Tantivy failure (a writer that
+/// stayed locked, a write that failed) HNSW is brought up to date in the
+/// same pass; the records stay until both are done.
 ///
 /// Returns whether Tantivy now holds every recorded memory as the
 /// database does: every record was read and every pass wrote it.
@@ -938,7 +968,12 @@ fn settle_indexes(store: &SqliteStore, pass: usize, wait: IndexWait) -> bool {
             .filter(|record| vector_may_be_gone(&record.value))
             .map(Reindex::memory_id)
             .collect();
-        let hnsw = tantivy && store.refresh_derived_hnsw(&for_hnsw, wait);
+        let rebuild_running = !tantivy
+            && matches!(
+                crate::search::warmup::tantivy_rebuild_state(store.db_path()),
+                crate::search::warmup::TantivyRebuildState::Running
+            );
+        let hnsw = !rebuild_running && store.refresh_derived_hnsw(&for_hnsw, wait);
         let recorded = with_a_short_wait(conn, || {
             in_transaction(conn, || {
                 for record in &page {

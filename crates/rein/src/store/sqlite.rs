@@ -3216,6 +3216,10 @@ impl SqliteStore {
         ) {
             return false;
         }
+        // Opened for this call: a handle from before a rebuild put a new
+        // index in place does not know that index's files, and its write
+        // would leave them in the directory unnamed and never removed.
+        self.tantivy_cache.borrow_mut().take();
         let mut written = false;
         self.with_tantivy(|t| match t.write_many_within(read, writer_wait) {
             Ok(done) => written = done,
@@ -3251,6 +3255,8 @@ impl SqliteStore {
         ) {
             return false;
         }
+        // Opened for this call, as in `write_many_to_tantivy`.
+        self.tantivy_cache.borrow_mut().take();
         let mut purged = false;
         self.with_tantivy(|t| match t.purge_deleted() {
             Ok(done) => purged = done.is_some(),

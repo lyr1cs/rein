@@ -1992,6 +1992,14 @@ mod tests {
             found.warnings
         );
         assert!(found.status.render().contains("slow item:"));
+        assert!(found.status.render().contains("at the end of the queue"));
+        assert!(
+            found
+                .status
+                .render()
+                .contains("runs to its end and sent something"),
+            "the line of the request size"
+        );
         assert!(!found.status.render().contains(&heavy));
         let_go.send(()).unwrap();
 
@@ -2010,6 +2018,57 @@ mod tests {
         assert!(held(&store, &heavy));
         assert_eq!(status(&store).status.slow_item_at, None);
         assert!(!status(&store).status.render().contains("slow item:"));
+    }
+
+    /// A push that an item stopped which got no answer alone does not
+    /// make the requests larger: only a push that ran to its end does.
+    #[test]
+    fn a_push_stopped_by_an_item_that_timed_out_alone_does_not_grow_the_requests() {
+        let (let_go, hold) = held_answers();
+        let stub = StubServer::start_with(move |req| {
+            hold();
+            accept(req)
+        });
+        let store = hub_store(&stub.url);
+        ltm(&store, "one");
+        ltm(&store, "two");
+        // Both in one request: no answer in time; then one item each.
+        assert_eq!(push_impatiently(&store).result, "unreachable");
+        let held_to = RequestLimit::read(store.conn());
+        assert_eq!(held_to.items, 1);
+        let_go.send(()).unwrap();
+
+        let report = push_impatiently(&store);
+        assert_eq!(report.result, "unreachable", "{report:?}");
+        assert_eq!(report.unanswered, 1, "{report:?}");
+        assert!(
+            state::get(store.conn(), state::KEY_SLOW_ITEM_AT)
+                .unwrap()
+                .is_some(),
+            "stopped by the item that was alone"
+        );
+        assert_eq!(RequestLimit::read(store.conn()), held_to);
+        let_go.send(()).unwrap();
+    }
+
+    /// A push that ran to its end without sending anything says nothing
+    /// about what the way to the hub carries: the requests stay as small
+    /// as they were. One that sent something makes them larger.
+    #[test]
+    fn a_push_that_sent_nothing_does_not_grow_the_requests() {
+        let stub = accepting_stub();
+        let store = hub_store(&stub.url);
+        let held_to = RequestLimit::FULL.after_timeout(MAX_REQUEST_BYTES, 4);
+        assert_eq!(held_to.items, 2);
+        held_to.store(store.conn()).unwrap();
+
+        assert_eq!(push(&store).result, "ok");
+        assert!(stub.requests().is_empty());
+        assert_eq!(RequestLimit::read(store.conn()), held_to);
+
+        ltm(&store, "one");
+        assert_eq!(push(&store).result, "ok");
+        assert_eq!(RequestLimit::read(store.conn()), held_to.grown());
     }
 
     /// A hub that answers 200 with fewer results than the request held
