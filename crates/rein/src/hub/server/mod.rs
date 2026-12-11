@@ -545,14 +545,15 @@ host every remote caller would count as local. A hub needs `[server].auth = \
 ///
 /// This also meets a database that is no hub: one another process held
 /// for the five seconds the question waits, or one that cannot be opened
-/// at all. The server cannot tell the two apart from a hub in the same
-/// state, and does not start on a guess.
-pub const HUB_UNKNOWN: &str = "the database could not be read within five seconds to see whether \
-it is a hub, and under `[server].auth = \"loopback_only\"` or `\"public\"` the server does not \
-start without knowing: a hub needs `\"bearer_required\"` or `\"oauth\"`. If another rein \
-process is at work on the database (a `rein gc`, a migration after an upgrade), wait for it and \
-start the server again; `rein doctor` says whether the database can be opened. A database that \
-is no hub starts as before once it can be read";
+/// or read at all, which fails at once. The server cannot tell either
+/// apart from a hub in the same state, and does not start on a guess.
+pub const HUB_UNKNOWN: &str = "the database could not be opened or read to see whether it is a \
+hub (the server waited up to five seconds for a database another process holds), and under \
+`[server].auth = \"loopback_only\"` or `\"public\"` the server does not start without knowing: \
+a hub needs `\"bearer_required\"` or `\"oauth\"`. If another rein process is at work on the \
+database (a `rein gc`, a migration after an upgrade), wait for it and start the server again; \
+`rein doctor` says whether the database can be opened. A database that is no hub starts as \
+before once it can be read";
 
 /// Whether `policy` asks every caller for a credential, which is what a
 /// hub needs ([`HUB_NEEDS_AUTH`]).
@@ -1792,6 +1793,12 @@ mod tests {
                 }
                 assert_eq!(start_refusal(&config, AuthPolicy::BearerRequired), None);
                 assert!(!locked.join("old.db-shm").exists());
+            } else {
+                eprintln!(
+                    "skipped: the directory that should refuse new files took one (running \
+                     as root?); a database whose shared-memory file cannot be made was not \
+                     checked"
+                );
             }
             // So that the temporary directory can be removed.
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();

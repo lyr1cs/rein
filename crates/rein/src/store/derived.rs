@@ -80,6 +80,10 @@ pub(crate) enum IndexWait {
     /// As long as the indexes wait by themselves: Tantivy's writer for
     /// its own wait, the HNSW lock until it is free.
     Patient,
+    /// Tantivy's writer for its own wait, the HNSW lock not at all: for a
+    /// caller that tries again anyway (an operator command before its last
+    /// try). A rebuild holds the HNSW lock for as long as it takes.
+    NotForTheHnswLock,
     /// For a caller that is about to answer a request: at most this long
     /// for Tantivy's writer, and not at all for the HNSW lock, which can
     /// only be waited for without a bound.
@@ -89,7 +93,7 @@ pub(crate) enum IndexWait {
 impl IndexWait {
     fn for_the_tantivy_writer(self) -> Option<std::time::Duration> {
         match self {
-            Self::Patient => None,
+            Self::Patient | Self::NotForTheHnswLock => None,
             Self::AtMost(wait) => Some(wait),
         }
     }

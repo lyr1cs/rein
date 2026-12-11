@@ -52,9 +52,11 @@ Config schema unchanged.
   `"public"`**: the HTTP server refuses to start on a hub database under
   either, and `rein doctor` fails `hub_server`.
 - **Under `[server].auth = "loopback_only"` or `"public"` the HTTP server
-  does not start when the database cannot be read within five seconds**,
-  whether it is a hub or not: it has to see that it is none. Start it again
-  once no other process holds the database (a `rein gc`, a migration).
+  does not start when the database cannot be opened or read** (it waits up
+  to five seconds for a database another process holds; one that cannot be
+  opened fails at once), whether it is a hub or not: it has to see that it
+  is none. Start it again once no other process holds the database (a `rein
+  gc`, a migration), or once `rein doctor` can open it.
   Under `"bearer_required"` and `"oauth"` nothing is asked.
 - **HTTP server timeouts**, for every rein HTTP server (MCP, REST, GUI,
   hub): a connection without a complete request head 30 seconds after the

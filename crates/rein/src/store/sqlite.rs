@@ -3176,16 +3176,21 @@ impl SqliteStore {
     }
 
     /// [`Self::update_tantivy`] and [`Self::remove_from_tantivy`] for
-    /// several memories through one writer and one commit, with the same
-    /// rule while a rebuild runs (mark dirty, write nothing). `read` gives
-    /// the documents to index and the ids to take out, and is called once
-    /// the writer is held (`TantivyFts::write_many` says why). A failure
-    /// marks the index dirty; the log line carries no id.
+    /// several memories through one writer and one commit, for a caller
+    /// that keeps a record of what it has to write until this returns
+    /// `true` (the hub's index work). While a rebuild runs nothing is
+    /// written and nothing is marked dirty: the record has the caller call
+    /// again, and a mark would only have the whole index rebuilt once
+    /// more. `read` gives the documents to index and the ids to take out,
+    /// and is called once the writer is held (`TantivyFts::write_many`
+    /// says why). A failure marks the index dirty; the log line carries no
+    /// id.
     ///
     /// Returns whether the index now holds what `read` returned (always
     /// for a database in memory, which has no index); `false` when the
-    /// index was marked dirty instead, and when its writer stayed locked
-    /// (nothing written, not marked dirty: the caller calls again).
+    /// index was marked dirty instead, while a rebuild runs, and when its
+    /// writer stayed locked (nothing written, not marked dirty: the caller
+    /// calls again).
     /// `writer_wait` is how long a writer another handle holds is waited
     /// for; `None` is the index's own wait.
     pub(super) fn write_many_to_tantivy(
@@ -3203,11 +3208,12 @@ impl SqliteStore {
                 return false;
             }
         }
+        // Not marked dirty: the caller keeps its record and calls again,
+        // and then writes the index the rebuild put in place.
         if matches!(
             crate::search::warmup::tantivy_rebuild_state(&self.db_path),
             crate::search::warmup::TantivyRebuildState::Running
         ) {
-            self.mark_tantivy_dirty();
             return false;
         }
         let mut written = false;
@@ -3223,23 +3229,26 @@ impl SqliteStore {
     }
 
     /// Takes what deleted documents left behind out of the Tantivy index
-    /// (`TantivyFts::purge_deleted`), after a forget. Never fails the
-    /// caller: while a rebuild runs, or when the purge fails, the index is
-    /// marked dirty and the rebuild writes a new one from the database,
-    /// which no longer holds the text.
+    /// (`TantivyFts::purge_deleted`), after a forget, for a caller that
+    /// keeps the scrub recorded until this returns `true`. Never fails
+    /// the caller: when the purge fails, the index is marked dirty and the
+    /// rebuild writes a new one from the database, which no longer holds
+    /// the text.
     ///
     /// Returns whether the index is known to hold no deleted document now
     /// (always for a database in memory); `false` when it was marked dirty
-    /// instead, and when its writer stayed locked (the caller calls again).
+    /// instead, while a rebuild runs (not marked dirty), and when its
+    /// writer stayed locked (the caller calls again).
     pub(crate) fn purge_tantivy_deletes(&self) -> bool {
         if self.db_path.to_str() == Some(":memory:") {
             return true;
         }
+        // Not marked dirty: the caller keeps the scrub recorded and calls
+        // again.
         if matches!(
             crate::search::warmup::tantivy_rebuild_state(&self.db_path),
             crate::search::warmup::TantivyRebuildState::Running
         ) {
-            self.mark_tantivy_dirty();
             return false;
         }
         let mut purged = false;

@@ -1889,9 +1889,10 @@ prints are the two arguments of `rein hub upload forget`.
   server every caller behind it connects from loopback, so under either
   policy every remote caller would have had the rights of a local one, and
   read every memory of the hub. The check runs when the server
-  starts, through a read-only connection that waits five seconds for a
-  database another process holds. When the database cannot be read in that
-  time, or cannot be opened, the server does not start under either of the
+  starts, through a read-only connection that waits up to five seconds for
+  a database another process holds. When the database cannot be opened or
+  read (at once, for a file that cannot be opened; after the five seconds,
+  for one that stays held), the server does not start under either of the
   two policies, whether the database is a hub or not: it cannot tell, and
   says so. Wait for the other process (a `rein gc`, a migration after an
   upgrade) and start it again; `rein doctor` says whether the database

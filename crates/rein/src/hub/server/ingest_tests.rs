@@ -3597,3 +3597,190 @@ fn a_start_that_leaves_work_has_the_background_settle_try_again() {
     wait_until("the scrub is done", || pending_keys(&store).is_empty());
     wait_until("the thread has ended", || !settle_is_queued(&store));
 }
+
+/// A store that had the full-text index open before a rebuild put a new
+/// one in its place writes into the one that is in place: a removal and
+/// an upload it settles afterwards are in the index a search opens.
+#[test]
+fn a_store_that_had_the_index_open_before_a_rebuild_writes_the_new_one() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = file_hub(&dir);
+    push(&store, A, vec![upsert("a1", 1, "the okapi fact")]);
+    assert_eq!(tantivy_hits(&dir, "okapi").len(), 1);
+    {
+        let other = SqliteStore::new(&dir.path().join("hub.db"), "test-model", 8).unwrap();
+        let rebuilt = crate::search::warmup::try_populate_tantivy(&other);
+        assert!(
+            matches!(
+                rebuilt,
+                crate::search::warmup::TantivyRebuildOutcome::Rebuilt { indexed: 1, .. }
+            ),
+            "{rebuilt:?}"
+        );
+    }
+    assert_eq!(tantivy_hits(&dir, "okapi").len(), 1);
+    push(
+        &store,
+        A,
+        vec![forget("a1", 2), upsert("a2", 3, "the quagga fact")],
+    );
+    assert_eq!(pending_keys(&store), Vec::<String>::new());
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+    assert!(tantivy_hits(&dir, "okapi").is_empty());
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0);
+    assert_eq!(tantivy_hits(&dir, "quagga").len(), 1);
+}
+
+/// Takes the lock on `name` in `dir` through an open file of its own, as
+/// another process holds it; `flock(LOCK_UN)` or closing the file ends it.
+#[cfg(unix)]
+fn held_by_another(dir: &tempfile::TempDir, name: &str) -> std::fs::File {
+    use std::os::unix::io::AsRawFd;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.path().join(name))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    lock
+}
+
+/// While another process rebuilds the full-text index, a settle writes
+/// neither index and waits for neither: Tantivy is not written and not
+/// marked for another rebuild (the record has the work done again), and
+/// the HNSW lock, which the same process may hold next for as long as its
+/// rebuild takes, is not asked for. Once the rebuild is over a settle does
+/// the work.
+#[cfg(unix)]
+#[test]
+fn a_settle_during_a_rebuild_waits_for_no_index_and_marks_none() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = removal_without_index_refresh(&dir, withdraw("a1", 2));
+    let rebuilding = held_by_another(&dir, "hub.tantivy.rebuild.lock");
+    let hnsw = held_by_another(&dir, "hub.usearch.lock");
+    let path = dir.path().join("hub.db");
+    let (done, settled) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let store = SqliteStore::new(&path, "test-model", 8).unwrap();
+        let _ = done.send(settle(&store));
+    });
+    let left = settled.recv_timeout(std::time::Duration::from_secs(5));
+    drop(hnsw);
+    worker.join().unwrap();
+    let left = left.expect("the settle waited for the HNSW lock");
+    assert_eq!(left.reindex_pending, 1, "left recorded: {left:?}");
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+    assert_eq!(tantivy_hits(&dir, "okapi"), [id.clone()], "not written");
+    assert!(in_hnsw(&dir, &id));
+    drop(rebuilding);
+    assert_eq!(settle(&store), Settled::default());
+    assert!(tantivy_hits(&dir, "okapi").is_empty());
+    assert!(!in_hnsw(&dir, &id));
+}
+
+/// The scrub of a forget that finds a rebuild of the full-text index
+/// running stays recorded and marks nothing; it is done once the rebuild
+/// is over.
+#[cfg(unix)]
+#[test]
+fn a_scrub_during_a_rebuild_stays_recorded_and_marks_nothing() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, _) = removal_without_index_refresh(&dir, forget("a1", 2));
+    // The index work is done; the scrub is kept by a reader on the log.
+    let reader = reader_on_the_log(&dir);
+    let left = settle(&store);
+    assert_eq!((left.reindex_pending, left.scrub_pending), (0, true));
+    let rebuilding = held_by_another(&dir, "hub.tantivy.rebuild.lock");
+    drop(reader);
+    let left = settle(&store);
+    assert_eq!((left.reindex_pending, left.scrub_pending), (0, true));
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+    drop(rebuilding);
+    assert_eq!(settle(&store), Settled::default());
+    assert_eq!(tantivy_term_frequency(&dir, "okapi"), 0);
+}
+
+/// An operator command does not wait for an HNSW lock another process
+/// holds, neither between its batches nor in a try that is not its last:
+/// it leaves the record and tries again, and a try that finds the lock
+/// free does the work.
+#[cfg(unix)]
+#[test]
+fn an_operator_settle_does_not_wait_for_the_hnsw_lock_before_its_last_try() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = vector_dropped_without_index_refresh(&dir);
+    drop(store);
+    let hnsw = held_by_another(&dir, "hub.usearch.lock");
+    let path = dir.path().join("hub.db");
+    let (between, between_batches) = std::sync::mpsc::channel();
+    let (slept, sleeps) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let store = SqliteStore::new(&path, "test-model", 8).unwrap();
+        let _ = between.send(settle_indexes_only(&store));
+        settle_retrying(
+            &store,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(60),
+            &mut std::time::Instant::now,
+            &mut |wait| {
+                let _ = slept.send(());
+                std::thread::sleep(wait);
+            },
+        )
+    });
+    let patience = std::time::Duration::from_secs(5);
+    let between_batches = between_batches.recv_timeout(patience);
+    // Two tries that each went on to wait before the next.
+    let tries = [sleeps.recv_timeout(patience), sleeps.recv_timeout(patience)];
+    drop(hnsw);
+    let left = worker.join().unwrap();
+    let between_batches = between_batches.expect("the settle between batches waited");
+    assert_eq!(between_batches.reindex_pending, 1, "{between_batches:?}");
+    assert!(
+        tries.iter().all(Result::is_ok),
+        "a try that was not the last waited for the lock"
+    );
+    assert_eq!(left, Settled::default());
+    assert!(!in_hnsw(&dir, &id));
+    assert_eq!(dirty_markers(&dir), Vec::<String>::new());
+}
+
+/// The last try of an operator command, the only one when it has no time
+/// to try again, waits for the HNSW lock until it is free.
+#[cfg(unix)]
+#[test]
+fn the_last_try_of_an_operator_settle_waits_for_the_hnsw_lock() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (store, id) = vector_dropped_without_index_refresh(&dir);
+    drop(store);
+    let hnsw = held_by_another(&dir, "hub.usearch.lock");
+    let path = dir.path().join("hub.db");
+    let (began, has_begun) = std::sync::mpsc::channel();
+    let (done, settled) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let store = SqliteStore::new(&path, "test-model", 8).unwrap();
+        let _ = began.send(());
+        let left = settle_retrying(
+            &store,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::ZERO,
+            &mut std::time::Instant::now,
+            &mut |_| panic!("a single try does not wait for another"),
+        );
+        let _ = done.send(left);
+    });
+    has_begun
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let early = settled.recv_timeout(std::time::Duration::from_millis(300));
+    drop(hnsw);
+    worker.join().unwrap();
+    assert!(early.is_err(), "it did not wait for the lock: {early:?}");
+    assert_eq!(settled.recv().unwrap(), Settled::default());
+    assert!(!in_hnsw(&dir, &id));
+}

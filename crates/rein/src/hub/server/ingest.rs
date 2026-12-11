@@ -445,9 +445,15 @@ pub fn settle(store: &SqliteStore) -> Settled {
 
 /// [`settle`] with the number of records one pass takes.
 fn settle_in_passes(store: &SqliteStore, pass: usize) -> Settled {
+    settle_waiting(store, pass, IndexWait::Patient)
+}
+
+/// [`settle`] with the number of records one pass takes and how long the
+/// index work waits for a writer or a lock another process holds.
+fn settle_waiting(store: &SqliteStore, pass: usize, wait: IndexWait) -> Settled {
     let gate = index_gate(store);
     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    settle_gated(store, pass, true, IndexWait::Patient)
+    settle_gated(store, pass, true, wait)
 }
 
 /// The scrub record as read before the index work.
@@ -501,7 +507,13 @@ thread_local! {
 /// What usually keeps a settle from finishing ends within that: a reader
 /// on the write-ahead log (a recall, the GUI, `rein hub server verify`),
 /// another request's index work. A try that itself took that long (the
-/// index writer stayed locked) is not followed by another.
+/// index writer stayed locked) is followed by the last one only.
+///
+/// Every try but the last does not wait for the HNSW lock when another
+/// process holds it (a server's rebuild holds it for as long as the
+/// rebuild takes): it leaves the record and goes on. The last try, the
+/// one made when the time is over, waits for that lock until it is free,
+/// since nothing of the command comes after it.
 ///
 /// The command line has nothing that tries again after it has returned;
 /// a server that is running on the database looks for what it left
@@ -532,14 +544,18 @@ fn settle_retrying(
     let give_up = now() + for_at_most;
     let mut wait = first_wait;
     loop {
-        let left = settle(store);
-        if left.is_done() {
+        let remaining = give_up.saturating_duration_since(now());
+        let last = remaining.is_zero();
+        let for_the_indexes = if last {
+            IndexWait::Patient
+        } else {
+            IndexWait::NotForTheHnswLock
+        };
+        let left = settle_waiting(store, REINDEX_PASS, for_the_indexes);
+        if left.is_done() || last {
             return left;
         }
         let remaining = give_up.saturating_duration_since(now());
-        if remaining.is_zero() {
-            return left;
-        }
         sleep(wait.min(remaining));
         wait = wait.saturating_mul(2);
     }
@@ -842,11 +858,13 @@ fn settle_until_done(
 }
 
 /// [`settle`] without the scrub: the index work alone, for an operator
-/// command between its batches.
+/// command between its batches. It does not wait for an HNSW lock another
+/// process holds; what it leaves recorded the command's last settle does
+/// ([`settle_before_reporting`]).
 pub fn settle_indexes_only(store: &SqliteStore) -> Settled {
     let gate = index_gate(store);
     let _gate = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    settle_gated(store, REINDEX_PASS, false, IndexWait::Patient)
+    settle_gated(store, REINDEX_PASS, false, IndexWait::NotForTheHnswLock)
 }
 
 /// [`settle_indexes_only`] for a caller that must not wait: the end of a
@@ -887,7 +905,9 @@ fn settle_indexes_unless_held(store: &SqliteStore) -> Settled {
 /// does the (harmless) work again.
 ///
 /// Stops at the first pass Tantivy could not be written for: every later
-/// one would wait for the same writer.
+/// one would wait for the same writer. HNSW is not asked for in that pass
+/// either: what keeps Tantivy from being written (a rebuild in another
+/// process) usually holds the HNSW lock next, and the call comes again.
 ///
 /// Returns whether Tantivy now holds every recorded memory as the
 /// database does: every record was read and every pass wrote it.
@@ -918,7 +938,7 @@ fn settle_indexes(store: &SqliteStore, pass: usize, wait: IndexWait) -> bool {
             .filter(|record| vector_may_be_gone(&record.value))
             .map(Reindex::memory_id)
             .collect();
-        let hnsw = store.refresh_derived_hnsw(&for_hnsw, wait);
+        let hnsw = tantivy && store.refresh_derived_hnsw(&for_hnsw, wait);
         let recorded = with_a_short_wait(conn, || {
             in_transaction(conn, || {
                 for record in &page {

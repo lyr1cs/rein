@@ -3783,6 +3783,62 @@ rein_update: props[content,id,importance] req[content,id]";
         assert!(read.ends_with("late"), "{read}");
     }
 
+    /// A response that is still being sent when the time for a request
+    /// head has passed is not cut off, on a connection that is kept alive:
+    /// that time runs only while the server waits for a head. The
+    /// connection is closed once it has been idle that long afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_response_that_streams_past_the_header_timeout_is_not_cut_off() {
+        const PARTS: u8 = 4;
+        let header_read = std::time::Duration::from_millis(300);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service =
+                hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    // A part every 250 ms: one second in all.
+                    let parts = futures_util::stream::unfold(0u8, |sent| async move {
+                        if sent == PARTS {
+                            return None;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let part = bytes::Bytes::from(format!("part {sent};"));
+                        Some((
+                            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(part)),
+                            sent + 1,
+                        ))
+                    });
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::StreamBody::new(parts),
+                    ))
+                });
+            let _ = serve_http_connection(
+                stream,
+                service,
+                HttpTimeouts {
+                    first_request: header_read,
+                    header_read,
+                },
+            )
+            .await;
+        });
+        let began = std::time::Instant::now();
+        let (read, closed) = send_and_wait(address, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        assert!(read.starts_with("HTTP/1.1 200 OK"), "{read}");
+        assert!(
+            read.to_ascii_lowercase()
+                .contains("transfer-encoding: chunked"),
+            "{read}"
+        );
+        for part in 0..PARTS {
+            assert!(read.contains(&format!("part {part};")), "{read}");
+        }
+        assert!(read.ends_with("0\r\n\r\n"), "the last chunk: {read}");
+        assert!(began.elapsed() > header_read * 3, "{:?}", began.elapsed());
+        assert!(closed, "an idle connection is closed afterwards");
+    }
+
     // ── how many connections are served, and a listener that fails ───────
 
     /// A connection is served only while a permit is free: with two
@@ -3863,20 +3919,61 @@ rein_update: props[content,id,importance] req[content,id]";
         }
     }
 
+    /// A listener that answers each accept with the next step of a script
+    /// and has nothing more after the last.
+    struct ScriptedListener {
+        /// `true`: a connection. `false`: "too many open files".
+        script: Vec<bool>,
+        asked: std::sync::Mutex<Vec<tokio::time::Instant>>,
+    }
+
+    impl Accepts for ScriptedListener {
+        type Conn = tokio::io::DuplexStream;
+        async fn accept(&self) -> std::io::Result<(Self::Conn, std::net::SocketAddr)> {
+            let asked = {
+                let mut asked = self.asked.lock().unwrap();
+                asked.push(tokio::time::Instant::now());
+                asked.len()
+            };
+            match self.script.get(asked - 1) {
+                Some(true) => Ok((
+                    tokio::io::duplex(8).0,
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                )),
+                Some(false) => {
+                    tokio::task::yield_now().await;
+                    Err(std::io::Error::from_raw_os_error(24))
+                }
+                None => std::future::pending().await,
+            }
+        }
+    }
+
     /// After a connection could not be accepted the loop waits before it
-    /// asks again, each time twice as long up to a second, and it still
-    /// ends at once when the server is told to stop.
+    /// asks again, each time twice as long and never longer than a second;
+    /// a connection that is accepted makes the next wait the first one
+    /// again; and it still ends at once when the server is told to stop.
+    /// The waits are the times between two accepts as the listener saw
+    /// them.
     #[tokio::test]
     async fn the_accept_loop_waits_longer_after_each_error_and_still_stops() {
-        // As many errors as it takes for the wait to reach the longest.
-        let mut fail = 0;
-        let mut wait = ACCEPT_RETRY_FIRST;
-        while wait < ACCEPT_RETRY_MOST {
-            wait *= 2;
-            fail += 1;
+        // The waits the constants give until the longest has come twice.
+        let mut doubling = vec![ACCEPT_RETRY_FIRST];
+        while doubling
+            .iter()
+            .filter(|wait| **wait == ACCEPT_RETRY_MOST)
+            .count()
+            < 2
+        {
+            let last = *doubling.last().unwrap();
+            doubling.push((last * 2).min(ACCEPT_RETRY_MOST));
         }
-        let listener = Arc::new(FailingListener {
-            fail,
+        // That many errors, a connection, one more error.
+        let mut script = vec![false; doubling.len()];
+        script.extend([true, false]);
+        let asks = script.len() + 1;
+        let listener = Arc::new(ScriptedListener {
+            script,
             asked: std::sync::Mutex::new(Vec::new()),
         });
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -3895,21 +3992,36 @@ rein_update: props[content,id,importance] req[content,id]";
                 .await;
             }
         });
-        while listener.asked.lock().unwrap().len() < fail + 1 {
+        while listener.asked.lock().unwrap().len() < asks {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let asked = listener.asked.lock().unwrap().clone();
         let waits: Vec<std::time::Duration> =
             asked.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        let mut expected = ACCEPT_RETRY_FIRST;
-        for (n, wait) in waits.iter().enumerate() {
+        let (after_errors, rest) = waits.split_at(doubling.len());
+        for (n, (wait, least)) in after_errors.iter().zip(&doubling).enumerate() {
             assert!(
-                *wait >= expected,
-                "wait {n} was {wait:?}, not {expected:?}: {waits:?}"
+                wait >= least,
+                "wait {n} was {wait:?}, not {least:?}: {waits:?}"
             );
-            expected = (expected * 2).min(ACCEPT_RETRY_MOST);
         }
-        assert_eq!(expected, ACCEPT_RETRY_MOST, "the longest wait was reached");
+        // The longest wait is not doubled: the second one of that length
+        // would have been four times as long.
+        let at_the_ceiling = after_errors[after_errors.len() - 1];
+        assert!(
+            at_the_ceiling < ACCEPT_RETRY_MOST * 2,
+            "a wait of {at_the_ceiling:?} after the longest was reached: {waits:?}"
+        );
+        // After the connection: asked again at once, and the error after
+        // it is waited for as a first one.
+        let [after_the_connection, after_the_next_error] = rest else {
+            panic!("{waits:?}");
+        };
+        assert!(*after_the_connection < ACCEPT_RETRY_MOST / 2, "{waits:?}");
+        assert!(
+            (ACCEPT_RETRY_FIRST..ACCEPT_RETRY_MOST / 2).contains(after_the_next_error),
+            "the wait after a connection was {after_the_next_error:?}: {waits:?}"
+        );
         stop.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), accepting)
             .await
