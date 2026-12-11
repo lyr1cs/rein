@@ -166,7 +166,9 @@ because the upsert's `rev` is not above theirs. An item that failed inside the
 hub has no result; the device keeps it pending. When an item finds the
 database held by another connection, the hub stops at it and answers `200`
 with the results of the items before it; the items from there on have no
-result and stay pending on the device.
+result and stay pending on the device. A rein device that gets fewer results
+than it sent items records them and ends that push (`unreachable`); the rest
+goes with its next one.
 
 | Status | When |
 |---|---|

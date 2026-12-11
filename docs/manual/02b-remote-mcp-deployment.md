@@ -300,6 +300,11 @@ meet.
 | VPS + own domain | **C: Caddy / nginx + Let's Encrypt** | ~30 min | Permanent | Anything (basic_auth, OIDC, mTLS), or rein OAuth via Recipe E |
 | rein v0.30+ | **E: Built-in OAuth** | ~5 min after HTTPS exposure | Depends on tunnel | OAuth Authorization Code + PKCE |
 
+These recipes are for MCP connectors. A database that is a hub, which
+devices push to (`rein hub enable` on the device), needs
+[Recipe F](#recipe-f-a-reverse-proxy-in-front-of-a-hub); the recipes above
+do not serve one as they stand.
+
 **Network gotcha noted across recipes:** several routers and corporate
 proxies intercept and remap `*.trycloudflare.com`, `*.ts.net`,
 `*.ngrok-free.app` traffic — typically to private CGNAT space like
@@ -1168,6 +1173,116 @@ Verify locally before trying Claude:
 ./scripts/oauth-e2e-test.sh
 ```
 
+## Recipe F: a reverse proxy in front of a hub
+
+For a rein database that is a hub ([Running A Hub](06-operations.md#running-a-hub)):
+devices push to it with `POST /api/sync/push` (also `/v1/sync/push`), each
+with its own token in `Authorization: Bearer`. Recipes A to E are written
+for MCP connectors and do not serve a hub as they stand:
+
+- A hub does not start under `auth = "public"` or `"loopback_only"`, which
+  Caddyfile A, nginx A and the tunnel recipes use.
+- Caddyfile B and nginx B write their own `Authorization` header on the way
+  to rein. That replaces the device's token, and every push is answered 401.
+- The nginx recipes pass only `/mcp` on.
+
+What a hub needs from the proxy is that it adds nothing and removes nothing:
+
+**rein**, in `~/.rein/config.toml`, before the server starts:
+
+```toml
+[server]
+auth = "bearer_required"            # or "oauth"
+allowed_hosts = ["hub.example"]     # the host name devices and you use
+```
+
+With `bearer_required`, store the owner token once with `rein keys set
+REIN_HTTP_TOKEN`. Then `rein serve --sse` on `127.0.0.1:8680`, as in the
+other recipes.
+
+**Caddy:**
+
+```caddy
+hub.example {
+    # Nothing but this. Caddy passes the Host and the Authorization header
+    # on as they came; no `basic_auth` and no `header_up Authorization`
+    # here, on the push path least of all.
+    reverse_proxy 127.0.0.1:8680 {
+        # Below the 100 seconds after which rein closes an idle
+        # connection; Caddy's default is 2m.
+        transport http {
+            keepalive 90s
+        }
+    }
+}
+```
+
+Caddy sets no limit on a request body unless you add a `request_body`
+directive; if you do, give it at least rein's limit (1 MiB unless
+`REIN_REST_MAX_BODY_BYTES` says otherwise).
+
+**nginx:**
+
+```nginx
+upstream rein_hub {
+    server 127.0.0.1:8680;
+    keepalive 16;
+    # Below the 100 seconds after which rein closes an idle connection.
+    keepalive_timeout 60s;
+}
+
+server {
+    listen 443 ssl;
+    server_name hub.example;
+
+    ssl_certificate     /etc/letsencrypt/live/hub.example/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/hub.example/privkey.pem;
+
+    # Above rein's own limit (1 MiB unless REIN_REST_MAX_BODY_BYTES says
+    # otherwise), so that rein is the one that answers 413. nginx's
+    # default is 1m.
+    client_max_body_size 2m;
+
+    # Every path: /api/sync/push and /v1/sync/push for the devices, and
+    # /mcp, /api/* and the GUI for you.
+    location / {
+        proxy_pass http://rein_hub;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        # rein checks the host name against allowed_hosts.
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # No `proxy_set_header Authorization` and no `auth_basic`: the
+        # Authorization header reaches rein as the client sent it.
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 1d;
+    }
+}
+```
+
+**Your own token and the devices' tokens on one host.** Both travel in
+`Authorization: Bearer`, and rein tells them apart by the request, not by
+the host: for `POST /api/sync/push` (and `/v1/sync/push`) it looks the
+token up among the devices before the auth policy is asked, and nothing
+else opens that route, not the owner token and not an OAuth bearer. For
+every other request the policy decides: under `bearer_required` the owner
+token (`REIN_HTTP_TOKEN`) opens `/mcp`, `/api/*` and the GUI, and a device
+token opens none of them. So one host name and one proxy block serve both,
+as long as the proxy leaves the header alone.
+
+If you want a gate at the proxy as well (HTTP Basic, an OIDC proxy), it
+cannot cover the push paths: a request has one `Authorization` header, and
+on those paths it carries the device's token. Put the gate on the other
+paths only, in a block of their own, and leave `/api/sync/push` and
+`/v1/sync/push` as above.
+
+A tunnel (Recipes A and B) serves a hub too, with rein under
+`bearer_required` or `oauth` instead of `public` and nothing at the edge
+that needs a login on the push paths: Cloudflare Access in front of them
+would turn a device away.
+
 ## Authentication
 
 This section consolidates the auth tradeoffs scattered across the
@@ -1402,7 +1517,8 @@ are one listener.
 | First request head after the connect | 30 seconds | The connection is closed. This also covers a client that connects and sends nothing. |
 | Next request head on an HTTP/1 connection that is kept alive | 100 seconds | The connection is closed. An idle HTTP/1 connection therefore lives 100 seconds at most. |
 | HTTP/2 connection from which nothing was received | a ping after 100 seconds, 30 seconds for its answer | Without the answer the connection is closed. A client that is still there answers pings by itself, so an idle HTTP/2 connection stays open for as long as the client keeps it. |
-| Request body (`/api/*` and `/mcp`) | 60 seconds, and 1 MiB unless `REIN_REST_MAX_BODY_BYTES` says otherwise | 408, or 413. `DELETE /api/session` reads no body. |
+| Request body (`/api/*`, `/mcp` and `/oauth/*`) | 60 seconds, and 1 MiB unless `REIN_REST_MAX_BODY_BYTES` says otherwise | 408, or 413. `DELETE /api/session` reads no body. |
+| Requests in flight on one HTTP/2 connection | 4 | The client is told the limit and holds further requests back until one ends. |
 | Connections open at a time | from the open-file limit, see below | The next 128 clients wait in the listener's queue until a connection ends, and a warning says that the limit was reached; see below for a client beyond those. |
 
 A request whose head has arrived is not timed: a response may stream for as
@@ -1423,15 +1539,17 @@ subtracts what the rest of the process needs: what is open when it starts to acc
 three per database connection that is not a request's own (at most 12 pooled
 ones and the 8 that look device tokens up), the 74 files of the full-text
 index that can be open at once while it is rebuilt, and two for the vector
-index. What is left is divided by four, because a connection is a socket
-and, while a request of it is handled, a database connection of three files:
-about 15,300 connections at a limit of 61440 (a usual `kern.maxfilesperproc`),
-about 980 at 4096; where the limit could not be raised, about 20 at 256 and
-about 210 at 1024. It logs the number at start (`connections served at a
-time`). When the limit leaves nothing, it
-serves one connection at a time and logs a warning with the numbers. An
-HTTP/2 connection with several requests in flight at once opens a database
-connection for each; the limit does not count those. Each open MCP event stream, each idle
+index. What is left is divided by 13, because a connection is a socket and,
+for each request of it that is being handled, a database connection of three
+files, and an HTTP/2 connection may have four requests in flight (the server
+does not know when it accepts a connection whether it will speak HTTP/1 or
+HTTP/2): about 4,700 connections at a limit of 61440 (a usual
+`kern.maxfilesperproc`), about 300 at 4096; where the limit could not be
+raised, about 6 at 256 and about 65 at 1024. It logs the number at start
+(`connections served at a time`). When the limit leaves nothing, it
+serves one connection at a time and logs a warning with the numbers. Not
+counted are the connections to an embedding or LLM provider that a request
+may use. Each open MCP event stream, each idle
 keep-alive connection and each idle HTTP/2 connection counts for as long as it
 is open. What bounds it further is the hard open-file limit where that is
 a number (`ulimit -Hn` in the start script, `LimitNOFILE=` in a systemd unit,
@@ -1452,9 +1570,18 @@ warning per ten minutes with how often it found every connection in use and the 
 (`every connection the server serves at a time is in use`), no addresses.
 
 When a connection cannot be accepted all the same (the process or the system
-is out of descriptors), the server waits before it asks again, 50
+is out of descriptors), the server waits before it asks again, 5
 milliseconds at first and twice as long after each further failure up to one
 second, and logs one warning per ten minutes with the number of failures.
+
+**HTTP/2.** rein listens in cleartext and speaks HTTP/2 only to a client
+that starts with it (prior knowledge); the proxies and tunnels of this page
+speak HTTP/1.1 to it unless they are configured otherwise. One HTTP/2
+connection may have four requests in flight; an open MCP event stream is one
+of them. A client that wants more holds them back until one ends, so a
+client that puts several MCP sessions on one HTTP/2 connection, each with
+its event stream open, can leave no stream for its requests: give each
+session a connection of its own, or use HTTP/1.1.
 
 **Behind a reverse proxy.** The proxy must drop an idle connection to rein
 before rein does, that is, in under 100 seconds: a proxy that reuses a
@@ -1462,9 +1589,16 @@ connection rein is just closing gets a reset, and answers its client 502 for
 a request it cannot repeat. Caddy keeps idle upstream connections for two
 minutes by default, so set `transport http { keepalive 90s }` in its
 `reverse_proxy` block (Recipe C shows it; the default is from Caddy's
-documentation of `reverse_proxy`). nginx as configured in Recipe C opens a
-connection per request; if you add an `upstream` block with `keepalive`,
-check that its `keepalive_timeout` is below 100 seconds. The
+documentation of `reverse_proxy`). nginx keeps idle upstream connections
+for 60 seconds by default (`keepalive_timeout` in an `upstream` block); by
+its documentation it keeps upstream connections at all only with a
+`keepalive` directive in an `upstream` block before version 1.29.7, and by
+default from that version on. If you set `keepalive_timeout` there, keep it
+below 100 seconds. `cloudflared` drops an idle connection to its origin
+after 90 seconds by default (`keepAliveTimeout`), which is below the limit.
+For other tunnels (Tailscale Funnel, ngrok) no such number is documented
+here: if requests fail now and then right after a pause of about 100
+seconds, this is the place to look. The
 proxy holds one connection to rein per request in flight plus its idle pool,
 so the connection limit above bounds the proxy's pool, not the number of
 clients behind it.

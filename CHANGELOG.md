@@ -9,10 +9,11 @@ The full release notes (with audit-round breakdowns and operator-visible
 schema changes) live on the [GitHub Releases page](https://github.com/lyr1cs/rein/releases).
 This file is a condensed index intended for quick scanning.
 
-## [1.6.0] — unreleased
+## [Unreleased]
 
-Hub sync: a device uploads its long-term memories to a hub you run yourself,
-and a rein database can be that hub. **Database schema 8, one-way**: a
+What will be 1.6.0. Hub sync: a device uploads its long-term memories to a
+hub you run yourself, and a rein database can be that hub. **Database schema
+8, one-way**: a
 database opened by 1.6.0 is migrated on first open and can then no longer be
 opened by 1.5.x. Keep a copy from before, and **restart every rein process
 that has the database open** (the HTTP server, the GUI, every stdio `rein
@@ -45,32 +46,35 @@ Config schema unchanged.
 
 ### Changed
 
-- **Schema 5 to 8** (`memory_provenance`, the hub outbox tables, the hub
+- **Schema 4 to 8** (`memory_provenance`, the hub outbox tables, the hub
   server tables, new full-text triggers). One-way, see above.
 - **A hub is not served under `[server].auth = "loopback_only"` or
   `"public"`**: the HTTP server refuses to start on a hub database under
-  either, and `rein doctor` fails `hub_server`. Under those two policies it
-  also does not start when the database cannot be read within five seconds
-  to see whether it is a hub; start it again once no other process holds
-  the database. Databases that are no hub start as before.
+  either, and `rein doctor` fails `hub_server`.
+- **Under `[server].auth = "loopback_only"` or `"public"` the HTTP server
+  does not start when the database cannot be read within five seconds**,
+  whether it is a hub or not: it has to see that it is none. Start it again
+  once no other process holds the database (a `rein gc`, a migration).
+  Under `"bearer_required"` and `"oauth"` nothing is asked.
 - **HTTP server timeouts**, for every rein HTTP server (MCP, REST, GUI,
   hub): a connection without a complete request head 30 seconds after the
   connect is closed, an idle HTTP/1 connection after 100 seconds, an HTTP/2
   connection whose peer does not answer a ping within 30 seconds, and a
   request body that has not arrived after 60 seconds is answered 408. A
   reverse proxy in front needs an upstream idle timeout below 100 seconds.
+  One HTTP/2 connection has at most four requests in flight; a client that
+  wants more holds them back until one ends.
 - **The HTTP server has a connection limit**, taken from the process's
   open-file limit less what the process itself needs. At start the server
   raises the soft open-file limit of its process to the hard limit (on
   macOS to `kern.maxfilesperproc` at most) and never lowers it, so a
-  service started with 256 descriptors (launchd's default) serves about
-  15,300 connections at a `kern.maxfilesperproc` of 61440 instead of about
-  20; if the system refuses, the limit stays. The number is logged at
-  start. When every connection is in use, the next 128 clients wait,
-  connected, in the listener's queue, a connect beyond those fails (macOS)
+  service started with 256 descriptors (launchd's default) is not held to
+  those; if the system refuses, the limit stays. The number of connections
+  is logged at start. When every connection is in use, the next 128 clients
+  wait, connected, in the listener's queue, a connect beyond those fails (macOS)
   or waits unanswered (Linux), and one warning per ten minutes says how
   often every connection was in use.
-- `rein proxy` waits after a connection could not be accepted (50
+- `rein proxy` waits after a connection could not be accepted (5
   milliseconds, doubling to one second) instead of asking again at once,
   and logs one warning per ten minutes with the number of failures.
 - A connection that ends with an error is logged at DEBUG, not WARN, and
