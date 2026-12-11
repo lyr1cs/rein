@@ -2173,12 +2173,24 @@ push, removal command or server start does it.
   try finishes the recorded work.
 - Files of the Tantivy index that hold a forgotten document can outlive a
   crash or an interrupted rebuild of that index although nothing is recorded
-  as left: the directory a rebuild was building or had moved aside when the
-  process was killed, and segment files that a write left unnamed when it
-  overlapped the moment a rebuild put its index in place. No search reads
-  them. They go with the next rebuild that succeeds: a server start (with
-  `[warmup].always_rebuild_side_indexes` at its default) or `rein doctor
-  --fix`. `rein hub server verify` does not look at these files.
+  as left. It takes one of three things: the process is killed between the
+  two renames that put a rebuilt index in place; a hub write that found no
+  rebuild running is held up for the whole of a rebuild and opens the index
+  between those renames; or another process holds the index writer for as
+  long as a whole rebuild takes while a hub write waits for it. No search
+  reads such files, and a search result whose memory is gone from the
+  database is dropped. What removes them:
+  - The directory a rebuild was building or had moved aside is removed, or
+    moved back and rebuilt, at the next warmup start or `rein doctor --fix`.
+    Keep `[server].background_warmup` on (the default) on a hub: with it off
+    such a directory stays until a recall asks for a rebuild or
+    `rein doctor --fix` runs.
+  - Segment files a write left unnamed inside the live index go with the
+    next rebuild that succeeds: a server start (with
+    `[warmup].always_rebuild_side_indexes` at its default) or
+    `rein doctor --fix`.
+
+  `rein hub server verify` does not look at these files.
 
 ### Vectors on a hub
 

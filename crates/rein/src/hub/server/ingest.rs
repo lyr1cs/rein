@@ -574,8 +574,11 @@ fn settle_retrying(
 /// would open a new empty index, clear its records against that, and
 /// leave the old directory with the documents it was to remove. The
 /// cleanup moves the old directory back and marks the index for a
-/// rebuild. It does nothing while another process holds the rebuild lock;
-/// the settle then finds a rebuild running and leaves the records.
+/// rebuild. It does nothing while the rebuild lock is held, by a rebuild
+/// in another process (the settle then finds it running and leaves the
+/// records) or, for an instant, by a thread that is asking whether one
+/// runs (the settle then goes on without the cleanup). It is called only
+/// when work is recorded.
 pub fn settle_at_start(config: &ReinConfig) {
     let store = match config.open_store() {
         Ok(store) => store,

@@ -411,9 +411,7 @@ pub fn verify_bearer(config: &crate::config::ReinConfig, headers: &hyper::Header
     let store = match config.open_store() {
         Ok(store) => store,
         Err(err) => {
-            // The error can name the database path.
-            tracing::debug!(error = %err, "OAuth bearer verification could not open store");
-            tracing::warn!("OAuth bearer verification could not open the store");
+            tracing::warn!("OAuth bearer verification could not open store: {err}");
             return false;
         }
     };
