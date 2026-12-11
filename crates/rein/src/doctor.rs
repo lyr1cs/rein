@@ -3644,6 +3644,15 @@ fn check_adaptive_pipeline_last_run_at(
             "adaptive pipeline is disabled ([adaptive].enabled = false); no run expected",
         );
     }
+    if matches!(crate::hub::server::is_hub(store.conn()), Ok(true)) {
+        // The pipeline stops at its hub gate before it writes a record, so
+        // there is never one to find and no command that would write it.
+        return ok_in(
+            DoctorCategory::Storage,
+            "adaptive_pipeline_last_run",
+            "adaptive pipeline does not run on a hub; no run expected",
+        );
+    }
     let Some(record) = load_last_run(store.conn()) else {
         let mut check = warn_in(
             DoctorCategory::Storage,
@@ -6435,6 +6444,23 @@ provider = "inherit"
             .as_deref()
             .unwrap_or_default()
             .contains("rein gc --threshold 0"));
+    }
+
+    /// The pipeline never runs on a hub and so never writes a record there:
+    /// a warning would name a command that cannot clear it.
+    #[test]
+    fn adaptive_pipeline_last_run_is_ok_on_a_hub() {
+        let store = crate::store::SqliteStore::in_memory().unwrap();
+        let mut config = ReinConfig::default();
+        assert!(config.adaptive.enabled);
+        let tmp = tempfile::TempDir::new().unwrap();
+        config.database.path = tmp.path().join("hub.db").to_string_lossy().into_owned();
+        config.hooks.buffer_dir = tmp.path().join("buffer").to_string_lossy().into_owned();
+        crate::hub::server::enable(&store, &config).unwrap();
+        let check = check_adaptive_pipeline_last_run(&store, &config);
+        assert_eq!(check.status, CheckStatus::Ok, "{}", check.message);
+        assert!(check.message.contains("hub"));
+        assert!(check.repair_hint.is_none());
     }
 
     #[test]
