@@ -2010,6 +2010,28 @@ prints are the two arguments of `rein hub upload forget`.
   has upload records, and `rein hub device revoke` names the purge as the
   next step. Leave the purge out only when the hub is to keep what a device
   that is gone had uploaded.
+- **A device that lost its database** (a failed disk, a reinstall without a
+  backup) is added again in the same way, under a new name, and the old name
+  is purged once the new database has uploaded: steps 1 to 6 above, with a
+  plain `rein hub enable --hub <url>` in step 4. Do not enable the new
+  database with the old token. The hub would take it for the same device,
+  and every upload of the lost database would stay held under ids the new
+  database does not know: the device can then neither withdraw nor forget
+  them, and a memory it stores later with the same text and then forgets
+  stays on the hub as the old upload. If that has happened, `rein hub origin`
+  and `rein hub upload forget` remove single uploads, or revoke, add and
+  purge as above. A database restored from a backup is a different case: it
+  knows its ids, and `rein hub enable --hub <url> --reset` sends everything
+  again.
+- **Moving a hub to another host.** Stop the server first, then copy the
+  database together with its `-wal` and `-shm` files; a copy of the database
+  file alone from a running hub lacks the uploads still in the write-ahead
+  log, and the devices do not send them again without `--reset`. The side
+  indexes are rebuilt at a server start
+  (`[warmup].always_rebuild_side_indexes`, on by default). Bring `[server].allowed_hosts` up
+  to date, and on each device run `rein hub enable --hub <new url> --moved`.
+  The files left on the old host keep what they held, forgotten text
+  included, until they are wiped.
 
 A push is answered with 200 and one result per item. Other answers: 401 for a
 missing, malformed, unknown or revoked token, with one fixed JSON body under
@@ -2040,7 +2062,8 @@ of them. An item the hub
 rejects (`invalid` or `too_large`) changes nothing on the hub, and the device
 sends it again with every push until the memory changes: the limits are 256
 KiB of content, 64 KiB each of topic and summary, 256 bytes per keyword and
-per contributor field, and 128 bytes for the upload id.
+per contributor field, and 128 bytes for the upload id. A memory whose
+content is empty or only white space is `invalid` too.
 
 ### Forgetting on a hub
 

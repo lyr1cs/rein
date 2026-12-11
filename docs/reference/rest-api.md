@@ -195,7 +195,8 @@ with every push.
 Item limits: content 256 KiB, topic and summary 64 KiB each, a keyword 256
 bytes, a contributor field 256 bytes, `origin_id` 128 bytes; `importance` and
 `source` must be stored spellings and the times RFC 3339 (a time whose UTC
-form has a year beyond 9999 is `invalid`). The number of keywords,
+form has a year beyond 9999 is `invalid`); content that is empty or only
+white space is `invalid`. The number of keywords,
 contributors and `supersedes` of one item is not limited, only the body is: a
 device's memory can carry any number of them. See the manual, "Running A
 Hub".
