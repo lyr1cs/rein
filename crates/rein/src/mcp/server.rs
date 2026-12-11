@@ -1555,7 +1555,6 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
         anyhow::bail!(refusal);
     }
 
-    start_background_work(&config);
     match startup_auth_policy_warning(auth_token.is_some(), &config, auth_policy) {
         Some(StartupAuthPolicyWarning::ExplicitTokenIgnored) => {
             tracing::warn!(
@@ -1590,14 +1589,6 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
     }
 
     let cancel = CancellationToken::new();
-    // What a removal command on the command line left recorded for the
-    // side indexes or the scrub of this database: no request of this
-    // server starts that work, so the server looks for it.
-    tokio::spawn(look_for_hub_work(
-        config.clone(),
-        crate::hub::server::ingest::SETTLE_LOOK_EVERY,
-        cancel.clone(),
-    ));
 
     let session_store_path = crate::mcp::session_store::mcp_session_store_path(&config);
     let session_store = Arc::new(PersistentSessionStore::open(session_store_path.clone()));
@@ -1660,6 +1651,18 @@ pub async fn run_http(config: ReinConfig) -> anyhow::Result<()> {
         "rein HTTP server: connections served at a time, from the open-file limit"
     );
     let permits = Arc::new(tokio::sync::Semaphore::new(most_connections));
+    // After the count: the files a rebuild of the full-text index holds
+    // open are reserved in it (`index_files`), and a rebuild that was
+    // already running would be counted again among what is open.
+    start_background_work(&config);
+    // What a removal command on the command line left recorded for the
+    // side indexes or the scrub of this database: no request of this
+    // server starts that work, so the server looks for it.
+    tokio::spawn(look_for_hub_work(
+        config.clone(),
+        crate::hub::server::ingest::SETTLE_LOOK_EVERY,
+        cancel.clone(),
+    ));
     // The accept loop stops on Ctrl-C (and SIGTERM on Unix), so that
     // connections in flight get a chance to finish instead of being torn
     // down.
@@ -1927,38 +1930,29 @@ pub(crate) fn connection_cap(
     )
 }
 
-/// What one connection can hold open at once: its socket, and, for each
-/// request of it that is being handled, the store that request opens (a
-/// database connection of its own: the database file, its write-ahead log
-/// and its shared-memory file). An HTTP/1 connection has one request in
-/// flight at a time and an HTTP/2 connection at most
-/// [`HTTP2_STREAMS_PER_CONNECTION`]; which of the two a connection will
-/// speak is not known when it is accepted, so each is counted as the
-/// larger.
+/// What one connection is counted for: its socket, and the store of one
+/// request that is being handled (a database connection of its own: the
+/// database file, its write-ahead log and its shared-memory file). An
+/// HTTP/1 connection has one request in flight at a time.
 ///
-/// Not counted: the sockets to an embedding or LLM provider that a
-/// request may use (a recall with a provider configured). The HTTP
-/// clients keep those per process, not per request, but nothing here
-/// reserves descriptors for them.
-pub(crate) const DESCRIPTORS_PER_CONNECTION: u64 = 1 + 3 * HTTP2_STREAMS_PER_CONNECTION as u64;
-
-/// How many requests one HTTP/2 connection may have in flight at once
-/// (`SETTINGS_MAX_CONCURRENT_STREAMS`; hyper's default is 200). Each can
-/// hold a store open, which [`DESCRIPTORS_PER_CONNECTION`] reserves for
-/// every connection the server accepts, so the number is kept small on
-/// purpose and below the 100 RFC 9113 recommends as the least.
+/// Not counted:
 ///
-/// Four is one stream that stays open for the server's events, as a
-/// session of MCP's Streamable HTTP transport has one, and three requests
-/// in flight beside it. A client that has that many open is not refused:
-/// it has been told the limit and holds its further requests back until a
-/// stream ends (the `h2` crate, which hyper and reqwest use, queues
-/// them). What this does bound is a client that puts several sessions on
-/// one HTTP/2 connection: with four standing event streams its requests
-/// would wait for ever. The server speaks HTTP/2 only to a client that
-/// starts with it in cleartext (prior knowledge); none of the proxies the
-/// manual describes does that unless it is configured to.
-pub(crate) const HTTP2_STREAMS_PER_CONNECTION: u32 = 4;
+/// - the further requests an HTTP/2 connection has in flight at once
+///   (hyper's default lets a client open 200 streams; the server speaks
+///   HTTP/2 only to a client that starts with it in cleartext, by prior
+///   knowledge). Each can hold a store of its own, so a caller whose
+///   requests open stores can have more descriptors open than its
+///   connection was counted for. Who that is depends on the policy: a
+///   device's push does not (one push per device, and the lookups are
+///   reserved, see [`connection_cap`]); the owner and a client the owner
+///   approved do; under `oauth` so does anyone, on the OAuth endpoints and
+///   with a bearer the server has to look up; under `public` every
+///   caller.
+/// - the sockets to an embedding or LLM provider that a request may use
+///   (a recall with a provider configured). The HTTP clients keep those
+///   per process, not per request, but nothing here reserves descriptors
+///   for them.
+pub(crate) const DESCRIPTORS_PER_CONNECTION: u64 = 4;
 
 /// The limits on open file descriptors of this process as the system
 /// gives them, soft and hard; `None` when they cannot be read.
@@ -2203,9 +2197,9 @@ where
 ///   client that is there answers pings without its application doing
 ///   anything, so an HTTP/2 connection that is merely idle stays open for
 ///   as long as the client keeps it; what bounds those is the number of
-///   connections the server has open at a time ([`connection_cap`]). One
-///   HTTP/2 connection has at most [`HTTP2_STREAMS_PER_CONNECTION`]
-///   requests in flight, which is what that number counts for it.
+///   connections the server has open at a time ([`connection_cap`]). How
+///   many requests one HTTP/2 connection has in flight is hyper's default
+///   and is not counted there ([`DESCRIPTORS_PER_CONNECTION`]).
 ///
 /// A request whose head has arrived is not timed here: a response may
 /// stream for as long as it likes. The body of a request has its own limit
@@ -2242,7 +2236,6 @@ where
     builder
         .http2()
         .timer(hyper_util::rt::TokioTimer::new())
-        .max_concurrent_streams(HTTP2_STREAMS_PER_CONNECTION)
         .keep_alive_interval(Some(timeouts.header_read))
         .keep_alive_timeout(timeouts.first_request);
     let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
@@ -4063,137 +4056,32 @@ rein_update: props[content,id,importance] req[content,id]";
         tokio::join!(answering, silent);
     }
 
-    /// The server tells an HTTP/2 client how many requests it may have in
-    /// flight on one connection, and a client that wants more is not
-    /// refused: it holds them back, and all are answered.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_http2_connection_has_a_bounded_number_of_requests_in_flight() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let most_seen = Arc::new(AtomicUsize::new(0));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn({
-            let most_seen = most_seen.clone();
-            async move {
-                loop {
-                    let Ok((stream, _)) = listener.accept().await else {
-                        break;
-                    };
-                    // Counted per connection.
-                    let in_flight = Arc::new(AtomicUsize::new(0));
-                    let most_seen = most_seen.clone();
-                    tokio::spawn(async move {
-                        let service = hyper::service::service_fn(
-                            move |_req: hyper::Request<hyper::body::Incoming>| {
-                                let in_flight = in_flight.clone();
-                                let most_seen = most_seen.clone();
-                                async move {
-                                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                                    most_seen.fetch_max(now, Ordering::SeqCst);
-                                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                                    in_flight.fetch_sub(1, Ordering::SeqCst);
-                                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                                        http_body_util::Full::new(bytes::Bytes::from_static(b"ok")),
-                                    ))
-                                }
-                            },
-                        );
-                        let _ = serve_http_connection(stream, service, HTTP_TIMEOUTS).await;
-                    });
-                }
-            }
-        });
-
-        // What the server says first: its SETTINGS frame.
-        let mut raw = tokio::net::TcpStream::connect(address).await.unwrap();
-        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-        hello.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
-        raw.write_all(&hello).await.unwrap();
-        let mut head = [0u8; 9];
-        raw.read_exact(&mut head).await.unwrap();
-        assert_eq!(head[3], 4, "a SETTINGS frame: {head:?}");
-        let length = usize::from(head[1]) << 8 | usize::from(head[2]);
-        let mut settings = vec![0u8; length];
-        raw.read_exact(&mut settings).await.unwrap();
-        // Entries of an identifier (two bytes) and a value (four); 3 is
-        // SETTINGS_MAX_CONCURRENT_STREAMS.
-        let told = settings
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .find(|entry| entry[..2] == [0, 3])
-            .map(|entry| u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]));
-        assert_eq!(told, Some(HTTP2_STREAMS_PER_CONNECTION));
-        drop(raw);
-
-        // Three times as many requests at once as one connection takes.
-        let client = reqwest::Client::builder()
-            .http2_prior_knowledge()
-            .no_proxy()
-            .build()
-            .unwrap();
-        let wanted = 3 * HTTP2_STREAMS_PER_CONNECTION as usize;
-        let mut answers = tokio::task::JoinSet::new();
-        for _ in 0..wanted {
-            let client = client.clone();
-            answers.spawn(async move {
-                client
-                    .get(format!("http://{address}/"))
-                    .send()
-                    .await
-                    .expect("answered")
-                    .text()
-                    .await
-                    .unwrap()
-            });
-        }
-        let mut answered = 0;
-        while let Some(answer) = answers.join_next().await {
-            assert_eq!(answer.unwrap(), "ok");
-            answered += 1;
-        }
-        assert_eq!(answered, wanted);
-        let most = most_seen.load(Ordering::SeqCst);
-        assert!(
-            (1..=HTTP2_STREAMS_PER_CONNECTION as usize).contains(&most),
-            "{most} requests in flight on one connection"
-        );
-    }
-
     #[test]
     fn the_connection_cap_is_what_the_descriptor_limit_leaves() {
-        // A socket, and a store of three files for each request an HTTP/2
-        // connection may have in flight.
-        let each = DESCRIPTORS_PER_CONNECTION;
-        assert_eq!(each, 1 + 3 * u64::from(HTTP2_STREAMS_PER_CONNECTION));
         // 256 descriptors, 20 open, 20 other database connections, 74
-        // index files and two for HNSW: 156 are taken, 100 are left.
-        assert_eq!(
-            connection_cap(256, 20, 20, 74),
-            Some(usize::try_from(100 / each).unwrap())
-        );
+        // index files: 100 are left, four per connection.
+        assert_eq!(connection_cap(256, 20, 20, 74), Some(25));
         // A limit that leaves less than one connection's worth.
-        assert_eq!(connection_cap(156 + each - 1, 20, 20, 74), None);
-        assert_eq!(connection_cap(156 + each, 20, 20, 74), Some(1));
+        assert_eq!(connection_cap(159, 20, 20, 74), None);
+        assert_eq!(connection_cap(160, 20, 20, 74), Some(1));
         assert_eq!(connection_cap(100, 20, 20, 74), None);
         assert_eq!(connection_cap(0, 0, 0, 0), None);
-        // A huge limit is never more permits than a semaphore can hold.
-        let most = tokio::sync::Semaphore::MAX_PERMITS;
-        let huge = usize::try_from((u64::MAX - 2) / each).unwrap_or(usize::MAX);
-        assert_eq!(connection_cap(u64::MAX, 0, 0, 0), Some(huge.min(most)));
-        // What this build reserves still leaves connections when the limit
-        // stays at the lowest a service usually starts with and could not
-        // be raised (256, what launchd gives one), with as much open at
-        // start as a server has (a few dozen): more than the two pushes a
-        // hub applies at a time.
+        // A huge limit is as many permits as a semaphore can hold.
+        assert_eq!(
+            connection_cap(u64::MAX, 0, 0, 0),
+            Some(tokio::sync::Semaphore::MAX_PERMITS)
+        );
+        // What this build reserves leaves a usable number when the limit
+        // stays at the lowest a service usually starts with (256, what
+        // launchd gives one), with as much open at start as a server has
+        // (a few dozen).
         let other = crate::store::pool::default_pool_size()
             + crate::store::pool::default_feedback_queue_pool_size()
             + crate::mcp::device_push::MAX_DEVICE_LOOKUPS;
         let index_files = crate::store::tantivy_fts::descriptors_while_writing();
         let at_256 = connection_cap(256, 40, other as u64, index_files as u64);
         assert!(
-            at_256.is_some_and(|cap| cap > 2),
+            at_256.is_some_and(|cap| cap >= 16),
             "{at_256:?} connections at a limit of 256 ({other} other connections, \
              {index_files} index files)"
         );

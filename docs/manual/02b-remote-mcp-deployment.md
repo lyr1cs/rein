@@ -1526,8 +1526,7 @@ are one listener.
 | Next request head on an HTTP/1 connection that is kept alive | 100 seconds | The connection is closed. An idle HTTP/1 connection therefore lives 100 seconds at most. |
 | HTTP/2 connection from which nothing was received | a ping after 100 seconds, 30 seconds for its answer | Without the answer the connection is closed. A client that is still there answers pings by itself, so an idle HTTP/2 connection stays open for as long as the client keeps it. |
 | Request body (`/api/*`, `/mcp` and `/oauth/*`) | 60 seconds, and 1 MiB unless `REIN_REST_MAX_BODY_BYTES` says otherwise | 408, or 413. `DELETE /api/session` reads no body. |
-| Requests in flight on one HTTP/2 connection | 4 | The client is told the limit and holds further requests back until one ends. |
-| Connections open at a time | from the open-file limit, see below | The next 128 clients wait in the listener's queue until a connection ends, and a warning says that the limit was reached; see below for a client beyond those. |
+| Connections open at a time | from the open-file limit, see below | The next 128 clients (currently; see below) wait in the listener's queue until a connection ends, and a warning says that the limit was reached; see below for a client beyond those. |
 
 A request whose head has arrived is not timed: a response may stream for as
 long as it takes, which the MCP event stream and `/api/recall_stream` rely on.
@@ -1547,17 +1546,21 @@ subtracts what the rest of the process needs: what is open when it starts to acc
 three per database connection that is not a request's own (at most 12 pooled
 ones and the 8 that look device tokens up), the 74 files of the full-text
 index that can be open at once while it is rebuilt, and two for the vector
-index. What is left is divided by 13, because a connection is a socket and,
-for each request of it that is being handled, a database connection of three
-files, and an HTTP/2 connection may have four requests in flight (the server
-does not know when it accepts a connection whether it will speak HTTP/1 or
-HTTP/2): about 4,700 connections at a limit of 61440 (a usual
-`kern.maxfilesperproc`), about 300 at 4096; where the limit could not be
-raised, about 6 at 256 and about 65 at 1024. It logs the number at start
-(`connections served at a time`). When the limit leaves nothing, it
+index. What is left is divided by four, because a connection is a socket
+and, while a request of it is handled, a database connection of three files:
+about 15,300 connections at a limit of 61440 (a usual `kern.maxfilesperproc`),
+about 980 at 4096; where the limit could not be raised, about 20 at 256 and
+about 210 at 1024. It logs the number at start (`connections served at a
+time`). When the limit leaves nothing, it
 serves one connection at a time and logs a warning with the numbers. Not
 counted are the connections to an embedding or LLM provider that a request
-may use. Each open MCP event stream, each idle
+may use, and the further requests an HTTP/2 connection has in flight at once
+(see "HTTP/2" below). On Linux the hard limit, and so the raised soft limit,
+can be 1,048,576 or more (a container started by Docker, a systemd unit with
+`LimitNOFILE=infinity`): the number of connections is then in the hundreds
+of thousands and bounds nothing in practice, and what limits the server is
+memory. Set `LimitNOFILE=` (or `--ulimit nofile=` for a container) to a
+number you mean if you want this limit to hold. Each open MCP event stream, each idle
 keep-alive connection and each idle HTTP/2 connection counts for as long as it
 is open. What bounds it further is the hard open-file limit where that is
 a number (`ulimit -Hn` in the start script, `LimitNOFILE=` in a systemd unit,
@@ -1567,7 +1570,8 @@ is what launchd gives a service.
 
 When every connection is in use, the server accepts no further one until one
 ends. The system completes the connects of the clients that come meanwhile
-and keeps 128 of them in the listener's queue (fewer where the system's own
+and keeps, currently, 128 of them in the listener's queue (the number the
+network library rein is built with asks for; fewer where the system's own
 bound is lower, `kern.ipc.somaxconn` on macOS, `net.core.somaxconn` on
 Linux); their requests are answered once a connection is free. A connect
 beyond that queue fails on macOS (measured on the loopback interface of
@@ -1584,12 +1588,18 @@ second, and logs one warning per ten minutes with the number of failures.
 
 **HTTP/2.** rein listens in cleartext and speaks HTTP/2 only to a client
 that starts with it (prior knowledge); the proxies and tunnels of this page
-speak HTTP/1.1 to it unless they are configured otherwise. One HTTP/2
-connection may have four requests in flight; an open MCP event stream is one
-of them. A client that wants more holds them back until one ends, so a
-client that puts several MCP sessions on one HTTP/2 connection, each with
-its event stream open, can leave no stream for its requests: give each
-session a connection of its own, or use HTTP/1.1.
+speak HTTP/1.1 to it unless they are configured otherwise. rein sets no
+limit of its own on the requests one HTTP/2 connection has in flight (the
+HTTP library's default is 200), and the connection limit above counts a
+connection for one request's database connection. A caller whose requests
+open the database can therefore have more files open than its connections
+were counted for, and the server can run out of descriptors below its
+connection limit. On a hub, who can do that is listed under
+[Hub Device Tokens](07-security.md#hub-device-tokens); on a server that is
+no hub it is also every caller under `auth = "public"` and every local one
+under `"loopback_only"`. A proxy that speaks
+HTTP/1.1 to rein has one request per connection and none of this applies
+behind it.
 
 **Behind a reverse proxy.** The proxy must drop an idle connection to rein
 before rein does, that is, in under 100 seconds: a proxy that reuses a

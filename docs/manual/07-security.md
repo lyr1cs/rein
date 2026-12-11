@@ -244,7 +244,22 @@ at `POST /api/sync/push`. See "Running A Hub" in
     can hold slots for as long as it stays connected. The bound keeps the
     process from running out of descriptors; it does not keep such a caller
     from crowding others out. Put the hub behind a proxy that limits
-    connections per client if that matters. The table of all limits is under
+    connections per client if that matters;
+  - the bound counts one database connection per connection, and an HTTP/2
+    connection (rein speaks HTTP/2 only to a client that starts with it in
+    cleartext) can have many requests in flight. A device token cannot use
+    that: a device has one push applied at a time, and the token lookups
+    are the eight above. Under `"bearer_required"` a caller without the
+    owner token opens no database connection on any route. Under `"oauth"`
+    the OAuth endpoints (`/oauth/register`, `/oauth/authorize`,
+    `/oauth/token`, `/oauth/revoke`) and the check of a bearer the server
+    has not seen open one for any caller, each for the length of one call
+    that does not wait for anything else, so at most one per thread of the
+    server at a time whatever the number of requests in flight. Beyond
+    that, the callers who can have more database connections open than the
+    bound counted, by many requests at once on one HTTP/2 connection, are
+    the owner and a client the owner approved; the server can then run out
+    of file descriptors and fail requests until they end. The table of all limits is under
     [HTTP timeouts and the connection limit](02b-remote-mcp-deployment.md#http-timeouts-and-the-connection-limit).
 - What an enrolled device can make the hub do: one push per device is applied
   at a time, and at most as many as the machine has cores (two at least) over

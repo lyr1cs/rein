@@ -62,8 +62,6 @@ Config schema unchanged.
   connection whose peer does not answer a ping within 30 seconds, and a
   request body that has not arrived after 60 seconds is answered 408. A
   reverse proxy in front needs an upstream idle timeout below 100 seconds.
-  One HTTP/2 connection has at most four requests in flight; a client that
-  wants more holds them back until one ends.
 - **The HTTP server has a connection limit**, taken from the process's
   open-file limit less what the process itself needs. At start the server
   raises the soft open-file limit of its process to the hard limit (on
