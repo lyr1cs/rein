@@ -1068,7 +1068,7 @@ fn spawn_background_warmup(config: &ReinConfig) {
         // rebuild ran the indexes could not be written, and what that left
         // recorded would otherwise wait for the background settle's next
         // try, up to a minute later. (A warmup that panics is caught only
-        // where a panic unwinds, the test profile. The release profile is
+        // where a panic unwinds, dev and test builds. The release profile is
         // built with `panic = "abort"`: the process ends there and the
         // next start settles what is recorded.)
         crate::hub::server::ingest::settle_at_start(&warmup_config);
@@ -1902,8 +1902,9 @@ pub(crate) async fn accept_loop<A, F, Fut>(
 /// - three per database connection that is not a request's own
 ///   (`other_connections`: the pooled ones, and the read-only ones that
 ///   look device tokens up): the database file, its write-ahead log and
-///   its shared-memory file (neither kind initialises the schema, so
-///   neither opens the migration lock file);
+///   its shared-memory file (a pooled connection of `store::pool` and a
+///   device lookup initialise no schema, so they open no migration lock
+///   file);
 /// - `index_files`: the files of the full-text index that are open at
 ///   once while it is written
 ///   (`store::tantivy_fts::descriptors_while_writing`);

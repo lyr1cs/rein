@@ -659,7 +659,7 @@ pub(crate) static SETTLE_WAITS: std::sync::Mutex<
 /// for again and start no thread. The records stay in the database: the
 /// next call starts a new thread for them.
 ///
-/// This runs only where a panic unwinds (the test profile). The release
+/// This runs only where a panic unwinds (dev and test builds). The release
 /// profile is built with `panic = "abort"`: there a panic ends the
 /// process, nothing is dropped, and the next start settles the records.
 struct QueuedSettle<'a>(&'a std::path::Path);
