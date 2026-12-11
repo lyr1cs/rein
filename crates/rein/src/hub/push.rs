@@ -1382,6 +1382,10 @@ impl<'a> Pusher<'a> {
                 };
                 slow.store(conn)?;
                 self.slow = Some(slow);
+                // The note is this entry's now. If the walk left another
+                // one out before, that one's note is gone with its count,
+                // and this one's is not to be counted down for it.
+                self.slow_left_out = false;
             }
             state::set(
                 conn,
@@ -2244,6 +2248,37 @@ mod tests {
         assert_eq!((report.upserted, report.remaining), (0, 1));
         assert!(stub.requests().is_empty());
         assert_eq!(push(&store).upserted, 1);
+    }
+
+    /// There is one note. When the walk has left the noted entry out and
+    /// another entry then gets no answer alone, the note becomes that
+    /// one's, with one push to leave it out: it is not counted down for
+    /// the entry that was left out before.
+    #[test]
+    fn a_second_slow_item_takes_the_note_with_its_own_count() {
+        let (let_go, hold) = held_answers();
+        let stub = StubServer::start_with(move |req| {
+            hold();
+            accept(req)
+        });
+        let store = hub_store(&stub.url);
+        let earlier = ltm(&store, "left out by the note");
+        let seq = seq_of(&store, &earlier).unwrap();
+        state::set(
+            store.conn(),
+            state::KEY_SLOW_ITEM,
+            &format!("4:3:{seq}:{earlier}"),
+        )
+        .unwrap();
+        let other = ltm(&store, "gets no answer alone");
+        let report = push_impatiently(&store);
+        let_go.send(()).unwrap();
+        assert_eq!(report.result, "unreachable", "{report:?}");
+        assert_eq!(stub.requests().len(), 1);
+        assert_eq!(
+            state::get(store.conn(), state::KEY_SLOW_ITEM).unwrap(),
+            Some(format!("1:1:{}:{other}", seq_of(&store, &other).unwrap()))
+        );
     }
 
     /// A hub that answers 200 with fewer results than the request held
