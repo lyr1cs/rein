@@ -2183,8 +2183,9 @@ push, removal command or server start does it.
   - The directory a rebuild was building or had moved aside is removed, or
     moved back and rebuilt, at the next warmup start or `rein doctor --fix`.
     Keep `[server].background_warmup` on (the default) on a hub: with it off
-    such a directory stays until a recall asks for a rebuild or
-    `rein doctor --fix` runs.
+    such a directory stays until a server start finds hub work recorded,
+    a recall finds the index marked for a rebuild, or `rein doctor --fix`
+    runs.
   - Segment files a write left unnamed inside the live index go with the
     next rebuild that succeeds: a server start (with
     `[warmup].always_rebuild_side_indexes` at its default) or
