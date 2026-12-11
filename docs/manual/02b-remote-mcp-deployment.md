@@ -1562,7 +1562,10 @@ three per database connection that is not a request's own (at most 12 pooled
 ones and the 8 that look device tokens up), the 74 files of the full-text
 index that can be open at once while it is rebuilt, and two for the vector
 index. What is left is divided by four, because a connection is a socket
-and, while a request of it is handled, a database connection of three files:
+and, while a request of it is handled, a database connection of three files
+(while that connection is being opened it holds a fourth, the
+`<database>.migrate.lock` file, which every open creates, locks and closes
+again; the division does not count it):
 about 15,300 connections at a limit of 61440 (a usual `kern.maxfilesperproc`),
 about 980 at 4096; where the limit could not be raised, about 20 at 256 and
 about 210 at 1024. It logs the number at start (`connections served at a

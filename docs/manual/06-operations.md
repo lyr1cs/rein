@@ -1251,9 +1251,14 @@ In a dry run the first three count what would be sent.
 and the items after it in the request are still applied and answered. The
 device records what was answered, moves the unanswered item to the tail and
 ends the push `unreachable`, because the answer was short of an item. The
-next push sends that item again, last. So while the damage lasts, every push
-ends `unreachable` although everything else arrives, and the pending count
-stays at the items the hub cannot apply. The device cannot tell this from a
+item is then at the tail of the queue: the next push sends it again after
+what was queued before it, and stops at the request that holds it, so items
+queued after it wait for the push that follows. So while the damage lasts,
+every push ends `unreachable` although the other items arrive, a push or two
+later for some, and the pending count stays at the items the hub cannot
+apply. Because none of these pushes runs to its end, requests that were
+held to a smaller size (next paragraph) do not grow back while this lasts.
+The device cannot tell this from a
 busy hub; the hub's log can: it has the warning `pushed items could not be
 applied and were left unanswered` with a count, once per request. Run `rein
 doctor` and `rein hub server verify` on the hub.
@@ -1267,8 +1272,11 @@ next push holds its requests to half the items and half the bytes of the one
 that got no answer. That is repeated down to one item per request. The limit
 is kept in the database (`hub_state`, `request_limit`), so it holds across
 pushes and processes, and it doubles again after every push that ran to its
-end with every request answered, until it is the full size. A push that
-stopped for any reason does not double it. A 503, a 429, a 408 or 500 from
+end with every request answered and sent at least one item, until it is the
+full size. A push that stopped for any reason does not double it, nor does
+one that had nothing to send. So after a hub that hung for several pushes,
+the first push that gets through sends the backlog in small requests, and
+the size is back only some pushes later. A 503, a 429, a 408 or 500 from
 the hub, a refusal, a refused connection or an answer that covered only a
 part of a request does not change it. `rein hub enable --moved` and `--reset`
 remove the limit and the note of the next paragraph: the way to the hub is
@@ -1277,17 +1285,21 @@ another one.
 When a request that holds a single item gets no answer in time, that item
 cannot be sent in a smaller request. It moves to the tail of the queue
 (counted as `unanswered`), the push stops and ends `unreachable`. The next
-push tries everything again in order, that item included, last. `rein hub
+push goes through the queue in order again: what was queued before the item
+was moved, then the item; what is queued after it stands behind it and
+waits for the push that follows when the item stops this one again. `rein hub
 status` shows a `slow item:` line with the time (`slow_item_at` in the
 JSON), and `rein doctor` a warning, until a push went through the whole
-queue. The cause is either a connection too slow for an item of its size (an
+queue. The same is recorded when the only pending item gets no answer once
+(a hub that hung, say): it was a request of a single item, and the note
+stays until the next push that goes through the whole queue. The cause is either a connection too slow for an item of its size (an
 item with 256 KiB of content needs about 70 kbit/s of uplink to arrive in 30
 seconds) or a hub that takes too long to answer; rein does not delete the
 item and does not skip it. `rein hub status` also shows a `requests:` line
 while requests are held to less than the full size.
 
-What this costs while the cause lasts: every push sends everything else
-first, then spends its 30 seconds on that item and ends `unreachable`, so
+What this costs while the cause lasts: every push sends what stands before
+that item in the queue, then spends its 30 seconds on it and ends `unreachable`, so
 `rein hub status` shows `unreachable` as the last result although the other
 items arrived (the pending count says how many are left: one, when that item
 is all that is waiting). Because such a push did not run to its end, the
@@ -1823,7 +1835,9 @@ failure.
   memories. It exits with 1 when anything differs or when a memory has no
   group of uploads behind it. There is no repair command: a difference means
   the database was changed outside rein or is damaged, and the remedy is a
-  backup.
+  backup. It compares rows of the database only and says nothing about the
+  files of the side indexes (see "What it does not remove" under
+  "Forgetting on a hub").
 - `rein hub server disable` takes the role off. It is refused while the hub
   holds a device, an upload record or a group. `rein hub server disable
   --purge` first removes all of them and every derived memory, in one
@@ -2077,7 +2091,10 @@ rewriting index segments can take seconds; `rein hub upload forget`, `device
 purge` and `disable --purge` run them before they return, and while
 something keeps them from finishing (someone is reading the database: a
 recall, the GUI, `rein hub server verify`) they try again for up to five
-seconds before they say what is left. The scrub runs for
+seconds before they say what is left. Their last try can take longer than
+that: it waits for the lock of the vector index for as long as a running
+server's rebuild of that index holds it, and each try waits about ten
+seconds while another process holds the writer of the Tantivy index. The scrub runs for
 a forget that was applied to an upload that held text or had been withdrawn,
 not for one that was stale or rejected, of an id the hub never saw, or of an
 upload that was forgotten already.
@@ -2154,6 +2171,14 @@ push, removal command or server start does it.
   not rewritten. The records stay (the index is not marked for a rebuild for
   a locked writer), and the text stays in the index's files until a later
   try finishes the recorded work.
+- Files of the Tantivy index that hold a forgotten document can outlive a
+  crash or an interrupted rebuild of that index although nothing is recorded
+  as left: the directory a rebuild was building or had moved aside when the
+  process was killed, and segment files that a write left unnamed when it
+  overlapped the moment a rebuild put its index in place. No search reads
+  them. They go with the next rebuild that succeeds: a server start (with
+  `[warmup].always_rebuild_side_indexes` at its default) or `rein doctor
+  --fix`. `rein hub server verify` does not look at these files.
 
 ### Vectors on a hub
 

@@ -241,10 +241,11 @@ at `POST /api/sync/push`. See "Running A Hub" in
     route every policy lets anyone reach, reads no body);
   - an HTTP/2 client that keeps answering pings keeps its connection, and an
     open connection is a slot of that bound: a caller who can reach the port
-    can hold slots for as long as it stays connected. The bound keeps the
-    process from running out of descriptors; it does not keep such a caller
-    from crowding others out. Put the hub behind a proxy that limits
-    connections per client if that matters;
+    can hold slots for as long as it stays connected. The bound keeps
+    connections that have one request in flight each from using up the
+    process's descriptors (what it does not count is in the next items); it
+    does not keep such a caller from crowding others out. Put the hub
+    behind a proxy that limits connections per client if that matters;
   - the bound counts one database connection per connection, and an HTTP/2
     connection (rein speaks HTTP/2 only to a client that starts with it in
     cleartext) can have many requests in flight. A device token cannot use
@@ -255,13 +256,33 @@ at `POST /api/sync/push`. See "Running A Hub" in
     `/oauth/token`, `/oauth/revoke`) open a database connection for any
     caller, and so does the check of every bearer that is not among those
     the server verified in the last 30 seconds (one that is not valid is
-    looked up each time it is sent), each for the length of one call
-    that does not wait for anything else, so at most one per thread of the
-    server at a time whatever the number of requests in flight. Beyond
-    that, the callers who can have more database connections open than the
-    bound counted, by many requests at once on one HTTP/2 connection, are
-    the owner and a client the owner approved; the server can then run out
-    of file descriptors and fail requests until they end. The table of all limits is under
+    looked up each time it is sent), each for the length of one
+    synchronous call, so at most one per worker thread of the server at a
+    time whatever the number of requests in flight. That call opens four
+    files (the database, its write-ahead log, its shared-memory file and
+    `<database>.migrate.lock`) and waits for the lock on the last one,
+    which another open holds while it checks or migrates the schema; it
+    waits for nothing else. These opens are bounded by the number of
+    worker threads only: they are not part of what the connection bound
+    reserves. Beyond that, the callers who can have more database
+    connections open than the bound counted, by many requests at once on
+    one HTTP/2 connection, are the owner and a client the owner approved.
+    When the process does run out of file descriptors, requests are
+    answered with errors until others end, and a request with a valid
+    OAuth bearer can be answered 401, because the bearer could not be
+    looked up;
+  - under `"oauth"` with rein's port reachable directly (no proxy that
+    speaks HTTP/1.1 to rein in front of it), memory is not bounded by
+    rein either. A caller without any credential can start HTTP/2 in
+    cleartext and open many streams on one connection (rein sets no
+    stream limit of its own; the default of the HTTP library applies),
+    and each request in flight to `/oauth/register`, `/oauth/token` or
+    `/oauth/revoke` may hold a body of up to 1 MiB (the default;
+    `REIN_REST_MAX_BODY_BYTES` changes it) for up to the 60 seconds a body
+    is given. The connection bound counts connections, not streams. The
+    remedy is a reverse proxy in front that speaks HTTP/1.1 to rein
+    ([Recipe F](02b-remote-mcp-deployment.md#recipe-f-a-reverse-proxy-in-front-of-a-hub)),
+    or `"bearer_required"`, under which those endpoints do not exist. The table of all limits is under
     [HTTP timeouts and the connection limit](02b-remote-mcp-deployment.md#http-timeouts-and-the-connection-limit).
 - What an enrolled device can make the hub do: one push per device is applied
   at a time, and at most as many as the machine has cores (two at least) over
