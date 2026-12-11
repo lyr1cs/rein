@@ -1946,7 +1946,9 @@ prints are the two arguments of `rein hub upload forget`.
 - One push per device is applied at a time, and over all devices at most as
   many as the machine has cores, and two at least. A push beyond either is
   answered 503 and applies nothing. A device sends one request at a time, so
-  its own pushes never meet the first bound.
+  its own pushes meet the first bound in one case only: a request it gave up
+  on after its timeout is still being applied when its next push arrives.
+  That push ends as unreachable and the one after it goes through.
 - A device that is answered 503 stops that push. So does one whose request
   was answered 200 with fewer results than it held items (the hub stopped
   at an item that found the database busy, or an item failed inside it):
@@ -2085,7 +2087,10 @@ forget`, `rein hub device purge`, or `rein hub server disable --purge`):
 - the document in the Tantivy index: the segments that held it are rewritten.
   This is what a forget costs; it grows with the index.
 
-The first four are done when the push is answered. The last two (the scrub)
+The first four are done when the push is answered, with one qualification:
+the overwritten pages are in the write-ahead log at that point, and the
+database file itself still holds the old pages until the log is checkpointed,
+which the scrub does. The last two (the scrub)
 run after the answer on the server, on a thread of their own, because
 rewriting index segments can take seconds; `rein hub upload forget`, `device
 purge` and `disable --purge` run them before they return, and while
@@ -2160,6 +2165,14 @@ push, removal command or server start does it.
   (`unembeddable:<memory id>`, a hash of the text) stays until the next vector
   backfill removes the records of deleted memories.
 - Identical text that another device uploaded stays, as that device's upload.
+- With `[ars] recall_synthesis_enabled` or `[ars] concept_summary_enabled`
+  on (both off by default), those features write the memory text they
+  were given to the cache files `synthesis_cache.jsonl` and
+  `concept_summary_cache.jsonl` in the queue directory. A forget does not
+  touch them. Entries older than `[ars.llm_judge] cache_ttl_secs` are
+  removed by the judge worker, which runs only with `[ars.llm_judge] enabled`
+  (off by default); without it the files keep what was written. Leave these
+  settings off on a hub.
 - Backups, file system snapshots, and whatever the storage keeps of
   overwritten or truncated blocks are outside rein's reach.
 - If another connection is reading the database when the scrub runs, the

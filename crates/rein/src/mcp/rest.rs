@@ -864,8 +864,8 @@ impl Drop for PushSlot {
 /// `None` while that device has a push in flight there, and while `most`
 /// pushes are in flight on that database: the request is then answered
 /// 503 without being applied, which a device takes as "try later". A
-/// device pushes one request at a time, so its own pushes never meet the
-/// first rule.
+/// device pushes one request at a time, so its own pushes meet the first
+/// rule only while a request it timed out on is still being applied.
 pub(crate) fn take_push_slot(
     path: &std::path::Path,
     device_id: &str,
