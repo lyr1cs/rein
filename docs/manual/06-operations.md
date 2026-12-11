@@ -1988,9 +1988,10 @@ prints are the two arguments of `rein hub upload forget`.
   1. On the hub: `rein hub device revoke <old name>`.
   2. On the hub: `rein hub device add <new name>`; note the token.
   3. On the device: `rein keys set REIN_HUB_TOKEN` with the new token.
-  4. On the device: `rein hub enable --hub <url> --reset`. A plain `rein hub
-     enable` uploads only what was pending, because the device still believes
-     the hub holds the rest.
+  4. On the device: `rein hub enable --hub <url> --reset`. After a plain
+     `rein hub enable` a memory that was uploaded before is sent again only
+     once it changes, because the device still believes the hub holds it;
+     the pending count it prints names every long-term memory all the same.
   5. On the device: `rein hub push`, again until `rein hub status` shows
      `pending: 0`. The pending count is what says the queue is drained, not
      the result of the push: a push that delivered everything it could can
@@ -2012,15 +2013,18 @@ prints are the two arguments of `rein hub upload forget`.
   that is gone had uploaded.
 - **A device that lost its database** (a failed disk, a reinstall without a
   backup) is added again in the same way, under a new name, and the old name
-  is purged once the new database has uploaded: steps 1 to 6 above, with a
-  plain `rein hub enable --hub <url>` in step 4. Do not enable the new
+  is purged once the new database has uploaded: steps 1 to 6 above as they
+  are written, `--reset` included. Do not enable the new
   database with the old token. The hub would take it for the same device,
   and every upload of the lost database would stay held under ids the new
   database does not know: the device can then neither withdraw nor forget
   them, and a memory it stores later with the same text and then forgets
   stays on the hub as the old upload. If that has happened, `rein hub origin`
-  and `rein hub upload forget` remove single uploads, or revoke, add and
-  purge as above. A database restored from a backup is a different case: it
+  shows a memory's uploads and `rein hub upload forget` removes one, or do
+  steps 1 to 6 now. The `--reset` in step 4 matters then: the new database has pushed
+  under the old name, after a plain `rein hub enable` it would send again
+  only what changes later, and the purge in step 6 would remove from the hub
+  everything else this device had sent. A database restored from a backup is a different case: it
   knows its ids, and `rein hub enable --hub <url> --reset` sends everything
   again.
 - **Moving a hub to another host.** Stop the server first, then copy the
@@ -2188,14 +2192,18 @@ push, removal command or server start does it.
   (`unembeddable:<memory id>`, a hash of the text) stays until the next vector
   backfill removes the records of deleted memories.
 - Identical text that another device uploaded stays, as that device's upload.
-- With `[ars] recall_synthesis_enabled` or `[ars] concept_summary_enabled`
-  on (both off by default), those features write the memory text they
-  were given to the cache files `synthesis_cache.jsonl` and
-  `concept_summary_cache.jsonl` in the queue directory. A forget does not
-  touch them. Entries older than `[ars.llm_judge] cache_ttl_secs` are
-  removed by the judge worker, which runs only with `[ars.llm_judge] enabled`
-  (off by default); without it the files keep what was written. Leave these
-  settings off on a hub.
+- With `[ars.llm_judge] enabled` together with `[ars] recall_synthesis_enabled`
+  or `[ars] concept_summary_enabled` (all off by default), the text those
+  features were given is written to `synthesis_cache.jsonl`,
+  `concept_summary_cache.jsonl` and `judge_queue.jsonl`, and with
+  `[ars.llm_judge.nightly_cron] enabled` (off by default) also to
+  `synthesis_cron_archive_<date>_0.jsonl`, all in `queue/<a hash of the
+  database path>/` under the hook buffer directory. A forget does not touch
+  these files, and on a hub nothing else empties them either: the worker
+  that drains the queue and drops old cache entries runs in the adaptive
+  pipeline, which does not run on a hub, and nothing removes an archive
+  file. Leave these settings off on a hub; if they were on, delete these
+  files.
 - A recall on the hub records the first 200 characters of its query
   (`feedback_events`) and caches the query's vector (`embed_cache`). A query
   that quotes a memory's text keeps that quote after the memory is forgotten.

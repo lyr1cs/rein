@@ -1518,9 +1518,11 @@ remote rein), you have two options:
    point to the same remote endpoint via custom connector (or stdio
    that calls `rein` over SSH, more complex). Single source of truth.
 
-There is no built-in distributed mode. The architectural answer for
-multi-machine memory sharing is "one rein instance accessed remotely
-by all clients", not "multiple rein instances syncing".
+Several machines that each keep their own database can also upload their
+long-term memories to one hub (hub sync; see "Hub Sync" and "Running A Hub"
+in the operations manual). That is a one-way upload into a pool, not a
+shared database: for clients that are to read and write the same memories,
+the answer is still one rein instance that all of them reach.
 
 ### Observability
 
