@@ -289,7 +289,9 @@ pub fn render_added(added: &AddedDevice) -> String {
         "Device `{}` added.\n\
          Its token, which rein keeps only a hash of and cannot be shown again:\n\n  {}\n\n\
          On that device: `rein keys set REIN_HUB_TOKEN` with this token, then `rein hub enable \
-         --hub <URL of this hub>`.\n",
+         --hub <URL of this hub>`. If that device has uploaded to this hub before, under \
+         another name, add `--reset`: without it a memory it uploaded before is sent again \
+         only once it changes, whatever the pending count says.\n",
         added.name, added.token
     )
 }
@@ -329,8 +331,12 @@ pub fn render_revoked(outcome: RevokeOutcome) -> String {
          What it uploaded stays, and stays behind its memories: no forget or edit reaches \
          those uploads any more, also not from the same machine once it is added again under \
          a new name.\n\
-         Next: `rein hub device purge <name>` removes them. Leave it out only if the hub is \
-         to keep what this device uploaded.\n"
+         Next: `rein hub device purge <name>` removes them. If the machine is added again \
+         under a new name, purge only after it has uploaded everything again (on that machine: \
+         `rein hub enable --hub <URL of this hub> --reset`, then `rein hub push` until \
+         `rein hub status` shows nothing pending): until then the purge removes memories \
+         only this device had uploaded. Leave the purge out only if \
+         the hub is to keep what this device uploaded.\n"
             .to_string()
     }
 }
@@ -870,6 +876,10 @@ mod tests {
         assert!(text.contains("laptop"));
         assert!(text.contains("cannot be shown again"), "{text}");
         assert!(text.contains("rein keys set REIN_HUB_TOKEN"), "{text}");
+        assert!(
+            text.contains("--reset"),
+            "a device that uploaded before needs it: {text}"
+        );
 
         assert_eq!(render_list(&[]), "No devices.\n");
         // A stored name is printed with its control characters escaped.
@@ -945,6 +955,10 @@ mod tests {
         assert!(
             revoked.contains("Next: `rein hub device purge"),
             "the purge is named as the next step: {revoked}"
+        );
+        assert!(
+            revoked.contains("purge only after it has uploaded everything again"),
+            "and when not to run it yet: {revoked}"
         );
         assert!(revoked.contains("forget"), "{revoked}");
         assert!(render_revoked(RevokeOutcome { already: true }).contains("already"));
