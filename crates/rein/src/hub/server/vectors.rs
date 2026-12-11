@@ -456,4 +456,47 @@ mod tests {
             assert!(!log.contains(text), "{text}: {log}");
         }
     }
+
+    /// A re-embedding of the whole store (`rein migrate --reindex`, or a
+    /// warmup after the model changed) names no memory either when one
+    /// text is refused or a vector comes back with the wrong size.
+    #[test]
+    fn a_reindex_logs_no_memory_id_text_or_path() {
+        let hub = hub();
+        hub.three_notes();
+        let (_, all) = hub.unvectored_and_all();
+        let refusing = EmbedderKind::Mock(
+            MockEmbedder::always(DIMS, vec![0.25; DIMS])
+                .rejecting_texts_containing("Thursdays")
+                .rejecting_with_status(reqwest::StatusCode::BAD_REQUEST),
+        );
+        let wrong_size = EmbedderKind::Mock(MockEmbedder::always(DIMS, vec![0.25; DIMS + 1]));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_, log) = logged(|| {
+            let store = hub.store();
+            for embedder in [&wrong_size, &refusing] {
+                let _ = runtime.block_on(crate::store::migrate::reindex_with_embedder(
+                    &store,
+                    &hub.config,
+                    embedder,
+                    crate::store::migrate::ReindexScope::All,
+                ));
+            }
+        });
+        assert!(log.contains("WARN"), "something was reported: {log}");
+        for id in &all {
+            assert!(!log.contains(id.as_str()), "a memory id: {log}");
+        }
+        for text in [
+            "Thursdays",
+            "VPN",
+            "hub.db",
+            hub.dir.path().to_str().unwrap(),
+        ] {
+            assert!(!log.contains(text), "{text}: {log}");
+        }
+    }
 }

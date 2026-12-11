@@ -240,6 +240,58 @@ fn every_store_write_entry_point_works_on_an_ordinary_database() {
     }
 }
 
+/// The guard's question is a read. Asked inside a write's own transaction
+/// ahead of the write, it makes that write fail at once while another
+/// process holds the write lock, where it otherwise waits for it. So the
+/// entry points that waited before the guard existed still wait.
+///
+/// The ones named below do not, for reasons of their own:
+/// - `store` called with no scope held asks inside its savepoint, so that
+///   the answer and the insert are one transaction. Its callers hold a
+///   scope (`store_with_dedup_*`, the QMD import), and then it waits.
+/// - consolidation and `store_knowledge_units_with_sources` read what they
+///   are about to rewrite inside their own transaction, as they did before.
+#[test]
+fn the_guard_makes_no_further_write_fail_on_a_held_write_lock() {
+    let mut failed = Vec::new();
+    for (name, write) in store_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ReinConfig::default();
+        let path = dir.path().join("memories.db");
+        let store = SqliteStore::new(
+            &path,
+            &config.embedding_model(),
+            config.embedding.dimensions,
+        )
+        .unwrap();
+        // `fill` also attaches the full-text table to this connection,
+        // which reads the database on a connection's first write.
+        let (a, b) = fill(&store);
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let result = write(&store, &a, &b);
+        release.join().unwrap();
+        if result.is_err() {
+            failed.push(name);
+        }
+    }
+    assert_eq!(
+        failed,
+        [
+            "store",
+            "consolidate",
+            "consolidate_topics_atomic",
+            "consolidate_snapshots_atomic",
+            "consolidate_by_ids_atomic",
+            "store_knowledge_units_with_sources",
+        ]
+    );
+}
+
 /// The role row is lost, the upload records are still there.
 #[test]
 fn upload_rows_without_a_role_still_refuse() {

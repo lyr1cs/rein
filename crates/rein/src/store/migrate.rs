@@ -42,8 +42,12 @@ pub async fn migrate_from_qmd<E: crate::types::Embedder>(
     config: &ReinConfig,
     embedder: Option<&E>,
 ) -> anyhow::Result<MigrationReport> {
-    // A hub imports nothing; refused before the source is opened.
-    store.refuse_on_hub()?;
+    // A hub imports nothing; refused before the source is opened. The scope
+    // is held for the whole import, so that `store` does not ask again
+    // inside each chunk's savepoint: a read there, ahead of the insert,
+    // makes the insert fail at once while another process holds the write
+    // lock, where it otherwise waits.
+    let _hub = store.guard_memory_write()?;
     // 1. Open QMD SQLite (read-only)
     let qmd_conn = rusqlite::Connection::open_with_flags(
         qmd_path,
@@ -593,11 +597,16 @@ pub(crate) async fn stage_reindex_embeddings(
                         Err(failure) if failure.rejected_alone => {
                             // Refused on its own: record it and leave it out
                             // of the new index instead of failing the run.
-                            tracing::warn!(
+                            // Size only: the id and the provider's error,
+                            // which can quote the request, at DEBUG.
+                            tracing::debug!(
                                 id,
+                                error = %failure.error,
+                                "reindex: the embedding provider refuses this memory"
+                            );
+                            tracing::warn!(
                                 chars = texts[i].chars().count(),
-                                "reindex: the embedding provider refuses this memory: {}",
-                                failure.error
+                                "reindex: the embedding provider refuses a memory"
                             );
                             page_refused.push((
                                 id.clone(),
@@ -610,11 +619,14 @@ pub(crate) async fn stage_reindex_embeddings(
                         }
                         Err(failure) => {
                             if per_memory_log {
-                                tracing::warn!(
+                                tracing::debug!(
                                     id,
+                                    error = %failure.error,
+                                    "reindex: memory could not be embedded"
+                                );
+                                tracing::warn!(
                                     chars = texts[i].chars().count(),
-                                    "reindex: memory could not be embedded: {}",
-                                    failure.error
+                                    "reindex: a memory could not be embedded"
                                 );
                             }
                             page_errors += 1;
@@ -622,8 +634,9 @@ pub(crate) async fn stage_reindex_embeddings(
                         }
                     };
                     if emb.len() != config.embedding.dimensions {
+                        tracing::debug!(id, "reindex: embedding of the wrong size");
                         tracing::warn!(
-                            "embedding for {id} has {} dims, expected {}",
+                            "reindex: an embedding has {} dims, expected {}",
                             emb.len(),
                             config.embedding.dimensions
                         );
@@ -1478,6 +1491,68 @@ mod tests {
 
     use super::*;
     use tempfile::NamedTempFile;
+
+    /// An import that meets another process's write waits for it, as every
+    /// other write does: the hub question is asked once before the chunks,
+    /// not inside each chunk's savepoint ahead of its insert, where the
+    /// read it takes would make the insert fail at once on a held lock.
+    #[tokio::test]
+    async fn a_qmd_import_waits_for_another_writer() {
+        let qmd_file = NamedTempFile::new().unwrap();
+        {
+            let conn = rusqlite::Connection::open(qmd_file.path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE documents (
+                    id INTEGER PRIMARY KEY, collection TEXT NOT NULL, path TEXT NOT NULL,
+                    title TEXT NOT NULL, hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE content (hash TEXT PRIMARY KEY, doc TEXT NOT NULL);
+                INSERT INTO content (hash, doc) VALUES ('h1', 'One document. It is stored.');
+                INSERT INTO documents (id, collection, path, title, hash, active)
+                    VALUES (1, 'notes', '/notes/a.md', 'A', 'h1', 1);",
+            )
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = ReinConfig::default();
+        let db = dir.path().join("memories.db");
+        let store =
+            SqliteStore::new(&db, &config.embedding_model(), config.embedding.dimensions).unwrap();
+
+        // A first import, so that the full-text table is already attached
+        // to this connection: attaching it reads the database, which is a
+        // matter of a connection's first write and not of this import.
+        let first = migrate_from_qmd(
+            qmd_file.path(),
+            &store,
+            &config,
+            None::<&crate::embed::EmbedderKind>,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.errors, 0);
+
+        // Another connection holds the write lock and lets go shortly after.
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            other.execute_batch("COMMIT").unwrap();
+        });
+
+        let report = migrate_from_qmd(
+            qmd_file.path(),
+            &store,
+            &config,
+            None::<&crate::embed::EmbedderKind>,
+        )
+        .await
+        .unwrap();
+        release.join().unwrap();
+
+        assert_eq!(report.errors, 0, "a chunk was not stored");
+        assert!(report.chunks_created >= 1);
+    }
 
     #[tokio::test]
     async fn test_migrate_qmd_mock() {
