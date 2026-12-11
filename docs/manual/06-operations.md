@@ -1893,12 +1893,13 @@ prints are the two arguments of `rein hub upload forget`.
   set the policy first.
 - Put TLS in front of the hub (a reverse proxy or a tunnel). The token and
   the memory text travel in the request. Use
-  [Recipe F: a reverse proxy in front of a hub](02b-remote-mcp-deployment.md#recipe-f-a-reverse-proxy-in-front-of-a-hub),
-  and not the other recipes of that page as they stand: some of them run
-  rein under `auth = "public"`, under which a hub does not start, and the
-  others have the proxy write its own `Authorization` header, which
-  replaces the device's token, so that every push is answered 401; the
-  nginx ones pass only `/mcp` on. List the host name devices use in
+  [Recipe F: a reverse proxy in front of a hub](02b-remote-mcp-deployment.md#recipe-f-a-reverse-proxy-in-front-of-a-hub).
+  Several other recipes of that page do not serve a hub as they stand: the
+  ones that run rein under `auth = "public"`, under which a hub does not
+  start; the proxy configurations that write their own `Authorization`
+  header, which replaces the device's token, so that every push is answered
+  401; and the nginx ones, which pass only `/mcp` on. Recipe F says which.
+  List the host name devices use in
   `[server].allowed_hosts`: without it the server answers only requests
   addressed to the host it listens on, and `rein doctor` notes it.
 - Revocation takes effect at the next request, and at the next item of a

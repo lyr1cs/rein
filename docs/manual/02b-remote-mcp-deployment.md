@@ -300,10 +300,11 @@ meet.
 | VPS + own domain | **C: Caddy / nginx + Let's Encrypt** | ~30 min | Permanent | Anything (basic_auth, OIDC, mTLS), or rein OAuth via Recipe E |
 | rein v0.30+ | **E: Built-in OAuth** | ~5 min after HTTPS exposure | Depends on tunnel | OAuth Authorization Code + PKCE |
 
-These recipes are for MCP connectors. A database that is a hub, which
-devices push to (`rein hub enable` on the device), needs
-[Recipe F](#recipe-f-a-reverse-proxy-in-front-of-a-hub); the recipes above
-do not serve one as they stand.
+These recipes are for MCP connectors. For a database that is a hub, which
+devices push to (`rein hub enable` on the device), read
+[Recipe F](#recipe-f-a-reverse-proxy-in-front-of-a-hub) first: the recipes
+that run rein under `auth = "public"` and the proxy configurations of
+Recipe C do not serve one as they stand.
 
 **Network gotcha noted across recipes:** several routers and corporate
 proxies intercept and remap `*.trycloudflare.com`, `*.ts.net`,
@@ -1177,16 +1178,23 @@ Verify locally before trying Claude:
 
 For a rein database that is a hub ([Running A Hub](06-operations.md#running-a-hub)):
 devices push to it with `POST /api/sync/push` (also `/v1/sync/push`), each
-with its own token in `Authorization: Bearer`. Recipes A to E are written
-for MCP connectors and do not serve a hub as they stand:
+with its own token in `Authorization: Bearer`. The recipes above are written
+for MCP connectors, and several of them do not serve a hub as they stand:
 
-- A hub does not start under `auth = "public"` or `"loopback_only"`, which
-  Caddyfile A, nginx A and the tunnel recipes use.
-- Caddyfile B and nginx B write their own `Authorization` header on the way
-  to rein. That replaces the device's token, and every push is answered 401.
-- The nginx recipes pass only `/mcp` on.
+- A hub does not start under `auth = "public"` or `"loopback_only"`.
+  Recipes A.0, A and B, and Caddyfile A and nginx A of Recipe C, run rein
+  under `"public"`.
+- Caddyfile B and nginx B of Recipe C write their own `Authorization`
+  header on the way to rein, and so does the bearer injection Recipe A
+  describes as its Option 1b. That replaces the device's token, and every
+  push is answered 401.
+- The nginx configurations of Recipe C pass only `/mcp` on.
 
-What a hub needs from the proxy is that it adds nothing and removes nothing:
+Recipe E, which runs rein under `auth = "oauth"`, serves a hub behind a
+tunnel or proxy that passes requests on unchanged, and so does the ngrok
+tunnel of Recipe D once rein runs under `"bearer_required"` or `"oauth"`.
+What every one of them has to keep to is this: the proxy adds nothing and
+removes nothing.
 
 **rein**, in `~/.rein/config.toml`, before the server starts:
 
@@ -1278,7 +1286,7 @@ on those paths it carries the device's token. Put the gate on the other
 paths only, in a block of their own, and leave `/api/sync/push` and
 `/v1/sync/push` as above.
 
-A tunnel (Recipes A and B) serves a hub too, with rein under
+A tunnel (Recipes A, B and D) serves a hub too, with rein under
 `bearer_required` or `oauth` instead of `public` and nothing at the edge
 that needs a login on the push paths: Cloudflare Access in front of them
 would turn a device away.
