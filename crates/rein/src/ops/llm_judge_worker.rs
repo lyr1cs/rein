@@ -1313,7 +1313,7 @@ fn reap_old_judge_call_ledger(store: &SqliteStore, retention_secs: i64) -> ReinR
 /// `cache_ttl_secs` as signed seconds. A value above `i64::MAX` means
 /// "practically forever"; a plain cast would wrap it negative and
 /// expire everything.
-fn ttl_secs_i64(ttl_secs: u64) -> i64 {
+pub(crate) fn ttl_secs_i64(ttl_secs: u64) -> i64 {
     i64::try_from(ttl_secs).unwrap_or(i64::MAX)
 }
 

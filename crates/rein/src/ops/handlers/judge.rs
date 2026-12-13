@@ -558,7 +558,7 @@ pub(crate) fn read_cache_entries_within_ttl(
                 continue;
             };
             let age = now.signed_duration_since(parsed.with_timezone(&chrono::Utc));
-            if age.num_seconds() > ttl as i64 {
+            if age.num_seconds() > crate::ops::llm_judge_worker::ttl_secs_i64(ttl) {
                 continue;
             }
         }
@@ -726,6 +726,21 @@ fn build_concept_summary_judge_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `cache_ttl_secs` above `i64::MAX` must keep fresh entries live
+    /// instead of wrapping negative and expiring every row.
+    #[test]
+    fn cache_lookup_huge_ttl_keeps_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.jsonl");
+        let stamped = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let row = serde_json::json!({ "synthesis_id": "s1", "stamped_at": stamped });
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let hits = read_cache_entries_within_ttl(&path, "synthesis_id", "s1", Some(u64::MAX));
+        assert_eq!(hits.len(), 1);
+        let expired = read_cache_entries_within_ttl(&path, "synthesis_id", "s1", Some(60));
+        assert!(expired.is_empty());
+    }
 
     /// Round-trip the synthesis params shape through JSON. Catches any
     /// future serde rename / tag drift on the params struct itself.
