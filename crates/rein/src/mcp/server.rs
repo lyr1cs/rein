@@ -525,6 +525,24 @@ pub(super) fn normalize_versioned_api_path<B>(req: &mut hyper::Request<B>) {
     }
 }
 
+/// An HTTP/2 request carries its host in the `:authority` pseudo-header,
+/// which arrives as the URI's authority, and may have no `Host` header. Copy
+/// that authority into `Host` so every later reader of the header (the OAuth
+/// metadata issuer among them) sees the same host the guard checked.
+fn fill_host_from_uri_authority<B>(req: &mut hyper::Request<B>) {
+    if req.headers().contains_key(hyper::header::HOST) {
+        return;
+    }
+    let Some(value) = req
+        .uri()
+        .authority()
+        .and_then(|authority| hyper::header::HeaderValue::from_str(authority.as_str()).ok())
+    else {
+        return;
+    };
+    req.headers_mut().insert(hyper::header::HOST, value);
+}
+
 fn request_has_browser_mutation_headers(headers: &hyper::HeaderMap) -> bool {
     headers.contains_key(hyper::header::ORIGIN) || headers.contains_key(SEC_FETCH_SITE)
 }
@@ -1246,6 +1264,7 @@ where
     let peer_is_loopback = peer_addr.ip().is_loopback();
     let mut req = req;
     normalize_versioned_api_path(&mut req);
+    fill_host_from_uri_authority(&mut req);
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let allowed_hosts = cfg.server.allowed_hosts.as_deref();
@@ -2474,6 +2493,35 @@ mod tests {
         assert_eq!(
             startup_auth_policy_warning(true, &config, crate::auth::AuthPolicy::Public),
             Some(StartupAuthPolicyWarning::ExplicitTokenIgnored)
+        );
+    }
+
+    // HTTP/2: no Host header, the host is in the URI authority. The OAuth
+    // issuer must come from that authority, not the loopback fallback.
+    #[test]
+    fn oauth_issuer_uses_uri_authority_without_host_header() {
+        let mut req = hyper::Request::builder()
+            .uri("https://rein.example.com/.well-known/oauth-authorization-server")
+            .body(())
+            .unwrap();
+        assert!(req.headers().get(hyper::header::HOST).is_none());
+        fill_host_from_uri_authority(&mut req);
+        let config = ReinConfig::default();
+        assert_eq!(
+            crate::auth::oauth::metadata::issuer_from_request(req.headers(), &config),
+            "https://rein.example.com"
+        );
+
+        // An existing Host header is left as it is.
+        let mut req = hyper::Request::builder()
+            .uri("https://other.example.com/x")
+            .header(hyper::header::HOST, "rein.example.com")
+            .body(())
+            .unwrap();
+        fill_host_from_uri_authority(&mut req);
+        assert_eq!(
+            req.headers().get(hyper::header::HOST).unwrap(),
+            "rein.example.com"
         );
     }
 

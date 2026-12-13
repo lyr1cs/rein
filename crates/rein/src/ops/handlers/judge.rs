@@ -816,7 +816,6 @@ mod tests {
         );
     }
 
-    /// Output JSON shape — `enqueued = false` + `skipped_reason` round-trips.
     #[test]
     fn failed_queue_append_reports_a_reason() {
         let failed = JudgeEnqueueResult::after_append(None);
@@ -829,6 +828,7 @@ mod tests {
         assert_eq!(ok.skipped_reason, None);
     }
 
+    /// Output JSON shape — `enqueued = false` + `skipped_reason` round-trips.
     #[test]
     fn judge_enqueue_result_skipped_to_json() {
         let r = JudgeEnqueueResult {

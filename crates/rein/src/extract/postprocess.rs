@@ -68,15 +68,16 @@ pub fn extract_date_keywords(content: &str) -> Vec<String> {
                 search_from = abs_pos + name.len();
 
                 // Whole word only: "dec" inside "decided" or "mar" inside
-                // "summary" is not a month.
+                // "summary" is not a month. Only Latin letters count as
+                // part of the word: "会议在March 15举行" names a month.
                 let before_alpha = lower[..abs_pos]
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_alphabetic());
+                    .is_some_and(|c| c.is_ascii_alphabetic());
                 let after_alpha = lower[search_from..]
                     .chars()
                     .next()
-                    .is_some_and(|c| c.is_alphabetic());
+                    .is_some_and(|c| c.is_ascii_alphabetic());
                 if before_alpha || after_alpha {
                     continue;
                 }
@@ -363,6 +364,14 @@ mod tests {
         assert!(!dates[0].starts_with("date:2019-"), "{dates:?}");
         assert_eq!(extract_nearby_year("of 2026"), Some(2026));
         assert_eq!(extract_nearby_year("and later 2019"), None);
+    }
+
+    // A month name written next to CJK text is still a whole word.
+    #[test]
+    fn month_next_to_cjk_text_is_a_date() {
+        let dates = extract_date_keywords("会议在March 15举行");
+        assert_eq!(dates.len(), 1, "{dates:?}");
+        assert!(dates[0].ends_with("-03-15"), "{dates:?}");
     }
 
     #[test]

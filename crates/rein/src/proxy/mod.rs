@@ -2583,9 +2583,6 @@ mod tests {
         buf.windows(4).position(|window| window == b"\r\n\r\n")
     }
 
-    /// v1.2 Phase 3 startup-auth resolution (codex R2 P2: explicit public on
-    /// loopback must win over an exported token; public is never honored off
-    /// loopback; default/bearer without token refuses startup).
     #[tokio::test]
     async fn m06_upstream_ws_handshake_times_out_on_silent_upstream() {
         // An upstream that accepts TCP but never answers the handshake.
@@ -2637,6 +2634,9 @@ mod tests {
         );
     }
 
+    /// v1.2 Phase 3 startup-auth resolution (codex R2 P2: explicit public on
+    /// loopback must win over an exported token; public is never honored off
+    /// loopback; default/bearer without token refuses startup).
     #[test]
     fn proxy_startup_auth_resolution_matrix() {
         use crate::config::ProxyAuthPolicyConfig as P;

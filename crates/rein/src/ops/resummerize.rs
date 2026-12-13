@@ -542,7 +542,10 @@ fn resummerize_one_inner(
     // If the canonical is no longer over the cap (keep-tail plus a later
     // delete could leave it below), clear the flag and skip.
     if canonical.content.is_empty() {
-        clear_flag(store, canonical_id, &claim.token)?;
+        // A claim taken over meanwhile is the new owner's to settle.
+        if clear_flag(store, canonical_id, &claim.token)? == 0 {
+            return Ok(Verdict::ClaimLost);
+        }
         return Ok(Verdict::Success);
     }
 
@@ -1626,6 +1629,47 @@ mod tests {
         assert!(record_exhaustion(&store, &id, "new-owner-token", 3).unwrap());
         assert_eq!(runs(&store), 1);
         assert_eq!(state(&store), (0, None));
+    }
+
+    #[test]
+    fn empty_canonical_with_a_lost_claim_reports_claim_lost() {
+        use crate::extract::llm::MockExtractor;
+        let store = SqliteStore::in_memory().unwrap();
+        let id = store.store(test_memory("canonical body")).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET content = '', needs_resummerize = 1, \
+                 in_progress_resummerize_at = 'new-owner-token' WHERE id = ?1",
+                rusqlite::params![&id],
+            )
+            .unwrap();
+        let extractor = ExtractorKind::Mock(MockExtractor::with_fixed_response(
+            "must never be requested",
+        ));
+        let claim = Claim {
+            canonical_id: id.clone(),
+            token: "old-token".to_string(),
+        };
+        let verdict = resummerize_one_inner(
+            &store,
+            &ReinConfig::default(),
+            &extractor,
+            &AdaptiveState::default(),
+            &claim,
+            usize::MAX,
+        )
+        .unwrap();
+        assert!(matches!(verdict, Verdict::ClaimLost));
+        let flag: (i64, Option<String>) = store
+            .conn()
+            .query_row(
+                "SELECT needs_resummerize, in_progress_resummerize_at FROM memories WHERE id = ?1",
+                rusqlite::params![&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(flag, (1, Some("new-owner-token".to_string())));
     }
 
     #[test]

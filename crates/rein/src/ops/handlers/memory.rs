@@ -629,6 +629,9 @@ impl IntoCliText for ConceptHistoryOutput {
 }
 
 fn parse_dt_start(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    // Surrounding blanks are not part of the date; the callers' blank check
+    // trims too, so " 2026-01-01" must parse here rather than be rejected.
+    let s = s.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&chrono::Utc));
     }
@@ -643,6 +646,9 @@ fn parse_dt_start(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 fn parse_dt_end(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    // Surrounding blanks are not part of the date; the callers' blank check
+    // trims too, so " 2026-01-01" must parse here rather than be rejected.
+    let s = s.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&chrono::Utc));
     }
@@ -1373,6 +1379,14 @@ mod tests {
                 "{from:?} {to:?}"
             );
         }
+    }
+
+    #[test]
+    fn time_bounds_ignore_surrounding_whitespace() {
+        assert_eq!(parse_dt_start(" 2026-01-01"), parse_dt_start("2026-01-01"));
+        assert!(parse_dt_start(" 2026-01-01").is_some());
+        assert_eq!(parse_dt_end("2026-01-01 "), parse_dt_end("2026-01-01"));
+        assert!(parse_dt_end("\t2026-01-01T12:00:00Z\n").is_some());
     }
 
     fn stored_keywords(runtime: &OpsRuntime, id: &str) -> Vec<String> {
