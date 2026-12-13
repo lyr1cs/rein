@@ -542,7 +542,7 @@ fn resummerize_one_inner(
     // If the canonical is no longer over the cap (keep-tail plus a later
     // delete could leave it below), clear the flag and skip.
     if canonical.content.is_empty() {
-        clear_flag(store, canonical_id)?;
+        clear_flag(store, canonical_id, &claim.token)?;
         return Ok(Verdict::Success);
     }
 
@@ -557,8 +557,13 @@ fn resummerize_one_inner(
         MAX_CONSECUTIVE_FAILURES,
     )?;
     if prior_failures >= MAX_CONSECUTIVE_FAILURES {
-        record_exhaustion(store, canonical_id, prior_failures)?;
-        return Ok(Verdict::Exhausted);
+        return Ok(
+            if record_exhaustion(store, canonical_id, &claim.token, prior_failures)? {
+                Verdict::Exhausted
+            } else {
+                Verdict::ClaimLost
+            },
+        );
     }
     let evidence: Vec<EvidenceEntry> = evidence_raw
         .iter()
@@ -1357,46 +1362,70 @@ fn mark_concepts_needing_refresh_for_canonical(
     Ok(count as u64)
 }
 
-/// Clear the `needs_resummerize` flag and release any claim on the row.
+/// Clear the `needs_resummerize` flag and release our claim on the row.
 /// Used on early-exit paths where no audit row is recorded (e.g. the row
-/// became empty between flagging and processing).
-fn clear_flag(store: &SqliteStore, canonical_id: &str) -> ReinResult<()> {
-    store.conn().execute(
+/// became empty between flagging and processing). Only acts while the row
+/// still carries our claim token: a worker whose stale claim was taken over
+/// must not clear the new owner's claim or a re-flag. Returns the number of
+/// rows changed (0 when the claim is no longer ours).
+fn clear_flag(store: &SqliteStore, canonical_id: &str, claim_token: &str) -> ReinResult<usize> {
+    let changed = store.conn().execute(
         "UPDATE memories \
          SET needs_resummerize = 0, in_progress_resummerize_at = NULL \
-         WHERE id = ?1",
-        rusqlite::params![canonical_id],
+         WHERE id = ?1 AND in_progress_resummerize_at = ?2",
+        rusqlite::params![canonical_id, claim_token],
     )?;
-    Ok(())
+    Ok(changed)
 }
 
+/// Retire the row after repeated failures: clear its flag and write an
+/// `Exhausted` audit row, both only while the claim is still ours.
+/// Returns `false` (and writes nothing) when the claim was lost.
 fn record_exhaustion(
     store: &SqliteStore,
     canonical_id: &str,
+    claim_token: &str,
     prior_failures: usize,
-) -> ReinResult<()> {
-    let exhaustion_row = ResummerizeRunRow {
-        id: ulid::Ulid::new().to_string(),
-        canonical_id: canonical_id.to_string(),
-        input_evidence_count: 0,
-        input_canonical_chars: 0,
-        output_chars: None,
-        output_hash: None,
-        target_bytes: 0,
-        status: ResummerizeRunStatus::Exhausted,
-        violations: Vec::new(),
-        error: Some(format!(
-            "cleared after {prior_failures} consecutive failures"
-        )),
-        llm_backend: None,
-        created_at: Utc::now(),
-        finished_at: Some(Utc::now()),
-    };
-    resummerize_audit::insert_resummerize_run(store.conn(), &exhaustion_row)?;
-    // clear_flag also clears in_progress_resummerize_at so the row is
-    // fully demoted from the work queue.
-    clear_flag(store, canonical_id)?;
-    Ok(())
+) -> ReinResult<bool> {
+    let conn = store.conn();
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result: ReinResult<bool> = (|| {
+        if clear_flag(store, canonical_id, claim_token)? == 0 {
+            return Ok(false);
+        }
+        let exhaustion_row = ResummerizeRunRow {
+            id: ulid::Ulid::new().to_string(),
+            canonical_id: canonical_id.to_string(),
+            input_evidence_count: 0,
+            input_canonical_chars: 0,
+            output_chars: None,
+            output_hash: None,
+            target_bytes: 0,
+            status: ResummerizeRunStatus::Exhausted,
+            violations: Vec::new(),
+            error: Some(format!(
+                "cleared after {prior_failures} consecutive failures"
+            )),
+            llm_backend: None,
+            created_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+        };
+        resummerize_audit::insert_resummerize_run(conn, &exhaustion_row)?;
+        Ok(true)
+    })();
+    match result {
+        Ok(owned) => {
+            if let Err(commit_err) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(commit_err.into());
+            }
+            Ok(owned)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 // ── LLM wiring ───────────────────────────────────────────────────────────────
@@ -1556,6 +1585,47 @@ mod tests {
             updated_at: Utc::now(),
             last_accessed: Utc::now(),
         }
+    }
+
+    #[test]
+    fn exhaustion_and_clear_leave_a_reassigned_claim_alone() {
+        let store = SqliteStore::in_memory().unwrap();
+        let id = store.store(test_memory("canonical body")).unwrap();
+        // A newer worker took the row over after our claim went stale.
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET needs_resummerize = 1, \
+                 in_progress_resummerize_at = 'new-owner-token' WHERE id = ?1",
+                rusqlite::params![&id],
+            )
+            .unwrap();
+        let runs = |store: &SqliteStore| -> i64 {
+            store
+                .conn()
+                .query_row("SELECT COUNT(*) FROM resummerize_runs", [], |r| r.get(0))
+                .unwrap()
+        };
+        let state = |store: &SqliteStore| -> (i64, Option<String>) {
+            store
+                .conn()
+                .query_row(
+                    "SELECT needs_resummerize, in_progress_resummerize_at FROM memories WHERE id = ?1",
+                    rusqlite::params![&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+
+        assert!(!record_exhaustion(&store, &id, "old-token", 3).unwrap());
+        assert_eq!(clear_flag(&store, &id, "old-token").unwrap(), 0);
+        assert_eq!(runs(&store), 0, "no audit row for a lost claim");
+        assert_eq!(state(&store), (1, Some("new-owner-token".to_string())));
+
+        // The owner itself still retires the row.
+        assert!(record_exhaustion(&store, &id, "new-owner-token", 3).unwrap());
+        assert_eq!(runs(&store), 1);
+        assert_eq!(state(&store), (0, None));
     }
 
     #[test]

@@ -642,31 +642,31 @@ fn eval_gates() -> Vec<MeasurementGate> {
 }
 
 fn collect_index_consistency(store: &SqliteStore) -> IndexConsistencyReport {
-    let active_memory_count = query_count(
-        store,
-        "SELECT COUNT(*) FROM memories WHERE status IN ('active','updated')",
-    );
-    let vector_row_count = query_count(store, "SELECT COUNT(*) FROM vec_memories");
-    let missing_embeddings = query_count(
-        store,
+    // The consistency counters are read with `try_query_count`: a failed
+    // query must not be reported as a zero count (and so as "ok").
+    let mut query_failed = false;
+    let mut count = |sql: &str| -> u64 {
+        try_query_count(store, sql).unwrap_or_else(|| {
+            query_failed = true;
+            0
+        })
+    };
+    let active_memory_count =
+        count("SELECT COUNT(*) FROM memories WHERE status IN ('active','updated')");
+    let vector_row_count = count("SELECT COUNT(*) FROM vec_memories");
+    let missing_embeddings = count(
         "SELECT COUNT(*)
            FROM memories m
            LEFT JOIN vec_memories v ON v.id = m.id
           WHERE m.status IN ('active','updated')
             AND v.id IS NULL",
     );
-    let orphan_embeddings = query_count(
-        store,
+    let orphan_embeddings = count(
         "SELECT COUNT(*)
            FROM vec_memories v
            LEFT JOIN memories m ON m.id = v.id
           WHERE m.id IS NULL",
     );
-    let status = if missing_embeddings == 0 && orphan_embeddings == 0 {
-        "ok"
-    } else {
-        "attention"
-    };
     // v0.35 T&M Phase 3 codex P2 v4: `store::migrate::reindex` SELECTs
     // every row from `memories` regardless of status, so the empty-store
     // check that gates the orphan repair advice must look at the total
@@ -674,7 +674,24 @@ fn collect_index_consistency(store: &SqliteStore) -> IndexConsistencyReport {
     // `active_memory_count` here would mis-flag a deprecated-only store
     // as un-fixable when `rein migrate --reindex` would in fact clear
     // the orphans.
-    let total_memory_count = query_count(store, "SELECT COUNT(*) FROM memories");
+    let total_memory_count = count("SELECT COUNT(*) FROM memories");
+    if query_failed {
+        return IndexConsistencyReport {
+            status: "unknown".to_string(),
+            active_memory_count,
+            vector_row_count,
+            missing_embeddings,
+            orphan_embeddings,
+            repair_advice: vec![
+                "index consistency could not be checked because a count query failed — run `rein doctor` to inspect the database and vector index".to_string(),
+            ],
+        };
+    }
+    let status = if missing_embeddings == 0 && orphan_embeddings == 0 {
+        "ok"
+    } else {
+        "attention"
+    };
     let repair_advice = build_index_consistency_repair_advice(
         total_memory_count,
         missing_embeddings,
@@ -777,11 +794,16 @@ fn count_table(store: &SqliteStore, table: &str) -> u64 {
 }
 
 fn query_count(store: &SqliteStore, sql: &str) -> u64 {
+    try_query_count(store, sql).unwrap_or(0)
+}
+
+/// A `COUNT(*)` result, or `None` when the query fails.
+fn try_query_count(store: &SqliteStore, sql: &str) -> Option<u64> {
     store
         .conn()
         .query_row(sql, [], |row| row.get::<_, i64>(0))
         .map(|n| n.max(0) as u64)
-        .unwrap_or(0)
+        .ok()
 }
 
 #[cfg(test)]
@@ -790,6 +812,19 @@ mod tests {
     use crate::config::ReinConfig;
     use crate::store::SqliteStore;
     use tempfile::tempdir;
+
+    #[test]
+    fn index_consistency_is_unknown_when_a_count_query_fails() {
+        let store = SqliteStore::in_memory().unwrap();
+        assert_eq!(collect_index_consistency(&store).status, "ok");
+        store
+            .conn()
+            .execute_batch("DROP TABLE vec_memories;")
+            .unwrap();
+        let report = collect_index_consistency(&store);
+        assert_eq!(report.status, "unknown");
+        assert!(!report.repair_advice.is_empty());
+    }
 
     #[test]
     fn trust_measurement_report_surfaces_eval_gates_and_observability() {

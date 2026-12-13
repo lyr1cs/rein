@@ -103,11 +103,19 @@ fn is_process_rein(pid: u32, saved_exe: &str) -> bool {
     true
 }
 
+/// Parse the PID line of a PID file. Only a positive value that fits a
+/// `pid_t` is a process id; 0 and values that wrap negative as `i32` would
+/// address a process group in `kill`, so they read as a stale file.
+fn parse_pid_line(line: &str) -> Option<u32> {
+    let pid: u32 = line.trim().parse().ok()?;
+    (pid != 0 && i32::try_from(pid).is_ok()).then_some(pid)
+}
+
 /// Read PID from file, verify it's still a rein process, and return PID if alive.
 pub fn is_running(name: &str) -> Option<u32> {
     let content = std::fs::read_to_string(pid_path(effective_pid_name(name))).ok()?;
     let mut lines = content.lines();
-    let pid: u32 = lines.next()?.trim().parse().ok()?;
+    let pid = lines.next().and_then(parse_pid_line)?;
     let saved_exe = lines.next().unwrap_or("");
 
     #[cfg(unix)]
@@ -500,5 +508,16 @@ mod tests {
         assert_eq!(effective_pid_name("gui"), "gui");
         assert_eq!(effective_pid_name("http"), "http");
         assert_eq!(effective_pid_name("proxy"), "proxy");
+    }
+
+    #[test]
+    fn pid_line_rejects_values_outside_pid_range() {
+        assert_eq!(parse_pid_line("1234\n"), Some(1234));
+        assert_eq!(parse_pid_line(" 2147483647 "), Some(i32::MAX as u32));
+        assert_eq!(parse_pid_line("0"), None);
+        assert_eq!(parse_pid_line("4294967295"), None);
+        assert_eq!(parse_pid_line("2147483648"), None);
+        assert_eq!(parse_pid_line("-1"), None);
+        assert_eq!(parse_pid_line("abc"), None);
     }
 }

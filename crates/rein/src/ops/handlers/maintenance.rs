@@ -18,6 +18,15 @@ fn default_canonicals_limit() -> usize {
     20
 }
 
+/// Upper bound for the `limit` of the canonical and evidence listings. The
+/// store binds the limit as an `i64`; a value past `i64::MAX` would wrap
+/// negative, which SQLite reads as "no limit".
+const MAX_LIST_LIMIT: usize = 10_000;
+
+fn capped_list_limit(limit: usize) -> usize {
+    limit.min(MAX_LIST_LIMIT)
+}
+
 #[derive(Args, Deserialize, JsonSchema, Debug, Clone)]
 pub struct CanonicalsParams {
     /// Maximum number of canonical memories to return.
@@ -100,7 +109,7 @@ impl OpsRuntime {
     )]
     pub fn canonicals(&self, params: CanonicalsParams) -> ReinResult<CanonicalsOutput> {
         self.with_store(|store| {
-            let canonicals = store.list_canonical_memories(params.limit)?;
+            let canonicals = store.list_canonical_memories(capped_list_limit(params.limit))?;
             Ok(CanonicalsOutput { canonicals })
         })
     }
@@ -187,7 +196,8 @@ impl OpsRuntime {
     pub fn evidence(&self, params: EvidenceParams) -> ReinResult<EvidenceOutput> {
         let canonical_id = params.canonical_id.clone();
         self.with_store(|store| {
-            let evidence = store.list_memory_evidence(&canonical_id, params.limit)?;
+            let evidence =
+                store.list_memory_evidence(&canonical_id, capped_list_limit(params.limit))?;
             Ok(EvidenceOutput {
                 canonical_id: canonical_id.clone(),
                 evidence,
@@ -1850,6 +1860,29 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         (OpsRuntime::for_cli(Arc::new(config)), tmp)
+    }
+
+    #[test]
+    fn list_limits_are_capped_below_i64_wrap() {
+        assert_eq!(capped_list_limit(20), 20);
+        assert_eq!(capped_list_limit(usize::MAX), MAX_LIST_LIMIT);
+        assert!(i64::try_from(capped_list_limit(usize::MAX)).unwrap() > 0);
+    }
+
+    #[test]
+    fn canonicals_and_evidence_accept_huge_limit() {
+        let (runtime, _tmp) = runtime_for_cleanup_test();
+        let out = runtime
+            .canonicals(CanonicalsParams { limit: usize::MAX })
+            .expect("canonicals");
+        assert!(out.canonicals.is_empty());
+        let out = runtime
+            .evidence(EvidenceParams {
+                canonical_id: "missing".into(),
+                limit: usize::MAX,
+            })
+            .expect("evidence");
+        assert!(out.evidence.is_empty());
     }
 
     // ── gc and the hub push that follows it ─────────────────────────────

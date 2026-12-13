@@ -253,7 +253,7 @@ fn credential_for(
             warning: None,
         };
     }
-    if let Some((path, value)) = config_field {
+    if let Some((path, value)) = config_field.filter(|(_, v)| !v.trim().is_empty()) {
         return CredentialSeed {
             id: format!("config:{path}"),
             kind: "config_file".into(),
@@ -547,11 +547,42 @@ fn transport_result(err: &reqwest::Error) -> ProbeResult {
     }
 }
 
+/// Whether a probe endpoint URL points at this machine. A loopback
+/// endpoint is reached directly; a system proxy cannot forward to it.
+fn endpoint_is_loopback(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(crate::hub::client::is_loopback_host))
+        .unwrap_or(false)
+}
+
+fn probe_endpoint(target: &ProbeTarget) -> Option<&str> {
+    match target {
+        ProbeTarget::GoogleModels { endpoint, .. }
+        | ProbeTarget::OpenAiModels { endpoint, .. }
+        | ProbeTarget::Supermemory { endpoint, .. } => Some(endpoint.as_str()),
+        ProbeTarget::Embedding => None,
+    }
+}
+
+/// The HTTP status in a provider error rendered by
+/// `provider_status_error` (`"<op> returned <status> ..."`). Other numbers in
+/// the message, such as embedding dimensions, are not statuses.
+fn http_status_from_error(msg: &str) -> Option<u16> {
+    let (_, rest) = msg.split_once(" returned ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse::<u16>()
+        .ok()
+        .filter(|n| (100..600).contains(n))
+}
+
 async fn run_probe(cfg: &ReinConfig, target: &ProbeTarget) -> ProbeResult {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .expect("reqwest client");
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5));
+    if probe_endpoint(target).is_some_and(endpoint_is_loopback) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().expect("reqwest client");
     let started = std::time::Instant::now();
     let finish = |status: &str, http: Option<u16>, detail: Option<String>| ProbeResult {
         status: status.to_string(),
@@ -615,14 +646,11 @@ async fn run_probe(cfg: &ReinConfig, target: &ProbeTarget) -> ProbeResult {
                 Err(e) => {
                     // Error strings are already content-free (provider_status_error).
                     let msg = e.to_string();
-                    let http = msg
-                        .split(|c: char| !c.is_ascii_digit())
-                        .filter_map(|w| w.parse::<u16>().ok())
-                        .find(|n| (100..600).contains(n));
+                    let http = http_status_from_error(&msg);
                     let status = match http {
+                        _ if msg.contains("dimension mismatch") => "dimension_mismatch",
                         Some(400 | 401 | 403) => "unauthorized",
                         Some(_) => "error",
-                        None if msg.contains("dimension mismatch") => "dimension_mismatch",
                         None => "unreachable",
                     };
                     let detail = msg
@@ -1353,5 +1381,45 @@ mod tests {
         .to_cli_text();
         assert!(json.contains("\"surfaces\""));
         assert!(!json.contains("AIzaSyTESTKEY"));
+    }
+
+    #[test]
+    fn blank_config_file_key_is_not_a_credential() {
+        clear_env();
+        let cfg = ReinConfig::load_from_str(
+            "[extract]\nprovider = \"google\"\n[extract.google]\nmodel = \"gemini-3.5-flash-lite\"\napi_key = \"   \"\n",
+        )
+        .unwrap();
+        let report = collect(&cfg, None);
+        assert!(
+            !report
+                .credentials
+                .iter()
+                .any(|c| c.id == "config:extract.google.api_key" && c.present),
+            "a blank api_key must not count as a configured credential"
+        );
+    }
+
+    #[test]
+    fn http_status_is_read_only_from_the_returned_pattern() {
+        assert_eq!(
+            http_status_from_error("embed API returned 401 Unauthorized (body 3 chars)"),
+            Some(401)
+        );
+        assert_eq!(
+            http_status_from_error("dimension mismatch: expected 384 dimensions, got 512"),
+            None
+        );
+        assert_eq!(http_status_from_error("connection refused"), None);
+    }
+
+    #[test]
+    fn loopback_endpoints_are_detected() {
+        assert!(endpoint_is_loopback("http://127.0.0.1:9/v1"));
+        assert!(endpoint_is_loopback("http://localhost:11434/v1"));
+        assert!(endpoint_is_loopback("http://[::1]:8000/v1"));
+        assert!(!endpoint_is_loopback("https://api.openai.com/v1"));
+        assert!(!endpoint_is_loopback("http://localhost.example.com/v1"));
+        assert!(!endpoint_is_loopback("not a url"));
     }
 }

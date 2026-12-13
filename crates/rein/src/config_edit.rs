@@ -263,6 +263,11 @@ pub fn apply_set_provider(
             req.surface, loc.section, loc.provider_key
         ));
     }
+    if matches!(provider.as_str(), "none" | "inherit") && table_fields_given {
+        return Err(format!(
+            "provider '{provider}' has no provider table; --model/--endpoint/--api-key-env and the other table options need a concrete provider"
+        ));
+    }
     let embedding_only_given = req.dimensions.is_some()
         || req.send_dimensions.is_some()
         || req.encoding.is_some()
@@ -506,6 +511,20 @@ mod tests {
             provider: provider.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn none_or_inherit_with_table_options_is_rejected() {
+        for provider in ["none", "inherit"] {
+            let mut r = req("extract", provider);
+            r.model = Some("m".into());
+            let err = apply_set_provider("", &r).unwrap_err();
+            assert!(err.contains("no provider table"), "{provider}: {err}");
+            let mut r = req("embedding", provider);
+            r.endpoint = Some("http://127.0.0.1:1/v1".into());
+            assert!(apply_set_provider("", &r).is_err(), "{provider}");
+        }
+        assert!(apply_set_provider("", &req("extract", "none")).is_ok());
     }
 
     #[test]

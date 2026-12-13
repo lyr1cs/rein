@@ -85,6 +85,8 @@ pub struct JudgeEnqueueResult {
     ///   `"concept_summary_id_expired_or_unknown"` for the Cap A op) —
     ///   no matching cache entry in the 10-min TTL window. J7
     ///   (stamp-time snapshot) forbids silent live-row rehydration.
+    /// * `"queue_write_failed"` — the append to the on-disk judge queue
+    ///   failed.
     ///
     /// **Reserved-but-not-emitted** values (per spec §9.1 enum, may be
     /// surfaced by `worker_drop_log` / `judge_call_ledger` but never by
@@ -93,6 +95,21 @@ pub struct JudgeEnqueueResult {
     /// HTTP-call time inside the worker (`reserve_call`); a pre-enqueue
     /// read-only check would re-introduce the J2 TOCTOU race.
     pub skipped_reason: Option<String>,
+}
+
+impl JudgeEnqueueResult {
+    /// The result of an append to the judge queue: enqueued at
+    /// `queue_position`, or not enqueued with `"queue_write_failed"` when the
+    /// append failed.
+    fn after_append(queue_position: Option<u32>) -> Self {
+        Self {
+            enqueued: queue_position.is_some(),
+            queue_position,
+            skipped_reason: queue_position
+                .is_none()
+                .then(|| "queue_write_failed".to_string()),
+        }
+    }
 }
 
 impl IntoJson for JudgeEnqueueResult {
@@ -272,11 +289,7 @@ impl OpsRuntime {
             }
         };
 
-        Ok(JudgeEnqueueResult {
-            enqueued: queue_position.is_some(),
-            queue_position,
-            skipped_reason: None,
-        })
+        Ok(JudgeEnqueueResult::after_append(queue_position))
     }
 
     #[op(
@@ -363,11 +376,7 @@ impl OpsRuntime {
             }
         };
 
-        Ok(JudgeEnqueueResult {
-            enqueued: queue_position.is_some(),
-            queue_position,
-            skipped_reason: None,
-        })
+        Ok(JudgeEnqueueResult::after_append(queue_position))
     }
 }
 
@@ -793,6 +802,18 @@ mod tests {
     }
 
     /// Output JSON shape — `enqueued = false` + `skipped_reason` round-trips.
+    #[test]
+    fn failed_queue_append_reports_a_reason() {
+        let failed = JudgeEnqueueResult::after_append(None);
+        assert!(!failed.enqueued);
+        assert_eq!(failed.skipped_reason.as_deref(), Some("queue_write_failed"));
+        assert_eq!(failed.to_markdown(), "judge skipped: queue_write_failed");
+        let ok = JudgeEnqueueResult::after_append(Some(3));
+        assert!(ok.enqueued);
+        assert_eq!(ok.queue_position, Some(3));
+        assert_eq!(ok.skipped_reason, None);
+    }
+
     #[test]
     fn judge_enqueue_result_skipped_to_json() {
         let r = JudgeEnqueueResult {

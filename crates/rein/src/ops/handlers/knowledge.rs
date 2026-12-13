@@ -1036,35 +1036,8 @@ impl OpsRuntime {
             // surfaces can echo it through feedback events into the right
             // adaptive bucket. When source memories have no clusters or
             // the concept has none, returns None (gate cold-start path).
-            let representative_cluster_id: Option<i64> = if concept.source_memory_ids.is_empty() {
-                None
-            } else {
-                let placeholders = (0..concept.source_memory_ids.len())
-                    .map(|_| "?")
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!(
-                    "SELECT cluster_id FROM memories \
-                     WHERE id IN ({placeholders}) AND cluster_id IS NOT NULL"
-                );
-                let mut counts: std::collections::HashMap<i64, usize> =
-                    std::collections::HashMap::new();
-                if let Ok(mut stmt) = store.conn().prepare(&sql) {
-                    let rows = stmt.query_map(
-                        rusqlite::params_from_iter(concept.source_memory_ids.iter()),
-                        |row| row.get::<_, Option<i64>>(0),
-                    );
-                    if let Ok(rows) = rows {
-                        for cid in rows.flatten().flatten() {
-                            *counts.entry(cid).or_insert(0) += 1;
-                        }
-                    }
-                }
-                counts
-                    .into_iter()
-                    .max_by_key(|(_, n)| *n)
-                    .map(|(cid, _)| cid)
-            };
+            let representative_cluster_id =
+                representative_cluster_id(store.conn(), &concept.source_memory_ids);
 
             // v0.27 R2 P2 fix: consult the Cap A adaptive gate when caller
             // supplies query context. v0.27 R6 P2 fix: also use the
@@ -1250,11 +1223,70 @@ impl OpsRuntime {
     }
 }
 
+/// The most common `cluster_id` among `memory_ids` (ties go to the smallest
+/// id, so the answer does not depend on hash order). Ids are looked up in
+/// chunks so a long source list stays under SQLite's bound-parameter limit.
+fn representative_cluster_id(conn: &rusqlite::Connection, memory_ids: &[String]) -> Option<i64> {
+    const CHUNK: usize = 500;
+    let mut counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for chunk in memory_ids.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT cluster_id FROM memories \
+             WHERE id IN ({placeholders}) AND cluster_id IS NOT NULL"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+            row.get::<_, Option<i64>>(0)
+        });
+        if let Ok(rows) = rows {
+            for cid in rows.flatten().flatten() {
+                *counts.entry(cid).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(cid, n)| (*n, std::cmp::Reverse(*cid)))
+        .map(|(cid, _)| cid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn representative_cluster_id_breaks_ties_and_handles_long_lists() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE memories (id TEXT PRIMARY KEY, cluster_id INTEGER);")
+            .unwrap();
+        conn.execute_batch("INSERT INTO memories VALUES ('a', 9), ('b', 4), ('c', NULL);")
+            .unwrap();
+        let ids: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        for _ in 0..20 {
+            assert_eq!(representative_cluster_id(&conn, &ids), Some(4));
+        }
+
+        // More ids than one statement can bind; the majority sits past the
+        // first chunk.
+        let mut long: Vec<String> = (0..1200).map(|i| format!("m{i}")).collect();
+        {
+            let mut stmt = conn
+                .prepare("INSERT INTO memories VALUES (?1, ?2)")
+                .unwrap();
+            for (i, id) in long.iter().enumerate() {
+                let cluster = if i < 100 { 1 } else { 2 };
+                stmt.execute(rusqlite::params![id, cluster]).unwrap();
+            }
+        }
+        long.push("a".into());
+        assert_eq!(representative_cluster_id(&conn, &long), Some(2));
+        assert_eq!(representative_cluster_id(&conn, &[]), None);
+    }
 
     // ── F2 wire-compat regression tests ─────────────────────────────────────
 

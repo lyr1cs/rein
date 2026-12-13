@@ -2132,6 +2132,10 @@ impl ReinConfig {
         // Determine config file path
         let config_path = config_file_path();
 
+        // The legacy auth migrations in `merge_toml` consult the secrets
+        // file as well as the process environment.
+        config.secrets = secrets.clone();
+
         // Merge TOML file if it exists
         if config_path.exists() {
             let contents = std::fs::read_to_string(&config_path)?;
@@ -2449,9 +2453,12 @@ impl ReinConfig {
         }
 
         // Validate search config
-        if self.search.cc_alpha < 0.0 || self.search.cc_alpha > 1.0 {
+        if !self.search.cc_alpha.is_finite()
+            || self.search.cc_alpha < 0.0
+            || self.search.cc_alpha > 1.0
+        {
             anyhow::bail!(
-                "search.cc_alpha must be in [0.0, 1.0], got {}",
+                "search.cc_alpha must be finite and in [0.0, 1.0], got {}",
                 self.search.cc_alpha
             );
         }
@@ -2465,15 +2472,15 @@ impl ReinConfig {
             );
         }
         // Validate decay config
-        if self.decay.base_lambda <= 0.0 {
+        if !self.decay.base_lambda.is_finite() || self.decay.base_lambda <= 0.0 {
             anyhow::bail!(
-                "decay.base_lambda must be positive, got {}",
+                "decay.base_lambda must be finite and positive, got {}",
                 self.decay.base_lambda
             );
         }
-        if self.decay.prune_threshold < 0.0 {
+        if !self.decay.prune_threshold.is_finite() || self.decay.prune_threshold < 0.0 {
             anyhow::bail!(
-                "decay.prune_threshold must be non-negative, got {}",
+                "decay.prune_threshold must be finite and non-negative, got {}",
                 self.decay.prune_threshold
             );
         }
@@ -2484,15 +2491,21 @@ impl ReinConfig {
 
         // Validate cleanup config
         let c = &self.cleanup;
-        if c.vec_dedup_strong_threshold < 0.0 || c.vec_dedup_strong_threshold > 1.0 {
+        if !c.vec_dedup_strong_threshold.is_finite()
+            || c.vec_dedup_strong_threshold < 0.0
+            || c.vec_dedup_strong_threshold > 1.0
+        {
             anyhow::bail!(
-                "cleanup.vec_dedup_strong_threshold must be in [0.0, 1.0], got {}",
+                "cleanup.vec_dedup_strong_threshold must be finite and in [0.0, 1.0], got {}",
                 c.vec_dedup_strong_threshold
             );
         }
-        if c.vec_dedup_weak_threshold < 0.0 || c.vec_dedup_weak_threshold > 1.0 {
+        if !c.vec_dedup_weak_threshold.is_finite()
+            || c.vec_dedup_weak_threshold < 0.0
+            || c.vec_dedup_weak_threshold > 1.0
+        {
             anyhow::bail!(
-                "cleanup.vec_dedup_weak_threshold must be in [0.0, 1.0], got {}",
+                "cleanup.vec_dedup_weak_threshold must be finite and in [0.0, 1.0], got {}",
                 c.vec_dedup_weak_threshold
             );
         }
@@ -3748,6 +3761,8 @@ fn dirs_config_path() -> PathBuf {
 /// `toml::Value` table and overlaying it field-by-field so that missing keys
 /// in the file keep their default values.
 fn merge_toml(base: ReinConfig, toml_str: &str) -> anyhow::Result<ReinConfig> {
+    // `secrets` is not part of the TOML; carry it across the round trip.
+    let secrets = base.secrets.clone();
     // Serialize defaults to a toml::Value table
     let default_toml = toml::to_string(&serde_to_value(&base)?)?;
     let mut base_val: toml::Value = toml::from_str(&default_toml)?;
@@ -3764,15 +3779,30 @@ fn merge_toml(base: ReinConfig, toml_str: &str) -> anyhow::Result<ReinConfig> {
     // `[server].auth` policy before serde decode (the field was removed
     // from ServerConfig + `deny_unknown_fields` would otherwise reject the
     // load). See `migrate_legacy_server_auth` for the mapping rules.
-    migrate_legacy_server_auth(&mut base_val)?;
+    migrate_legacy_server_auth(&mut base_val, &secrets)?;
 
     // v1.2 Phase 3 (proxy-side): same treatment for the removed
     // `[proxy].allow_unauthenticated_loopback` bool.
-    migrate_legacy_proxy_auth(&mut base_val)?;
+    migrate_legacy_proxy_auth(&mut base_val, &secrets)?;
 
     // Deserialize the merged table back into ReinConfig
-    let merged: ReinConfig = base_val.try_into()?;
+    let mut merged: ReinConfig = base_val.try_into()?;
+    merged.secrets = secrets;
     Ok(merged)
+}
+
+/// A secret for the legacy auth migrations: non-blank process env first,
+/// then the secrets file, matching `ReinConfig::secret`.
+fn migration_secret(
+    secrets: &std::collections::BTreeMap<String, String>,
+    env_name: &str,
+) -> Option<String> {
+    nonempty_env(env_name).or_else(|| {
+        secrets
+            .get(env_name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
 }
 
 /// v0.35 Phase 3 — TOML load-time migration of the removed
@@ -3795,7 +3825,10 @@ fn merge_toml(base: ReinConfig, toml_str: &str) -> anyhow::Result<ReinConfig> {
 ///   reported FAIL for this (the bool could not take effect anyway); fail
 ///   the load with a clear migration message instead of letting an
 ///   ambiguous startup proceed.
-fn migrate_legacy_server_auth(val: &mut toml::Value) -> anyhow::Result<()> {
+fn migrate_legacy_server_auth(
+    val: &mut toml::Value,
+    secrets: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
     let Some(server_table) = val.get_mut("server").and_then(|v| v.as_table_mut()) else {
         return Ok(());
     };
@@ -3815,7 +3848,7 @@ fn migrate_legacy_server_auth(val: &mut toml::Value) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let has_token = nonempty_env("REIN_HTTP_TOKEN").is_some();
+    let has_token = migration_secret(secrets, "REIN_HTTP_TOKEN").is_some();
     // The effective bind at runtime is `REIN_SSE_BIND` env (applied later in
     // `load()`) when set, falling back to the TOML `[server].sse_bind`,
     // falling back to the loopback default. Reading the env var here means
@@ -3888,7 +3921,10 @@ fn migrate_legacy_server_auth(val: &mut toml::Value) -> anyhow::Result<()> {
 /// The effective bind honors the `REIN_PROXY_BIND` env override (same lesson
 /// as REIN_SSE_BIND on the server migration: a stale loopback TOML default
 /// must not silently migrate to `public` under an env-overridden bind).
-fn migrate_legacy_proxy_auth(val: &mut toml::Value) -> anyhow::Result<()> {
+fn migrate_legacy_proxy_auth(
+    val: &mut toml::Value,
+    secrets: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
     let Some(proxy_table) = val.get_mut("proxy").and_then(|v| v.as_table_mut()) else {
         return Ok(());
     };
@@ -3906,8 +3942,10 @@ fn migrate_legacy_proxy_auth(val: &mut toml::Value) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    // Matches `run_proxy`: REIN_PROXY_TOKEN from the process environment,
+    // else the owner token from the environment or the secrets file.
     let has_token = nonempty_env("REIN_PROXY_TOKEN")
-        .or_else(|| nonempty_env("REIN_HTTP_TOKEN"))
+        .or_else(|| migration_secret(secrets, "REIN_HTTP_TOKEN"))
         .is_some();
     let bind = nonempty_env("REIN_PROXY_BIND").unwrap_or_else(|| {
         proxy_table
@@ -5104,6 +5142,77 @@ api_key = "test-sync-key"
                 .is_ok(),
             "fallback store must remain usable"
         );
+    }
+
+    fn base_with_secret(key: &str, value: &str) -> ReinConfig {
+        let mut base = ReinConfig::default();
+        base.secrets.insert(key.into(), value.into());
+        base
+    }
+
+    #[test]
+    #[serial_test::serial(global_state)]
+    fn legacy_server_auth_migration_sees_token_in_secrets_file() {
+        let _token = EnvGuard::remove("REIN_HTTP_TOKEN");
+        let _bind = EnvGuard::remove("REIN_SSE_BIND");
+        let merged = merge_toml(
+            base_with_secret("REIN_HTTP_TOKEN", "file-token"),
+            "[server]\nallow_unauthenticated_loopback = true\n",
+        )
+        .expect("legacy config should merge");
+        assert_eq!(merged.server.auth, Some(AuthPolicyConfig::BearerRequired));
+        assert_eq!(
+            merged.secrets.get("REIN_HTTP_TOKEN").map(String::as_str),
+            Some("file-token")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(global_state)]
+    fn legacy_proxy_auth_migration_sees_token_in_secrets_file() {
+        let _t1 = EnvGuard::remove("REIN_PROXY_TOKEN");
+        let _t2 = EnvGuard::remove("REIN_HTTP_TOKEN");
+        let _bind = EnvGuard::remove("REIN_PROXY_BIND");
+        let merged = merge_toml(
+            base_with_secret("REIN_HTTP_TOKEN", "file-token"),
+            "[proxy]\nallow_unauthenticated_loopback = true\n",
+        )
+        .expect("legacy config should merge");
+        assert_eq!(
+            merged.proxy.auth,
+            Some(ProxyAuthPolicyConfig::BearerRequired)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(global_state)]
+    fn legacy_server_auth_migration_blank_secret_is_no_token() {
+        let _token = EnvGuard::remove("REIN_HTTP_TOKEN");
+        let _bind = EnvGuard::remove("REIN_SSE_BIND");
+        let merged = merge_toml(
+            base_with_secret("REIN_HTTP_TOKEN", "  "),
+            "[server]\nallow_unauthenticated_loopback = true\n",
+        )
+        .expect("legacy config should merge");
+        assert_eq!(merged.server.auth, Some(AuthPolicyConfig::Public));
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_float_settings() {
+        for toml in [
+            "[search]\ncc_alpha = nan\n",
+            "[decay]\nbase_lambda = nan\n",
+            "[decay]\nbase_lambda = inf\n",
+            "[decay]\nprune_threshold = nan\n",
+            "[decay]\nprune_threshold = inf\n",
+            "[cleanup]\nvec_dedup_strong_threshold = nan\n",
+            "[cleanup]\nvec_dedup_weak_threshold = nan\n",
+        ] {
+            let err = ReinConfig::load_from_str(toml)
+                .err()
+                .unwrap_or_else(|| panic!("{toml:?} must be rejected"));
+            assert!(err.to_string().contains("finite"), "{toml:?}: {err}");
+        }
     }
 }
 

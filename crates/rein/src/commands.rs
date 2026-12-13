@@ -199,6 +199,9 @@ pub fn handle_export(
     topic: Option<String>,
     output: Option<String>,
 ) -> anyhow::Result<()> {
+    if !matches!(format.as_str(), "json" | "csv" | "md") {
+        anyhow::bail!("unknown export format '{format}', use json, csv, or md");
+    }
     let store = config.open_store()?;
     let topics = if let Some(ref t) = topic {
         vec![t.clone()]
@@ -257,10 +260,7 @@ pub fn handle_export(
             }
             parts.join("\n")
         }
-        _ => {
-            eprintln!("Unknown format '{}', use json, csv, or md", format);
-            return Ok(());
-        }
+        other => anyhow::bail!("unknown export format '{other}', use json, csv, or md"),
     };
 
     if let Some(ref path) = output {
@@ -1049,6 +1049,27 @@ pub fn handle_providers_vendors(json: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_with_unknown_format_is_an_error() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let mut config = ReinConfig::default();
+        config.database.path = tmp
+            .path()
+            .join("memories.db")
+            .to_string_lossy()
+            .into_owned();
+        let out = tmp.path().join("out.txt");
+        let err = handle_export(
+            &config,
+            "bogus".into(),
+            None,
+            Some(out.to_string_lossy().into_owned()),
+        )
+        .expect_err("unknown format must fail");
+        assert!(err.to_string().contains("unknown export format"), "{err}");
+        assert!(!out.exists());
+    }
 
     fn hub_options(url: &str) -> rein::hub::admin::EnableOptions {
         rein::hub::admin::EnableOptions {

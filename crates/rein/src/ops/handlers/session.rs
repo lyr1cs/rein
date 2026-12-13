@@ -172,7 +172,18 @@ impl OpsRuntime {
         let is_subagent = params.is_subagent.unwrap_or(false);
         let async_mode = params.async_mode.unwrap_or(false);
 
-        let report = match (params.turns, params.content) {
+        let started_at = params
+            .started_at
+            .as_deref()
+            .and_then(parse_datetime)
+            .or_else(|| params.started_at.as_deref().and_then(parse_datetime_end));
+        let source_label = Some(self.surface_source_label().to_string());
+        // An empty `turns` list next to `content` does not override it.
+        let turns = match (params.turns, &params.content) {
+            (Some(turns), Some(_)) if turns.is_empty() => None,
+            (turns, _) => turns,
+        };
+        let session_turns = match (turns, params.content) {
             (Some(turns), _) => {
                 let total_chars: usize = turns.iter().map(|t| t.role.len() + t.content.len()).sum();
                 if total_chars > INGEST_SESSION_MAX_CHARS {
@@ -189,50 +200,13 @@ impl OpsRuntime {
                     ))
                     .with_kind(crate::types::OpsErrorKind::BadRequest));
                 }
-                let started_at = params
-                    .started_at
-                    .as_deref()
-                    .and_then(parse_datetime)
-                    .or_else(|| params.started_at.as_deref().and_then(parse_datetime_end));
-                let session = SessionIngest {
-                    schema_version: 1,
-                    artifact_kind: "session".to_string(),
-                    session_id: params.session_id,
-                    title: params.title,
-                    started_at,
-                    ended_at: None,
-                    summary: params.summary,
-                    source_agent: agent_label.clone(),
-                    source_label: Some(self.surface_source_label().to_string()),
-                    compact_summary: params.compact_summary,
-                    tool_outputs: params.tool_outputs.unwrap_or_default(),
-                    turns: turns
-                        .into_iter()
-                        .map(|t| SessionTurn {
-                            role: t.role,
-                            content: t.content,
-                        })
-                        .collect(),
-                };
-                let cfg = self.config.as_ref().clone();
-                if async_mode {
-                    crate::ops::queue_ingest_session(
-                        &cfg,
-                        &session,
-                        agent_label.as_deref(),
-                        is_subagent,
-                        crate::ops::IngestSource::Caller(caller),
-                    )?
-                } else {
-                    crate::ops::ingest_session_report(
-                        &cfg,
-                        &session,
-                        agent_label.as_deref(),
-                        is_subagent,
-                        &caller,
-                    )
-                    .await?
-                }
+                turns
+                    .into_iter()
+                    .map(|t| SessionTurn {
+                        role: t.role,
+                        content: t.content,
+                    })
+                    .collect::<Vec<_>>()
             }
             (None, Some(content)) => {
                 if content.len() > INGEST_SESSION_MAX_CHARS {
@@ -242,25 +216,20 @@ impl OpsRuntime {
                     ))
                     .with_kind(crate::types::OpsErrorKind::BadRequest));
                 }
-                let cfg = self.config.as_ref().clone();
-                if async_mode {
-                    crate::ops::queue_ingest_session_text(
-                        &cfg,
-                        &content,
-                        agent_label.as_deref(),
-                        is_subagent,
-                        &caller,
-                    )?
-                } else {
-                    crate::ops::ingest_session_text_report(
-                        &cfg,
-                        &content,
-                        agent_label.as_deref(),
-                        is_subagent,
-                        &caller,
-                    )
-                    .await?
+                // Blank text has nothing to extract (matches the plain-text
+                // ingest path).
+                if !async_mode && content.trim().is_empty() {
+                    return Ok(IngestReport::default().into());
                 }
+                let content = if async_mode {
+                    content
+                } else {
+                    content.trim().to_string()
+                };
+                vec![SessionTurn {
+                    role: "session".to_string(),
+                    content,
+                }]
             }
             (None, None) => {
                 return Err(ReinError::Config(
@@ -268,6 +237,39 @@ impl OpsRuntime {
                 )
                 .with_kind(crate::types::OpsErrorKind::BadRequest));
             }
+        };
+        let session = SessionIngest {
+            schema_version: 1,
+            artifact_kind: "session".to_string(),
+            session_id: params.session_id,
+            title: params.title,
+            started_at,
+            ended_at: None,
+            summary: params.summary,
+            source_agent: agent_label.clone(),
+            source_label,
+            compact_summary: params.compact_summary,
+            tool_outputs: params.tool_outputs.unwrap_or_default(),
+            turns: session_turns,
+        };
+        let cfg = self.config.as_ref().clone();
+        let report = if async_mode {
+            crate::ops::queue_ingest_session(
+                &cfg,
+                &session,
+                agent_label.as_deref(),
+                is_subagent,
+                crate::ops::IngestSource::Caller(caller),
+            )?
+        } else {
+            crate::ops::ingest_session_report(
+                &cfg,
+                &session,
+                agent_label.as_deref(),
+                is_subagent,
+                &caller,
+            )
+            .await?
         };
 
         Ok(report.into())
@@ -446,5 +448,44 @@ mod tests {
             all_contributors(&config),
             vec![triple("codex", "", "claimed")]
         );
+    }
+
+    #[test]
+    fn content_ingest_keeps_session_metadata_and_ignores_empty_turns() {
+        let (config, _tmp) = offline_config();
+        let runtime = OpsRuntime::for_rest(config.clone());
+        let params: IngestSessionInput = serde_json::from_value(serde_json::json!({
+            "content": TRANSCRIPT,
+            "turns": [],
+            "title": "Billing DB decision",
+            "session_id": "sess-42",
+            "summary": "Chose PostgreSQL",
+        }))
+        .expect("params");
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(runtime.ingest_session(params))
+            .expect("ingest");
+        assert!(out.memory_count >= 1, "content must not be discarded");
+        let store = config.open_store().unwrap();
+        let row: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = store
+            .conn()
+            .query_row(
+                "SELECT title, session_id, summary, source_label FROM session_artifacts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0.as_deref(), Some("Billing DB decision"));
+        assert_eq!(row.1.as_deref(), Some("sess-42"));
+        assert_eq!(row.2.as_deref(), Some("Chose PostgreSQL"));
+        assert_eq!(row.3.as_deref(), Some("rest"));
     }
 }

@@ -752,6 +752,23 @@ impl OpsRuntime {
         let limit = params.limit.unwrap_or(RECALL_DEFAULT_LIMIT).min(200);
         let time_from = params.from.as_deref().and_then(parse_dt_start);
         let time_to = params.to.as_deref().and_then(parse_dt_end);
+        // A bound that was given but does not parse is a caller error, not
+        // "no bound". A blank value still means no bound.
+        let given = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if given(&params.from) && time_from.is_none() {
+            return Err(crate::types::ReinError::Config(format!(
+                "invalid 'from' date format: {:?}",
+                params.from
+            ))
+            .with_kind(crate::types::OpsErrorKind::BadRequest));
+        }
+        if given(&params.to) && time_to.is_none() {
+            return Err(crate::types::ReinError::Config(format!(
+                "invalid 'to' date format: {:?}",
+                params.to
+            ))
+            .with_kind(crate::types::OpsErrorKind::BadRequest));
+        }
         let request_id = ulid::Ulid::new().to_string();
         let query = params.query.clone();
         let topic = params.topic.clone();
@@ -1333,6 +1350,29 @@ mod tests {
         let _ = config.open_store().expect("open store applies migrations");
         let runtime = OpsRuntime::for_mcp(config).with_client_label(label.map(str::to_string));
         (runtime, tmp)
+    }
+
+    #[test]
+    fn recall_rejects_unparseable_time_bounds() {
+        let (runtime, _tmp) = runtime_with_empty_db();
+        for (from, to) in [
+            (Some("last tuesday".to_string()), None),
+            (None, Some("2026-13-45".to_string())),
+        ] {
+            let err = runtime
+                .recall(RecallMemoryParams {
+                    query: "anything".into(),
+                    from: from.clone(),
+                    to: to.clone(),
+                    ..Default::default()
+                })
+                .expect_err("invalid bound must be rejected");
+            assert_eq!(
+                err.kind(),
+                crate::types::OpsErrorKind::BadRequest,
+                "{from:?} {to:?}"
+            );
+        }
     }
 
     fn stored_keywords(runtime: &OpsRuntime, id: &str) -> Vec<String> {

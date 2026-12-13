@@ -1238,22 +1238,26 @@ fn refresh_one_for_handler_inner(
         });
     }
 
-    let memory = store.get(memory_id).map_err(|e| match e {
-        ReinError::NotFound(_) => e,
-        other => other,
-    })?;
     // Raw `updated_at` of the row we are about to summarize: the commit
     // below requires it unchanged, so a content edit that lands while the
     // LLM runs cannot be overwritten with a summary of the old text
     // (2026-10 audit U12-01; same guard as the worker's success commit).
-    let updated_at_raw: String = store
+    // It is read before the row itself: an edit between the two reads then
+    // leaves an older stamp, and the commit refuses, instead of pairing
+    // old content with the new stamp.
+    let updated_at_raw: Option<String> = store
         .conn()
         .query_row(
             "SELECT updated_at FROM memories WHERE id = ?1",
             rusqlite::params![memory_id],
             |row| row.get(0),
         )
+        .optional()
         .map_err(|e| ReinError::Config(format!("Cap C: failed to read updated_at: {e}")))?;
+    let memory = store.get(memory_id)?;
+    let Some(updated_at_raw) = updated_at_raw else {
+        return Err(ReinError::NotFound(format!("memory {memory_id}")));
+    };
     if memory.tier != MemoryTier::Cold {
         return Ok(ManualRefreshOutcome {
             generated: false,
@@ -1367,6 +1371,7 @@ fn refresh_one_for_handler_inner(
          WHERE id = ?4 \
            AND updated_at = ?5 \
            AND status IN ('active', 'updated') \
+           AND superseded_by IS NULL \
            AND tier = 'cold'",
         rusqlite::params![
             &outcome.summary,
@@ -2397,6 +2402,40 @@ mod tests {
             assert!(saved.is_some());
             assert_eq!(version, Some(ARCHIVAL_SUMMARY_VERSION as i64));
             assert_eq!(flag, 0);
+        }
+
+        #[test]
+        fn manual_refresh_does_not_summarize_a_superseded_row() {
+            let (config, _tmp) = fresh_store();
+            let store = config.open_store().expect("open store");
+            let source = "Anthropic released Claude 4.6 in 2026 with 200K context window. \
+                The model targets long-document synthesis and tool use across multi-turn dialogs. \
+                Released alongside an upgrade to the Sonnet tier and improved citation grounding.";
+            seed_cold_flagged(&store, "old1", source, "2026-04-01T00:00:00Z");
+            store
+                .conn()
+                .execute(
+                    "UPDATE memories SET superseded_by = 'new1' WHERE id = 'old1'",
+                    [],
+                )
+                .expect("mark superseded");
+            let cold_config = ColdArchiveConfig::from_ars(&config.ars);
+            let summary = "Anthropic released Claude 4.6 in 2026 with 200K context. \
+                Targets long-document synthesis. Released with Sonnet upgrade.";
+            let extractor =
+                ExtractorKind::Mock(MockExtractor::with_responses(vec![Ok(summary.to_string())]));
+            let outcome = refresh_one_for_handler_with_extractor(
+                &store,
+                &config,
+                &cold_config,
+                "old1",
+                true,
+                extractor,
+            )
+            .expect("manual refresh");
+            assert!(!outcome.generated);
+            let (saved, _, _, _) = read_archival_state(&store, "old1");
+            assert!(saved.is_none(), "a superseded row must not get a summary");
         }
 
         /// v0.27.5 R1 — too-large backoff: rows whose previous attempt

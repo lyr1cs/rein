@@ -550,6 +550,7 @@ impl OpsRuntime {
         let cfg = self.config.as_ref();
         let extract_model = match cfg.extract_provider() {
             crate::config::Provider::Omlx => cfg.extract.omlx.model.clone(),
+            crate::config::Provider::None => "none".to_string(),
             _ => cfg.extract.google.model.clone(),
         };
         let report = crate::ops::handlers::providers::collect(cfg, None);
@@ -613,6 +614,16 @@ mod config_snapshot_tests {
         let text = snap.to_cli_text();
         assert!(text.contains("Embedding key: GEMINI_API_KEY (AIza••••3f2a"));
         assert!(!text.contains("AIzaSyTESTKEY"));
+    }
+
+    #[test]
+    fn config_snapshot_extract_model_is_none_when_extract_disabled() {
+        let mut cfg = crate::config::ReinConfig::default();
+        cfg.database.path = ":memory:".into();
+        cfg.extract.provider = "none".into();
+        let rt = OpsRuntime::for_cli(std::sync::Arc::new(cfg));
+        let snap = rt.config_snapshot().unwrap();
+        assert_eq!(snap.extract_model, "none");
     }
 }
 
