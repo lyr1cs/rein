@@ -32,7 +32,15 @@ impl AuthPolicy {
         if ctx.device_token_valid && is_device_push(ctx.method, ctx.path) {
             return AuthDecision::Allow;
         }
-        if ctx.gui_enabled && !ctx.path.starts_with("/api/") && !ctx.path.starts_with("/mcp") {
+        // The GUI's static pages need no token, but only for the reads a
+        // browser sends. Any other method, `CONNECT` included, falls to the
+        // policy's own rule.
+        if ctx.gui_enabled
+            && (ctx.method == hyper::Method::GET || ctx.method == hyper::Method::HEAD)
+            && ctx.path.starts_with('/')
+            && !ctx.path.starts_with("/api/")
+            && !ctx.path.starts_with("/mcp")
+        {
             return AuthDecision::Allow;
         }
 
@@ -545,6 +553,40 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gui_bypass_covers_only_browser_reads_of_origin_form_paths() {
+        let headers = hyper::HeaderMap::new();
+        let ctx = |method: &'static hyper::Method, path: &'static str| HttpAuthContext {
+            method,
+            path,
+            gui_enabled: true,
+            headers: &headers,
+            request_host_is_loopback: false,
+            rein_http_token: Some("owner-secret"),
+            oauth_bearer_valid: false,
+            device_token_valid: false,
+        };
+        static GET: hyper::Method = hyper::Method::GET;
+        static HEAD: hyper::Method = hyper::Method::HEAD;
+        static POST: hyper::Method = hyper::Method::POST;
+        static CONNECT: hyper::Method = hyper::Method::CONNECT;
+        for policy in [AuthPolicy::BearerRequired, AuthPolicy::OAuth] {
+            assert_eq!(policy.evaluate_http(&ctx(&GET, "/")), AuthDecision::Allow);
+            assert_eq!(
+                policy.evaluate_http(&ctx(&HEAD, "/graph")),
+                AuthDecision::Allow
+            );
+            assert_eq!(
+                policy.evaluate_http(&ctx(&CONNECT, "")),
+                AuthDecision::Deny(hyper::StatusCode::UNAUTHORIZED)
+            );
+            assert_eq!(
+                policy.evaluate_http(&ctx(&POST, "/")),
+                AuthDecision::Deny(hyper::StatusCode::UNAUTHORIZED)
+            );
         }
     }
 }

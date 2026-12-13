@@ -2097,14 +2097,21 @@ fn parse_datetime_end(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 #[folder = "gui/dist"]
 struct GuiAssets;
 
+/// The embedded asset a GUI request path names. A request whose target is
+/// not origin-form (for example `CONNECT host:port`) has an empty path, so
+/// the leading slash is stripped only when it is there.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn gui_asset_path(path: &str) -> &str {
+    match path.strip_prefix('/').unwrap_or(path) {
+        "" => "index.html",
+        rest => rest,
+    }
+}
+
 fn serve_gui(#[allow(unused)] path: &str) -> BoxedResponse {
     #[cfg(feature = "gui")]
     {
-        let file_path = if path == "/" {
-            "index.html"
-        } else {
-            &path[1..]
-        };
+        let file_path = gui_asset_path(path);
         if let Some(content) = GuiAssets::get(file_path) {
             let mime = mime_from_path(file_path);
             return gui_response_builder(mime)
@@ -2192,6 +2199,17 @@ fn mime_from_path(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    /// A request with an empty path, such as `CONNECT localhost:8680`,
+    /// names the index page; it must not slice past the end of the path.
+    #[test]
+    fn gui_asset_path_handles_an_empty_path() {
+        assert_eq!(super::gui_asset_path(""), "index.html");
+        assert_eq!(super::gui_asset_path("/"), "index.html");
+        assert_eq!(super::gui_asset_path("/assets/app.js"), "assets/app.js");
+        assert_eq!(super::gui_asset_path("localhost:8680"), "localhost:8680");
+        let _ = super::serve_gui("");
+    }
 
     /// A failure inside the server is logged at WARN by its handler and
     /// step only. The error's text, which can name a path, SQL or a stored
