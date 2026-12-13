@@ -83,7 +83,12 @@ pub struct GrantRecord {
 #[derive(Debug, Clone)]
 pub enum RefreshGrantLookup {
     Active(GrantRecord),
+    /// The grant was already revoked (rotated or revoked): presenting its
+    /// refresh token again is a replay.
     ReusedOrExpired,
+    /// The grant is still unrevoked but its refresh token has passed its
+    /// expiry: an ordinary end of life, not a replay.
+    Expired,
     NotFound,
 }
 
@@ -517,7 +522,9 @@ pub fn find_active_grant_by_refresh(
     Ok(
         match find_grant_by_refresh(conn, client_id, refresh_token, now)? {
             RefreshGrantLookup::Active(grant) => Some(grant),
-            RefreshGrantLookup::ReusedOrExpired | RefreshGrantLookup::NotFound => None,
+            RefreshGrantLookup::ReusedOrExpired
+            | RefreshGrantLookup::Expired
+            | RefreshGrantLookup::NotFound => None,
         },
     )
 }
@@ -548,10 +555,13 @@ pub fn find_grant_by_refresh(
                 refresh_expires_at: row.get(5)?,
                 revoked_at: row.get(6)?,
             };
-            if grant.revoked_at.is_none() && grant.refresh_expires_at > now {
-                return Ok(RefreshGrantLookup::Active(grant));
+            if grant.revoked_at.is_some() {
+                return Ok(RefreshGrantLookup::ReusedOrExpired);
             }
-            return Ok(RefreshGrantLookup::ReusedOrExpired);
+            if grant.refresh_expires_at <= now {
+                return Ok(RefreshGrantLookup::Expired);
+            }
+            return Ok(RefreshGrantLookup::Active(grant));
         }
     }
     Ok(RefreshGrantLookup::NotFound)
@@ -1307,6 +1317,41 @@ mod tests {
         )
         .expect("lookup replay");
         assert!(matches!(replay, RefreshGrantLookup::ReusedOrExpired));
+    }
+
+    #[test]
+    fn an_expired_unrevoked_refresh_grant_is_reported_as_expired() {
+        let store = test_store();
+        let registered = register_client(
+            store.conn(),
+            RegisterClientInput {
+                client_name: "claude.ai".to_string(),
+                redirect_uris: vec!["https://claude.ai/callback".to_string()],
+                grant_types: vec![
+                    "authorization_code".to_string(),
+                    "refresh_token".to_string(),
+                ],
+                token_endpoint_auth_method: "none".to_string(),
+            },
+        )
+        .expect("register client");
+        let now = chrono::Utc::now().timestamp();
+        insert_grant(
+            store.conn(),
+            InsertGrantInput {
+                client_id: registered.client_id.clone(),
+                access_token_jti: "jti-expired".to_string(),
+                access_expires_at: now - 7200,
+                refresh_token: "refresh-expired".to_string(),
+                refresh_expires_at: now - 60,
+            },
+        )
+        .expect("insert grant");
+
+        let lookup =
+            find_grant_by_refresh(store.conn(), &registered.client_id, "refresh-expired", now)
+                .expect("lookup");
+        assert!(matches!(lookup, RefreshGrantLookup::Expired));
     }
 
     #[test]

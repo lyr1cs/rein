@@ -92,9 +92,12 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, String>, usize> {
 pub fn render(map: &BTreeMap<String, String>) -> String {
     let mut out = String::from("# rein secrets — managed by `rein keys`; mode 600\n");
     for (k, v) in map {
+        // A value that starts and ends with `'` would lose those quotes
+        // when read back, so it is written double-quoted too.
         let needs_quotes = v
             .chars()
-            .any(|c| c.is_whitespace() || c == '#' || c == '"' || c == '\\');
+            .any(|c| c.is_whitespace() || c == '#' || c == '"' || c == '\\')
+            || (v.len() >= 2 && v.starts_with('\'') && v.ends_with('\''));
         if needs_quotes {
             let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
             out.push_str(&format!("{k}=\"{escaped}\"\n"));
@@ -331,6 +334,15 @@ mod tests {
         assert_eq!(m["A"], "1");
         assert_eq!(m["B_2"], "two words");
         assert_eq!(m["C"], "x#y");
+    }
+
+    #[test]
+    fn render_round_trips_a_value_wrapped_in_single_quotes() {
+        let mut map = BTreeMap::new();
+        map.insert("A".to_string(), "'abc'".to_string());
+        map.insert("B".to_string(), "'".to_string());
+        map.insert("C".to_string(), "it's".to_string());
+        assert_eq!(parse(&render(&map)).unwrap(), map);
     }
 
     #[test]

@@ -363,15 +363,23 @@ fn parse_allowed_http_authority(value: &str) -> Option<HttpRequestHost> {
     })
 }
 
+/// The host a request names: its `Host` header, or, when it has none, the
+/// authority of its URI. An HTTP/2 request carries the host in the
+/// `:authority` pseudo-header, which arrives as the URI's authority and
+/// not as a `Host` header.
 fn parse_http_request_host(
     headers: &hyper::HeaderMap,
+    uri: &hyper::Uri,
 ) -> Result<HttpRequestHost, HttpGuardRejection> {
-    let host = headers
-        .get(hyper::header::HOST)
-        .ok_or(HttpGuardRejection::BadRequest("missing Host header"))?;
-    let host = host
-        .to_str()
-        .map_err(|_| HttpGuardRejection::BadRequest("invalid Host header"))?;
+    let host = match headers.get(hyper::header::HOST) {
+        Some(host) => host
+            .to_str()
+            .map_err(|_| HttpGuardRejection::BadRequest("invalid Host header"))?,
+        None => uri
+            .authority()
+            .map(|authority| authority.as_str())
+            .ok_or(HttpGuardRejection::BadRequest("missing Host header"))?,
+    };
     parse_http_authority(host).ok_or(HttpGuardRejection::BadRequest("invalid Host header"))
 }
 
@@ -467,10 +475,11 @@ fn http_host_is_allowed(
 
 fn validate_http_request_host(
     headers: &hyper::HeaderMap,
+    uri: &hyper::Uri,
     bind_host: &str,
     allowed_hosts: Option<&[String]>,
 ) -> Result<HttpRequestHost, HttpGuardRejection> {
-    let host = parse_http_request_host(headers)?;
+    let host = parse_http_request_host(headers, uri)?;
     if !http_host_is_allowed(&host, bind_host, allowed_hosts) {
         return Err(HttpGuardRejection::Forbidden("Host header is not allowed"));
     }
@@ -1241,14 +1250,19 @@ where
     let method = req.method().clone();
     let allowed_hosts = cfg.server.allowed_hosts.as_deref();
     let host_for_origin = if http_host_guard_enabled(&cfg.server.sse_bind, allowed_hosts) {
-        match validate_http_request_host(req.headers(), &cfg.server.sse_bind, allowed_hosts) {
+        match validate_http_request_host(
+            req.headers(),
+            req.uri(),
+            &cfg.server.sse_bind,
+            allowed_hosts,
+        ) {
             Ok(host) => Some(host),
             Err(rejection) => {
                 return Ok::<_, std::convert::Infallible>(http_guard_response(rejection, &path));
             }
         }
     } else {
-        parse_http_request_host(req.headers()).ok()
+        parse_http_request_host(req.headers(), req.uri()).ok()
     };
 
     if let Some(host) = host_for_origin.as_ref() {
@@ -2584,7 +2598,43 @@ mod tests {
         );
 
         assert!(matches!(
-            validate_http_request_host(&headers, "127.0.0.1", None),
+            validate_http_request_host(&headers, &hyper::Uri::from_static("/"), "127.0.0.1", None),
+            Err(HttpGuardRejection::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn host_guard_reads_the_uri_authority_when_there_is_no_host_header() {
+        let headers = hyper::HeaderMap::new();
+        let loopback = hyper::Uri::from_static("http://127.0.0.1:8691/api/health");
+        let host = validate_http_request_host(&headers, &loopback, "127.0.0.1", None)
+            .expect("an authority naming the bind host passes");
+        assert_eq!(host.host, "127.0.0.1");
+        assert_eq!(host.port, Some(8691));
+
+        let other = hyper::Uri::from_static("http://attacker.example:8691/api/health");
+        assert!(matches!(
+            validate_http_request_host(&headers, &other, "127.0.0.1", None),
+            Err(HttpGuardRejection::Forbidden(_))
+        ));
+
+        let no_authority = hyper::Uri::from_static("/api/health");
+        assert!(matches!(
+            validate_http_request_host(&headers, &no_authority, "127.0.0.1", None),
+            Err(HttpGuardRejection::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn host_guard_prefers_the_host_header_over_the_uri_authority() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            hyper::header::HOST,
+            hyper::header::HeaderValue::from_static("attacker.example:8691"),
+        );
+        let loopback = hyper::Uri::from_static("http://127.0.0.1:8691/");
+        assert!(matches!(
+            validate_http_request_host(&headers, &loopback, "127.0.0.1", None),
             Err(HttpGuardRejection::Forbidden(_))
         ));
     }
@@ -2598,7 +2648,13 @@ mod tests {
                 hyper::header::HeaderValue::from_str(host).unwrap(),
             );
             assert!(
-                validate_http_request_host(&headers, "127.0.0.1", None).is_ok(),
+                validate_http_request_host(
+                    &headers,
+                    &hyper::Uri::from_static("/"),
+                    "127.0.0.1",
+                    None
+                )
+                .is_ok(),
                 "{host} should be accepted"
             );
         }
@@ -2608,7 +2664,13 @@ mod tests {
             hyper::header::HOST,
             hyper::header::HeaderValue::from_static("192.0.2.10:8691"),
         );
-        assert!(validate_http_request_host(&headers, "192.0.2.10", None).is_ok());
+        assert!(validate_http_request_host(
+            &headers,
+            &hyper::Uri::from_static("/"),
+            "192.0.2.10",
+            None
+        )
+        .is_ok());
     }
 
     #[test]
@@ -2734,7 +2796,13 @@ mod tests {
             hyper::header::HeaderValue::from_static("rein.internal:8691"),
         );
         assert!(
-            validate_http_request_host(&headers, "0.0.0.0", Some(&allowed)).is_ok(),
+            validate_http_request_host(
+                &headers,
+                &hyper::Uri::from_static("/"),
+                "0.0.0.0",
+                Some(&allowed)
+            )
+            .is_ok(),
             "explicit allowed_hosts entry must be accepted on wildcard bind"
         );
 
@@ -2745,7 +2813,12 @@ mod tests {
         );
         assert!(
             matches!(
-                validate_http_request_host(&headers, "0.0.0.0", Some(&allowed)),
+                validate_http_request_host(
+                    &headers,
+                    &hyper::Uri::from_static("/"),
+                    "0.0.0.0",
+                    Some(&allowed)
+                ),
                 Err(HttpGuardRejection::Forbidden(_))
             ),
             "host outside allowed_hosts must still be rejected on wildcard bind"
@@ -2855,7 +2928,9 @@ mod tests {
             "sec-fetch-site",
             hyper::header::HeaderValue::from_static("cross-site"),
         );
-        let host = validate_http_request_host(&headers, "127.0.0.1", None).unwrap();
+        let host =
+            validate_http_request_host(&headers, &hyper::Uri::from_static("/"), "127.0.0.1", None)
+                .unwrap();
 
         assert!(matches!(
             validate_browser_mutation_guard(&Method::POST, "/api/memories", &headers, &host),
@@ -2882,7 +2957,13 @@ mod tests {
             "sec-fetch-site",
             hyper::header::HeaderValue::from_static("same-origin"),
         );
-        let host = validate_http_request_host(&same_origin, "127.0.0.1", None).unwrap();
+        let host = validate_http_request_host(
+            &same_origin,
+            &hyper::Uri::from_static("/"),
+            "127.0.0.1",
+            None,
+        )
+        .unwrap();
         assert!(validate_browser_mutation_guard(
             &Method::POST,
             "/api/memories",
@@ -2899,7 +2980,9 @@ mod tests {
             hyper::header::HOST,
             hyper::header::HeaderValue::from_static("localhost:8691"),
         );
-        let host = validate_http_request_host(&native, "127.0.0.1", None).unwrap();
+        let host =
+            validate_http_request_host(&native, &hyper::Uri::from_static("/"), "127.0.0.1", None)
+                .unwrap();
         assert!(
             validate_browser_mutation_guard(&Method::POST, "/api/memories", &native, &host).is_ok()
         );
@@ -2922,7 +3005,13 @@ mod tests {
             hyper::header::HeaderValue::from_static("same-origin"),
         );
         let allowed = vec!["rein.example.com".to_string()];
-        let host = validate_http_request_host(&headers, "127.0.0.1", Some(&allowed)).unwrap();
+        let host = validate_http_request_host(
+            &headers,
+            &hyper::Uri::from_static("/"),
+            "127.0.0.1",
+            Some(&allowed),
+        )
+        .unwrap();
 
         assert!(validate_browser_mutation_guard(&Method::POST, "/mcp", &headers, &host).is_ok());
 
@@ -4092,6 +4181,61 @@ rein_update: props[content,id,importance] req[content,id]";
         let (read, closed) = send_and_wait(address, &first).await;
         assert!(read.contains("ok"), "the request was answered: {read:?}");
         assert!(closed, "the connection stayed open");
+    }
+
+    /// An HTTP/2 request arrives with its host in the URI authority and no
+    /// `Host` header; the host guard accepts it when that authority is an
+    /// allowed host.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_http2_request_without_a_host_header_passes_the_host_guard() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let service = hyper::service::service_fn(
+                move |req: hyper::Request<hyper::body::Incoming>| async move {
+                    let verdict = if req.headers().contains_key(hyper::header::HOST) {
+                        "host-header"
+                    } else {
+                        match validate_http_request_host(
+                            req.headers(),
+                            req.uri(),
+                            "127.0.0.1",
+                            None,
+                        ) {
+                            Ok(_) => "allowed",
+                            Err(_) => "rejected",
+                        }
+                    };
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::Full::new(bytes::Bytes::from_static(verdict.as_bytes())),
+                    ))
+                },
+            );
+            let _ = serve_http_connection(
+                stream,
+                service,
+                HttpTimeouts {
+                    first_request: std::time::Duration::from_secs(5),
+                    header_read: std::time::Duration::from_secs(5),
+                },
+            )
+            .await;
+        });
+        let client = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let answer = client
+            .get(format!("http://{address}/api/health"))
+            .send()
+            .await
+            .expect("the response arrives");
+        assert_eq!(answer.version(), reqwest::Version::HTTP_2);
+        assert_eq!(answer.text().await.unwrap(), "allowed");
     }
 
     /// An HTTP/2 client that is there keeps its connection through a

@@ -358,6 +358,16 @@ fn handle_refresh(
                 "refresh_token replay detected",
             );
         }
+        Ok(store::RefreshGrantLookup::Expired) => {
+            // An expired refresh token is the normal end of a grant, not a
+            // sign of a stolen token: refuse it without revoking the
+            // client's other grants.
+            return oauth_error(
+                hyper::StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "refresh_token expired",
+            );
+        }
         Ok(store::RefreshGrantLookup::NotFound) => {
             return oauth_error(
                 hyper::StatusCode::BAD_REQUEST,
@@ -656,6 +666,59 @@ mod tests {
             serde_json::from_slice(&response.body).expect("token response json");
         assert!(body.get("access_token").is_some());
         assert!(body.get("refresh_token").is_some());
+    }
+
+    #[test]
+    fn expired_refresh_token_does_not_revoke_client_family() {
+        let (_dir, config) = temp_config();
+        let client = register_client_with_grants(
+            &config,
+            vec![
+                "authorization_code".to_string(),
+                "refresh_token".to_string(),
+            ],
+        );
+        let now = chrono::Utc::now().timestamp();
+        let store = config.open_store().expect("open store");
+        store::insert_grant(
+            store.conn(),
+            store::InsertGrantInput {
+                client_id: client.client_id.clone(),
+                access_token_jti: "jti-live".to_string(),
+                access_expires_at: now + 3600,
+                refresh_token: "live-refresh-token".to_string(),
+                refresh_expires_at: now + 86_400,
+            },
+        )
+        .expect("insert live grant");
+        store::insert_grant(
+            store.conn(),
+            store::InsertGrantInput {
+                client_id: client.client_id.clone(),
+                access_token_jti: "jti-old".to_string(),
+                access_expires_at: now - 7200,
+                refresh_token: "old-refresh-token".to_string(),
+                refresh_expires_at: now - 60,
+            },
+        )
+        .expect("insert expired grant");
+        drop(store);
+
+        let body = serde_urlencoded::to_string([
+            ("grant_type", "refresh_token"),
+            ("client_id", client.client_id.as_str()),
+            ("refresh_token", "old-refresh-token"),
+        ])
+        .expect("form");
+        let response = handle_token(&hyper::HeaderMap::new(), body.as_bytes(), &config);
+        assert_eq!(response.status, hyper::StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).expect("error json");
+        assert_eq!(body["error"], "invalid_grant");
+
+        let store = config.open_store().expect("open store");
+        let active =
+            store::active_grant_count_for_client(store.conn(), &client.client_id).expect("count");
+        assert_eq!(active, 1, "the live grant survives an expired refresh");
     }
 
     #[test]

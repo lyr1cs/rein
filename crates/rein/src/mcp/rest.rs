@@ -91,7 +91,7 @@ where
     }
 
     let mut body = body;
-    let mut buf = bytes::BytesMut::with_capacity(hint.lower().min(max as u64) as usize);
+    let mut buf = bytes::BytesMut::with_capacity(initial_body_capacity(hint.lower(), max));
     loop {
         let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
         let frame = match next {
@@ -117,6 +117,16 @@ where
         }
     }
     Ok(buf.freeze())
+}
+
+/// How much to reserve for a body before any of it has arrived. The
+/// advertised length is only a claim, so at most
+/// [`INITIAL_BODY_CAPACITY_LIMIT`] is reserved up front; the buffer grows
+/// as data actually arrives.
+const INITIAL_BODY_CAPACITY_LIMIT: usize = 64 * 1024;
+
+fn initial_body_capacity(advertised_lower: u64, max: usize) -> usize {
+    advertised_lower.min(INITIAL_BODY_CAPACITY_LIMIT.min(max) as u64) as usize
 }
 
 /// The device a push request was authenticated as: put into the request's
@@ -4050,6 +4060,23 @@ mod tests {
             // before tripping the cap.
             hyper::body::SizeHint::new()
         }
+    }
+
+    #[test]
+    fn initial_body_capacity_does_not_trust_a_large_advertised_length() {
+        assert_eq!(initial_body_capacity(0, 1 << 20), 0);
+        assert_eq!(initial_body_capacity(512, 1 << 20), 512);
+        assert_eq!(initial_body_capacity(900 * 1024, 1 << 20), 64 * 1024);
+        assert_eq!(initial_body_capacity(u64::MAX, 1 << 20), 64 * 1024);
+        assert_eq!(initial_body_capacity(900 * 1024, 1000), 1000);
+    }
+
+    #[tokio::test]
+    async fn a_body_larger_than_the_initial_reservation_is_collected_whole() {
+        let payload = vec![b'y'; 300 * 1024];
+        let body = http_body_util::Full::new(Bytes::from(payload.clone()));
+        let collected = collect_body_capped(body).await.expect("under the cap");
+        assert_eq!(collected.as_ref(), payload.as_slice());
     }
 
     #[tokio::test]

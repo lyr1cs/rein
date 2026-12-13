@@ -117,12 +117,18 @@ pub fn redirect_with_params(base: &str, params: &[(&str, &str)]) -> String {
     format!("{base}{sep}{query}")
 }
 
+/// The first value of cookie `name` across every `Cookie` header. An
+/// HTTP/2 client may send its cookies split over several `Cookie` headers.
 pub fn cookie_value(headers: &hyper::HeaderMap, name: &str) -> Option<String> {
-    let cookies = headers.get(hyper::header::COOKIE)?.to_str().ok()?;
-    cookies.split(';').find_map(|part| {
-        let (key, value) = part.trim().split_once('=')?;
-        (key.trim() == name).then(|| value.trim().to_string())
-    })
+    headers
+        .get_all(hyper::header::COOKIE)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .find_map(|part| {
+            let (key, value) = part.trim().split_once('=')?;
+            (key.trim() == name).then(|| value.trim().to_string())
+        })
 }
 
 /// v0.31 candidate (Agent F4 / A-H3): how long a successful bearer
@@ -513,6 +519,25 @@ fn clear_bearer_caches_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookie_value_reads_every_cookie_header() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.append(
+            hyper::header::COOKIE,
+            hyper::header::HeaderValue::from_static("theme=dark; lang=en"),
+        );
+        headers.append(
+            hyper::header::COOKIE,
+            hyper::header::HeaderValue::from_static("rein_csrf=nonce-1"),
+        );
+        assert_eq!(cookie_value(&headers, "lang").as_deref(), Some("en"));
+        assert_eq!(
+            cookie_value(&headers, "rein_csrf").as_deref(),
+            Some("nonce-1")
+        );
+        assert_eq!(cookie_value(&headers, "missing"), None);
+    }
 
     /// R3 P3: shared mutex that serializes every test mutating the
     /// process-global bearer cache (`bearer_cache`, `bearer_cache_generation`,

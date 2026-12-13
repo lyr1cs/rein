@@ -29,19 +29,16 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), String> {
         return Ok(());
     }
     // Allow plain http ONLY for explicit loopback (local test servers).
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let host_and_port = rest.split('/').next().unwrap_or("");
-        // Bracketed IPv6: "[::1]" or "[::1]:port" — host is between the brackets.
-        let host = if host_and_port.starts_with('[') {
-            host_and_port
-                .get(1..)
-                .and_then(|rest| rest.find(']').map(|end| &rest[..end]))
-                .unwrap_or("")
-        } else {
-            host_and_port.split(':').next().unwrap_or("")
-        };
-        if host == "127.0.0.1" || host == "localhost" || host == "::1" {
-            return Ok(());
+    // The URL is parsed as a whole so the host is the one the request
+    // goes to; an endpoint carrying user information is refused, since
+    // `http://localhost:x@host` names `host`, not `localhost`.
+    if lower.starts_with("http://") {
+        if let Ok(url) = reqwest::Url::parse(endpoint.trim()) {
+            let no_userinfo = url.username().is_empty() && url.password().is_none();
+            let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            if no_userinfo && loopback {
+                return Ok(());
+            }
         }
     }
     Err(format!(
@@ -406,6 +403,15 @@ mod tests {
         assert!(validate_endpoint("http://api.example:8080").is_err());
         assert!(validate_endpoint("ftp://example.com").is_err());
         assert!(validate_endpoint("").is_err());
+    }
+
+    #[test]
+    fn validate_endpoint_rejects_userinfo_before_a_remote_host() {
+        assert!(validate_endpoint("http://localhost:pass@evil.example").is_err());
+        assert!(validate_endpoint("http://localhost@evil.example/v1").is_err());
+        assert!(validate_endpoint("http://127.0.0.1:1@evil.example").is_err());
+        assert!(validate_endpoint("http://user@localhost:8080").is_err());
+        assert!(validate_endpoint("http://localhost:8080/v1beta").is_ok());
     }
 
     #[tokio::test]
