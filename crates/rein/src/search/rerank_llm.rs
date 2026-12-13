@@ -231,6 +231,11 @@ pub fn rerank_with_llm(config: &ReinConfig, query: &str, candidates: &[(Memory, 
     };
 
     let top_n = config.search.llm_reranker_top_n.min(candidates.len());
+    // Nothing to rerank (`llm_reranker_top_n = 0` or no candidates): skip
+    // the LLM call, which would otherwise be made over an empty list.
+    if top_n == 0 {
+        return candidates.iter().map(|(_, s)| *s).collect();
+    }
 
     // Check in-memory cache (key = query + candidate revisions in input order —
     // order matters because the cached score vector is positionally aligned
@@ -500,6 +505,74 @@ pub fn detect_strong_signal_with_thresholds(
 mod tests {
     use super::*;
 
+    fn test_memory(id: &str, updated_at: chrono::DateTime<chrono::Utc>) -> Memory {
+        use crate::types::{Importance, MemoryLayer, MemoryStatus, MemoryTier, Source};
+        Memory {
+            id: id.to_string(),
+            layer: MemoryLayer::LTM,
+            topic: "t".to_string(),
+            summary: "s".to_string(),
+            content: "c".to_string(),
+            keywords: vec![],
+            importance: Importance::Medium,
+            source: Source::Manual,
+            strength: 1.0,
+            decay_lambda: 0.02,
+            access_count: 0,
+            superseded_by: None,
+            canonical_id: None,
+            support_count: 1,
+            merge_count: 0,
+            dedup_confidence: 1.0,
+            source_diversity: 1.0,
+            contradiction_score: 0.0,
+            related_ids: vec![],
+            concept_ids: vec![],
+            status: MemoryStatus::Active,
+            embedding: None,
+            tier: MemoryTier::Warm,
+            cluster_id: None,
+            archival_summary: None,
+            archival_summary_at: None,
+            archival_summary_version: None,
+            created_at: updated_at,
+            updated_at,
+            last_accessed: updated_at,
+        }
+    }
+
+    #[test]
+    fn rerank_with_llm_top_n_zero_makes_no_call() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut config = ReinConfig::default();
+        config.search.llm_reranker = "omlx".to_string();
+        config.search.llm_reranker_top_n = 0;
+        config.query_expansion.omlx.endpoint = format!("http://{addr}/v1");
+        config.query_expansion.omlx.model = "test-model".to_string();
+        assert!(
+            create_reranker(&config).is_some(),
+            "the test config must resolve to a live reranker"
+        );
+
+        let now = chrono::Utc::now();
+        let candidates: Vec<(Memory, f32)> = (0..3)
+            .map(|i| (test_memory(&format!("m{i}"), now), 0.5 - i as f32 * 0.1))
+            .collect();
+        let scores = rerank_with_llm(&config, "query", &candidates);
+        let original: Vec<f32> = candidates.iter().map(|(_, s)| *s).collect();
+        assert_eq!(scores, original);
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "top_n = 0 must not reach the LLM endpoint"
+        );
+    }
+
     #[test]
     fn test_parse_rerank_scores() {
         let input = r#"{"scores": [0.9, 0.3, 0.7]}"#;
@@ -599,39 +672,7 @@ mod tests {
 
     #[test]
     fn rerank_cache_key_changes_when_a_candidate_is_revised() {
-        use crate::types::{Importance, Memory, MemoryLayer, MemoryStatus, MemoryTier, Source};
-        let mem = |id: &str, updated_at: chrono::DateTime<chrono::Utc>| Memory {
-            id: id.to_string(),
-            layer: MemoryLayer::LTM,
-            topic: "t".to_string(),
-            summary: "s".to_string(),
-            content: "c".to_string(),
-            keywords: vec![],
-            importance: Importance::Medium,
-            source: Source::Manual,
-            strength: 1.0,
-            decay_lambda: 0.02,
-            access_count: 0,
-            superseded_by: None,
-            canonical_id: None,
-            support_count: 1,
-            merge_count: 0,
-            dedup_confidence: 1.0,
-            source_diversity: 1.0,
-            contradiction_score: 0.0,
-            related_ids: vec![],
-            concept_ids: vec![],
-            status: MemoryStatus::Active,
-            embedding: None,
-            tier: MemoryTier::Warm,
-            cluster_id: None,
-            archival_summary: None,
-            archival_summary_at: None,
-            archival_summary_version: None,
-            created_at: updated_at,
-            updated_at,
-            last_accessed: updated_at,
-        };
+        let mem = test_memory;
         let t0 = chrono::Utc::now();
         let t1 = t0 + chrono::Duration::seconds(5);
         let before = vec![(mem("a", t0), 0.5), (mem("b", t0), 0.4)];

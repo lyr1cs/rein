@@ -970,7 +970,6 @@ pub fn recompute_judge_calibration_state(
             .collect();
         let new_kappa = kappa_runtime_vs_offline(&pairs).unwrap_or(0.0);
         let prior_kappa = state.runtime_vs_offline_kappa;
-        let previous_last_computed_at = state.last_computed_at;
         state.runtime_vs_offline_kappa = new_kappa;
         state.last_computed_at = now;
 
@@ -979,22 +978,19 @@ pub fn recompute_judge_calibration_state(
         // pass would be alert-spammy; we only bump on the EDGE (κ was
         // previously >= threshold, now below) to avoid log churn.
         //
-        // Codex R6 P2 fix — also alert on the FIRST below-threshold window.
-        // `prior_kappa` defaults to 0.0 on a fresh install, so a
-        // first-window κ already below threshold would never trigger
-        // the edge condition (0.0 >= 0.7 is false). Detect "first
-        // qualifying window" via `last_computed_at == 0` (never
-        // recomputed before this pass).
+        // Also alert when κ has never been at or above the threshold:
+        // `prior_kappa` starts at 0.0 and is recomputed on every pass,
+        // including passes below `JUDGE_DRIFT_MIN_PAIRS`, so a judge
+        // that is drifted from the start never shows an edge. The
+        // first pass with enough pairs and κ still below raises the
+        // alert, the same rule the per-surface blocks below use.
         let pair_count = state.recent_pairs_runtime_vs_offline.len();
-        // Codex R6 P2 fix — only alert on first window when CURRENT κ
-        // is below threshold (the original test bug had me firing on
-        // first window even when κ was good). Combined gate:
-        // (κ now below) AND (edge crossing OR first qualifying window).
-        let alert_first_window =
-            previous_last_computed_at == 0 && new_kappa < JUDGE_DRIFT_THRESHOLD;
+        let first_below = state.judge_drift_alert == 0
+            && prior_kappa < JUDGE_DRIFT_THRESHOLD
+            && new_kappa < JUDGE_DRIFT_THRESHOLD;
         let edge_crossing =
             new_kappa < JUDGE_DRIFT_THRESHOLD && prior_kappa >= JUDGE_DRIFT_THRESHOLD;
-        if pair_count >= JUDGE_DRIFT_MIN_PAIRS && (edge_crossing || alert_first_window) {
+        if pair_count >= JUDGE_DRIFT_MIN_PAIRS && (edge_crossing || first_below) {
             state.judge_drift_alert = state.judge_drift_alert.saturating_add(1);
             raised.global = Some(applied_event_id);
             raised_dirty = true;
@@ -2143,13 +2139,21 @@ fn call_cron_judge(
     )?;
     let (hit, reason) = crate::ops::llm_judge_worker::parse_judge_output(&raw)
         .ok_or_else(|| ReinError::Extract(cron_unparseable_error(&raw)))?;
-    let model_id = match &extractor {
-        crate::extract::llm::ExtractorKind::Gemini(g) => format!("gemini:{}", g.model),
-        crate::extract::llm::ExtractorKind::Omlx(o) => format!("omlx:{}", o.model),
-        #[cfg(feature = "test-support")]
-        crate::extract::llm::ExtractorKind::Mock(_) => "mock".to_string(),
-    };
+    // Same `<vendor>:<model>` id the runtime judge events carry, so the
+    // two event kinds join on model.
+    let model_id = crate::ops::llm_judge_worker::judge_model_id(&extractor);
     Ok((hit, reason, model_id))
+}
+
+/// Parse the `<YYYYMMDD>` prefix of an archive file name's
+/// `<YYYYMMDD>_<shard>` part. Byte-based, so a non-ASCII name is
+/// rejected instead of being sliced inside a character.
+fn cron_archive_rest_date(rest: &str) -> Option<chrono::NaiveDate> {
+    if rest.as_bytes().get(8) != Some(&b'_') {
+        return None;
+    }
+    let date_str = rest.get(..8)?;
+    chrono::NaiveDate::parse_from_str(date_str, "%Y%m%d").ok()
 }
 
 /// Collect archive entries across the given UTC dates by globbing
@@ -2192,12 +2196,7 @@ fn collect_archive_entries(
         let Some(rest) = rest.strip_suffix(".jsonl") else {
             continue;
         };
-        // Date is the first 8 chars of `rest` before the `_<shard>` suffix.
-        if rest.len() < 9 || rest.chars().nth(8) != Some('_') {
-            continue;
-        }
-        let date_str = &rest[..8];
-        let Ok(date) = chrono::NaiveDate::parse_from_str(date_str, "%Y%m%d") else {
+        let Some(date) = cron_archive_rest_date(rest) else {
             continue;
         };
         if !dates.contains(&date) {
@@ -3651,6 +3650,60 @@ mod tests {
         }
         let (state, _) = recompute_judge_calibration_state(&conn, None, None).unwrap();
         assert_eq!(state.judge_drift_alert, 0, "below min_pairs => no alert");
+    }
+
+    #[test]
+    fn consumer_drift_alert_fires_when_low_kappa_window_reaches_min_pairs() {
+        let conn = setup_db();
+        // First pass: 5 disagreeing pairs, below JUDGE_DRIFT_MIN_PAIRS.
+        for i in 0..5 {
+            emit_offline_cron_synth(&conn, &format!("s{i}"), true, false);
+        }
+        let (early, max_id) = recompute_judge_calibration_state(&conn, None, None).unwrap();
+        commit_offset(&conn, &[(JUDGE_CALIBRATION_CONSUMER, max_id.unwrap())]).unwrap();
+        assert_eq!(early.judge_drift_alert, 0);
+        assert!(early.last_computed_at != 0);
+
+        // Second pass reaches 30 pairs with κ still below the threshold.
+        // κ was never at or above it, so there is no edge; the first
+        // eligible window must still raise the alert.
+        for i in 5..JUDGE_DRIFT_MIN_PAIRS {
+            emit_offline_cron_synth(&conn, &format!("s{i}"), true, false);
+        }
+        let (state, _) = recompute_judge_calibration_state(&conn, Some(early), None).unwrap();
+        assert!(state.runtime_vs_offline_kappa < JUDGE_DRIFT_THRESHOLD);
+        assert_eq!(
+            state.judge_drift_alert, 1,
+            "a judge drifted from the start must alert once min pairs is reached"
+        );
+    }
+
+    #[test]
+    fn cron_archive_rest_date_handles_non_ascii_names() {
+        assert_eq!(
+            cron_archive_rest_date("20260501_0"),
+            chrono::NaiveDate::from_ymd_opt(2026, 5, 1)
+        );
+        // A multibyte character straddling byte 8 used to panic the
+        // byte slice; it is now just not a match.
+        assert_eq!(cron_archive_rest_date("1234567中_0"), None);
+        assert_eq!(cron_archive_rest_date("中文日期_0"), None);
+        assert_eq!(cron_archive_rest_date("2026050"), None);
+    }
+
+    #[test]
+    fn cron_judge_model_id_uses_vendor_name() {
+        let mut omlx = crate::extract::llm::OmlxExtractor::new(
+            "http://127.0.0.1:1/v1".to_string(),
+            "sonar".to_string(),
+            false,
+        );
+        omlx.provider_name = "perplexity".to_string();
+        let extractor = crate::extract::llm::ExtractorKind::Omlx(omlx);
+        assert_eq!(
+            crate::ops::llm_judge_worker::judge_model_id(&extractor),
+            "perplexity:sonar"
+        );
     }
 
     #[test]

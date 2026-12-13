@@ -1596,18 +1596,21 @@ pub fn run_adaptive_pipeline_with_trigger(
         synthesis_structural,
         concept_structural,
     );
-    let effective_judge_weight_decay_rate =
-        crate::ops::ars_tuning::effective_judge_weight_decay_rate_with_previous_and_structural_trust(
-            config.ars.llm_judge.weight_decay_rate,
-            state.judge_calibration_state.as_ref(),
-            llm_feedback_decay_adoption_weight,
-            state.ars_effective_scalar(crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE),
-            crate::ops::ars_tuning::JudgeSurface::Synthesis,
-            synthesis_structural,
-        );
-    state.set_ars_effective_scalar(
-        crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE,
-        effective_judge_weight_decay_rate,
+    let calibration_for_decay = state.judge_calibration_state.clone();
+    let effective_judge_weight_decay_rate = persist_surface_judge_weight_decay_rate(
+        &mut state,
+        ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_SYNTHESIS,
+        false,
+        |previous| {
+            crate::ops::ars_tuning::effective_judge_weight_decay_rate_with_previous_and_structural_trust(
+                config.ars.llm_judge.weight_decay_rate,
+                calibration_for_decay.as_ref(),
+                llm_feedback_decay_adoption_weight,
+                previous,
+                crate::ops::ars_tuning::JudgeSurface::Synthesis,
+                synthesis_structural,
+            )
+        },
     );
     let _ = recorder.stage_result("synthesis_feedback", || -> Result<(), String> {
         match crate::store::adaptive::recompute_synthesis_feedback_stats_with_judge_and_weights(
@@ -1643,18 +1646,21 @@ pub fn run_adaptive_pipeline_with_trigger(
     // recompute call above. Same shared pending_kappa_half_pairs cache
     // and judge_calibration_state are folded so concept-summary judge
     // events flow into useful_rate / κ pairs identically to synthesis.
-    let effective_judge_weight_decay_rate =
-        crate::ops::ars_tuning::effective_judge_weight_decay_rate_with_previous_and_structural_trust(
-            config.ars.llm_judge.weight_decay_rate,
-            state.judge_calibration_state.as_ref(),
-            llm_feedback_decay_adoption_weight,
-            state.ars_effective_scalar(crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE),
-            crate::ops::ars_tuning::JudgeSurface::ConceptSummary,
-            concept_structural,
-        );
-    state.set_ars_effective_scalar(
-        crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE,
-        effective_judge_weight_decay_rate,
+    let calibration_for_decay = state.judge_calibration_state.clone();
+    let effective_judge_weight_decay_rate = persist_surface_judge_weight_decay_rate(
+        &mut state,
+        ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_CONCEPT_SUMMARY,
+        true,
+        |previous| {
+            crate::ops::ars_tuning::effective_judge_weight_decay_rate_with_previous_and_structural_trust(
+                config.ars.llm_judge.weight_decay_rate,
+                calibration_for_decay.as_ref(),
+                llm_feedback_decay_adoption_weight,
+                previous,
+                crate::ops::ars_tuning::JudgeSurface::ConceptSummary,
+                concept_structural,
+            )
+        },
     );
     let _ = recorder.stage_result("concept_summary_feedback", || -> Result<(), String> {
         match crate::store::adaptive::recompute_concept_summary_feedback_stats_with_judge_and_weights(
@@ -5119,6 +5125,9 @@ fn run_reranker_weight_learning(store: &SqliteStore) {
             weights.w_episode += lr * error * episode;
             weights.w_canonical_support += lr * error * canonical_support;
             weights.w_source_diversity += lr * error * source_diversity;
+            // A rerank weight is a non-negative contribution of its
+            // feature; a gradient step must not flip its sign.
+            clamp_learned_rerank_weights(&mut weights);
 
             // Renormalize touched weights back to their pre-update subtotal
             // so untouched weights are not affected by the learning step.
@@ -5203,26 +5212,36 @@ fn run_reranker_weight_learning(store: &SqliteStore) {
             weights.last_recall_event_id = weights.last_recall_event_id.max(id);
         }
 
-        // CAS write: predicate on the watermarks observed at load
-        // time. If a concurrent worker bumped them already, the UPDATE
-        // misses → returns false. Codex R1 G2: we MUST gate the
-        // post-evaluation commit on this result, otherwise we'd advance
-        // the consumer offsets past events whose gradient never made
-        // it into the weights row, permanently dropping them.
-        cas_succeeded = crate::search::rerank::save_weights_cas(
-            conn,
-            &weights,
-            prior_access_water,
-            prior_recall_water,
-        );
-        if cas_succeeded {
-            tracing::info!(updates, "reranker weights updated from agent feedback");
-        } else {
+        // A non-finite weight would poison every later rerank score.
+        // Keep the stored row unchanged; the events are still consumed
+        // (cas_succeeded stays true) so they are not replayed forever.
+        if !rerank_weights_all_finite(&weights) {
             tracing::warn!(
                 updates,
-                "reranker weights CAS missed (concurrent worker won the race); \
-                 leaving consumer offsets in place so next cycle can replay"
+                "reranker weights: learned update produced a non-finite weight; not saved"
             );
+        } else {
+            // CAS write: predicate on the watermarks observed at load
+            // time. If a concurrent worker bumped them already, the UPDATE
+            // misses → returns false. Codex R1 G2: we MUST gate the
+            // post-evaluation commit on this result, otherwise we'd advance
+            // the consumer offsets past events whose gradient never made
+            // it into the weights row, permanently dropping them.
+            cas_succeeded = crate::search::rerank::save_weights_cas(
+                conn,
+                &weights,
+                prior_access_water,
+                prior_recall_water,
+            );
+            if cas_succeeded {
+                tracing::info!(updates, "reranker weights updated from agent feedback");
+            } else {
+                tracing::warn!(
+                    updates,
+                    "reranker weights CAS missed (concurrent worker won the race); \
+                 leaving consumer offsets in place so next cycle can replay"
+                );
+            }
         }
     }
 
@@ -5677,6 +5696,86 @@ fn run_m6_threshold_learning(
     } else {
         Some(pending)
     }
+}
+
+/// Per-surface keys for the effective judge `weight_decay_rate` scalar.
+/// The shared legacy key `ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE` let each
+/// surface's smoothing start from the other surface's last value; these
+/// keep the two surfaces independent. Reads fall back to the legacy key
+/// for snapshots written before the split.
+pub(crate) const ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_SYNTHESIS: &str =
+    "judge_weight_decay_rate_synthesis";
+pub(crate) const ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_CONCEPT_SUMMARY: &str =
+    "judge_weight_decay_rate_concept_summary";
+
+/// Compute one surface's effective judge `weight_decay_rate` from that
+/// surface's previous value and persist it under the surface key.
+/// `write_legacy` also mirrors the value into the shared legacy key; the
+/// concept-summary surface does this because readers that still use the
+/// legacy key read it for that surface (it was the last writer before
+/// the split).
+fn persist_surface_judge_weight_decay_rate(
+    state: &mut crate::store::adaptive::AdaptiveState,
+    surface_key: &'static str,
+    write_legacy: bool,
+    compute: impl FnOnce(Option<f64>) -> f64,
+) -> f64 {
+    let previous = crate::store::adaptive::ars_effective_scalar_with_legacy_fallback(
+        state,
+        surface_key,
+        crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE,
+    );
+    let value = compute(previous);
+    state.set_ars_effective_scalar(surface_key, value);
+    if write_legacy {
+        state.set_ars_effective_scalar(
+            crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE,
+            value,
+        );
+    }
+    value
+}
+
+/// Clamp the six feedback-learned rerank weights to be non-negative.
+fn clamp_learned_rerank_weights(weights: &mut crate::search::rerank::RerankWeights) {
+    for w in [
+        &mut weights.w_fts,
+        &mut weights.w_vec,
+        &mut weights.w_kg,
+        &mut weights.w_episode,
+        &mut weights.w_canonical_support,
+        &mut weights.w_source_diversity,
+    ] {
+        *w = w.max(0.0);
+    }
+}
+
+/// `true` when every rerank weight is a finite number.
+fn rerank_weights_all_finite(weights: &crate::search::rerank::RerankWeights) -> bool {
+    [
+        weights.w_fts,
+        weights.w_vec,
+        weights.w_kg,
+        weights.w_recency,
+        weights.w_access,
+        weights.w_strength,
+        weights.w_importance,
+        weights.w_keyword,
+        weights.w_topic_match,
+        weights.w_brevity,
+        weights.w_channel_coverage,
+        weights.w_canonical_support,
+        weights.w_source_diversity,
+        weights.w_usage_recency,
+        weights.w_connectivity,
+        weights.w_concept_richness,
+        weights.w_tier_score,
+        weights.w_is_current,
+        weights.w_episode,
+        weights.w_cluster_survival,
+    ]
+    .iter()
+    .all(|w| w.is_finite())
 }
 
 /// Compute non-destructive per-cluster dedup shadow suggestions from
@@ -9322,6 +9421,121 @@ mod tests {
             w.w_canonical_support,
             w.w_source_diversity,
         ]
+    }
+
+    /// A gradient step on a negative candidate must not push a small
+    /// learned weight below zero.
+    #[test]
+    fn test_reranker_learned_weights_stay_non_negative() {
+        let store = SqliteStore::in_memory().unwrap();
+        let mut seeded = crate::search::rerank::load_weights(store.conn());
+        seeded.w_kg = 0.0001;
+        crate::search::rerank::save_weights(store.conn(), &seeded);
+
+        emit(
+            &store,
+            rerank_recall_event(
+                "req-nonneg",
+                serde_json::json!([rerank_candidate("unused", 1.0, 1.0)]),
+            ),
+        );
+        emit(&store, rerank_feedback_event("req-nonneg", "used"));
+
+        run_reranker_weight_learning(&store);
+        let after = crate::search::rerank::load_weights(store.conn());
+        assert!(
+            after.last_recall_event_id > 0,
+            "the learning pass must have saved a new weights row"
+        );
+        for w in rerank_weights_tuple(&store) {
+            assert!(w >= 0.0, "learned weight went negative: {w}");
+        }
+    }
+
+    #[test]
+    fn test_judge_weight_decay_rate_surfaces_keep_independent_values() {
+        let mut state = AdaptiveState::default();
+        state.set_ars_effective_scalar(ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_SYNTHESIS, 0.2);
+        state.set_ars_effective_scalar(ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_CONCEPT_SUMMARY, 0.6);
+
+        // Each surface's smoothing starts from its own previous value,
+        // regardless of which surface wrote last.
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            persist_surface_judge_weight_decay_rate(
+                &mut state,
+                ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_SYNTHESIS,
+                false,
+                |previous| {
+                    seen.push(("synthesis", previous));
+                    previous.unwrap()
+                },
+            );
+            persist_surface_judge_weight_decay_rate(
+                &mut state,
+                ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_CONCEPT_SUMMARY,
+                true,
+                |previous| {
+                    seen.push(("concept", previous));
+                    previous.unwrap()
+                },
+            );
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("synthesis", Some(0.2)),
+                ("concept", Some(0.6)),
+                ("synthesis", Some(0.2)),
+                ("concept", Some(0.6)),
+            ]
+        );
+        assert_eq!(
+            state.ars_effective_scalar(crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE),
+            Some(0.6),
+            "the legacy key mirrors the concept-summary value"
+        );
+    }
+
+    #[test]
+    fn test_judge_weight_decay_rate_falls_back_to_legacy_key() {
+        let mut state = AdaptiveState::default();
+        state.set_ars_effective_scalar(
+            crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE,
+            0.4,
+        );
+        let mut previous_seen = None;
+        let value = persist_surface_judge_weight_decay_rate(
+            &mut state,
+            ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_SYNTHESIS,
+            false,
+            |previous| {
+                previous_seen = previous;
+                0.3
+            },
+        );
+        assert_eq!(previous_seen, Some(0.4));
+        assert_eq!(value, 0.3);
+        assert_eq!(
+            state.ars_effective_scalar(ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_SYNTHESIS),
+            Some(0.3)
+        );
+        assert_eq!(
+            state.ars_effective_scalar(crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE),
+            Some(0.4),
+            "the synthesis surface leaves the legacy key alone"
+        );
+    }
+
+    #[test]
+    fn test_rerank_weights_all_finite_rejects_nan_and_inf() {
+        let mut w = crate::search::rerank::default_weights();
+        assert!(rerank_weights_all_finite(&w));
+        w.w_kg = f32::NAN;
+        assert!(!rerank_weights_all_finite(&w));
+        w.w_kg = 0.1;
+        w.w_recency = f32::INFINITY;
+        assert!(!rerank_weights_all_finite(&w));
     }
 
     /// Feedback is joined to its own request. A second recall that merely

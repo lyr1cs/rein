@@ -184,10 +184,13 @@ pub fn default_weights() -> RerankWeights {
 /// Final score is clamped to [0, 2] to allow strong multi-signal matches to
 /// exceed 1.0.
 pub fn rerank_score(f: &RerankFeatures, w: &RerankWeights) -> f32 {
-    let recency_factor = 1.0 / (1.0 + f.recency_days / 7.0);
+    // Ages come from stored timestamps; one in the future yields a
+    // negative age, which would make the decay factor blow up or flip
+    // sign. Treat it as age zero.
+    let recency_factor = 1.0 / (1.0 + f.recency_days.max(0.0) / 7.0);
     let access_factor = (f.access_count.min(20) as f32) / 20.0;
 
-    let usage_recency_factor = 1.0 / (1.0 + f.usage_recency / 14.0);
+    let usage_recency_factor = 1.0 / (1.0 + f.usage_recency.max(0.0) / 14.0);
 
     let score = w.w_fts * f.fts_score
         + w.w_vec * f.vec_score
@@ -210,6 +213,10 @@ pub fn rerank_score(f: &RerankFeatures, w: &RerankWeights) -> f32 {
         + w.w_is_current * f.is_current
         + w.w_cluster_survival * f.cluster_survival;
 
+    // `clamp` passes NaN through; a non-finite score ranks as zero.
+    if !score.is_finite() {
+        return 0.0;
+    }
     score.clamp(0.0, 2.0)
 }
 
@@ -589,6 +596,51 @@ mod tests {
         let w = default_weights();
         let score = rerank_score(&f, &w);
         assert!(score <= 2.0);
+    }
+
+    #[test]
+    fn test_negative_ages_score_like_age_zero() {
+        let base = RerankFeatures {
+            fts_score: 0.2,
+            vec_score: 0.2,
+            kg_score: 0.0,
+            episode_score: 0.0,
+            recency_days: 0.0,
+            access_count: 0,
+            strength: 0.0,
+            importance_weight: 0.0,
+            keyword_overlap: 0.0,
+            topic_match: 0.0,
+            brevity: 0.0,
+            channel_coverage: 0.0,
+            canonical_support: 0.0,
+            source_diversity: 0.0,
+            usage_recency: 0.0,
+            connectivity: 0.0,
+            concept_richness: 0.0,
+            tier_score: 0.0,
+            is_current: 0.0,
+            cluster_survival: 0.0,
+        };
+        let w = default_weights();
+        let expected = rerank_score(&base, &w);
+        // -7 / -14 days make the old denominators exactly zero; -30
+        // makes them negative.
+        for (recency_days, usage_recency) in [(-7.0, -14.0), (-30.0, -30.0)] {
+            let f = RerankFeatures {
+                recency_days,
+                usage_recency,
+                ..base.clone()
+            };
+            let score = rerank_score(&f, &w);
+            assert!(score.is_finite());
+            assert!((score - expected).abs() < 1e-6, "{score} vs {expected}");
+        }
+        let nan = RerankFeatures {
+            fts_score: f32::NAN,
+            ..base.clone()
+        };
+        assert_eq!(rerank_score(&nan, &w), 0.0);
     }
 
     #[test]

@@ -33,12 +33,14 @@ impl EmbedCache {
             "INSERT OR REPLACE INTO embed_cache (query_hash, embedding, created_at) VALUES (?1, ?2, ?3)",
             rusqlite::params![hash, blob, now],
         )?;
-        let count: usize = conn
+        let mut count: usize = conn
             .query_row("SELECT COUNT(*) FROM embed_cache", [], |row| row.get(0))
             .unwrap_or(0);
-        // TTL cleanup: when cache is moderately full, remove stale entries
+        // TTL cleanup: when cache is moderately full, remove stale entries.
+        // Rows it removed no longer count toward the hard limit below.
         if count > 5_000 {
-            let _ = Self::cleanup(conn, 30);
+            let removed = Self::cleanup(conn, 30).unwrap_or(0);
+            count = count.saturating_sub(removed);
         }
         // Evict oldest entries if cache still exceeds hard limit
         const MAX_CACHE_ENTRIES: usize = 10_000;
@@ -140,6 +142,50 @@ mod tests {
         // Same model finds it
         let result = EmbedCache::get(&conn, "same query", "model-a").unwrap();
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_ttl_cleanup_counts_toward_hard_limit() {
+        let conn = setup_db();
+        let stale = (chrono::Utc::now() - chrono::Duration::days(60)).to_rfc3339();
+        let fresh = chrono::Utc::now().to_rfc3339();
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO embed_cache (query_hash, embedding, created_at) VALUES (?1, ?2, ?3)",
+                )
+                .unwrap();
+            for i in 0..6_000 {
+                stmt.execute(rusqlite::params![format!("stale-{i}"), vec![0u8; 4], stale])
+                    .unwrap();
+            }
+            for i in 0..4_500 {
+                stmt.execute(rusqlite::params![format!("fresh-{i}"), vec![0u8; 4], fresh])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        EmbedCache::put(&conn, "new query", "test-model", &[1.0]).unwrap();
+
+        let count = |prefix: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM embed_cache WHERE query_hash LIKE ?1",
+                [format!("{prefix}%")],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count("stale-"), 0, "stale rows are removed by TTL cleanup");
+        assert_eq!(
+            count("fresh-"),
+            4_500,
+            "fresh rows must not be evicted once cleanup brought the cache under the limit"
+        );
+        assert!(EmbedCache::get(&conn, "new query", "test-model")
+            .unwrap()
+            .is_some());
     }
 
     #[test]

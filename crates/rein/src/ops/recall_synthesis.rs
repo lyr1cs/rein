@@ -551,7 +551,9 @@ pub fn run_recall_synthesis_with_policy(
             adaptive_state.and_then(|state| state.judge_calibration_state.as_ref()),
             runtime_adoption.llm_feedback_decay,
             adaptive_state.and_then(|state| {
-                state.ars_effective_scalar(
+                crate::store::adaptive::ars_effective_scalar_with_legacy_fallback(
+                    state,
+                    crate::ops::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE_SYNTHESIS,
                     crate::store::adaptive::ARS_SCALAR_JUDGE_WEIGHT_DECAY_RATE,
                 )
             }),
@@ -621,6 +623,14 @@ pub fn run_recall_synthesis_with_policy(
     // included the first 5 memories, so the UI would render an inline
     // reference to a source the LLM never saw.
     let (prompt, included_count) = build_synthesis_prompt_with_count(results, query, max_chars);
+    // No memory fits in the prompt (no results, or a prompt budget too
+    // small for even one memory header): there is nothing to synthesize
+    // from, so skip the LLM call.
+    if included_count == 0 {
+        outcome.source_count = 0;
+        outcome.skipped_too_few_results = true;
+        return Some(outcome);
+    }
     // v0.26.2 (Bug #O6): replace `outcome.source_count` (pre-truncation
     // `results.len()`) with `included_count` — the count of memory blocks
     // the LLM ACTUALLY saw after the prompt-budget truncation. The GUI
@@ -1436,6 +1446,34 @@ mod tests {
         assert!(!outcome.skipped_adaptive_decision);
         assert!(!outcome.skipped_too_few_results);
         assert!(outcome.synthesis_id.is_none());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn skipped_when_no_memory_fits_the_prompt() {
+        use crate::extract::llm::MockExtractor;
+
+        let mut config = ReinConfig::default();
+        config.ars.recall_synthesis_enabled = true;
+        config.ars.recall_synthesis_min_results = 0;
+        let mock = ExtractorKind::Mock(MockExtractor::with_fixed_response("Should not run."));
+        let outcome = run_recall_synthesis(
+            &[],
+            "test query",
+            &config,
+            Some(true),
+            "Semantic",
+            None,
+            Some(mock),
+        )
+        .unwrap();
+        assert!(outcome.skipped_too_few_results);
+        assert!(
+            outcome.synthesis.is_none(),
+            "no LLM call over zero memories"
+        );
+        assert!(outcome.synthesis_id.is_none());
+        assert_eq!(outcome.source_count, 0);
     }
 
     #[cfg(feature = "test-support")]

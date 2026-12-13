@@ -1062,7 +1062,7 @@ fn build_override_extractor(
 /// Codex R9 P2 fix — v0 returned only "gemini"/"omlx" so two
 /// operators on the same provider with different models couldn't tell
 /// their events apart in calibration / audit queries.
-fn judge_model_id(extractor: &ExtractorKind) -> String {
+pub(crate) fn judge_model_id(extractor: &ExtractorKind) -> String {
     match extractor {
         ExtractorKind::Gemini(g) => format!("gemini:{}", g.model),
         ExtractorKind::Omlx(o) => format!("{}:{}", o.provider_name, o.model),
@@ -1310,10 +1310,17 @@ fn reap_old_judge_call_ledger(store: &SqliteStore, retention_secs: i64) -> ReinR
     Ok(deleted as u64)
 }
 
+/// `cache_ttl_secs` as signed seconds. A value above `i64::MAX` means
+/// "practically forever"; a plain cast would wrap it negative and
+/// expire everything.
+fn ttl_secs_i64(ttl_secs: u64) -> i64 {
+    i64::try_from(ttl_secs).unwrap_or(i64::MAX)
+}
+
 fn reap_concept_summary_instances(store: &SqliteStore, ttl_secs: u64) -> ReinResult<u64> {
     let cutoff = chrono::Utc::now()
         .timestamp()
-        .saturating_sub(ttl_secs as i64);
+        .saturating_sub(ttl_secs_i64(ttl_secs));
     let deleted = store.conn().execute(
         "DELETE FROM concept_summary_instances WHERE refreshed_at < ?1",
         rusqlite::params![cutoff],
@@ -1368,7 +1375,7 @@ fn reap_one_cache_file(path: &std::path::Path, ttl_secs: u64) -> std::io::Result
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
                 .map(|parsed| {
                     let age = now.signed_duration_since(parsed.with_timezone(&chrono::Utc));
-                    age.num_seconds() <= ttl_secs as i64
+                    age.num_seconds() <= ttl_secs_i64(ttl_secs)
                 })
                 .unwrap_or(false);
             if live {
@@ -2304,6 +2311,45 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         assert_eq!(old_rows, 0);
+    }
+
+    #[test]
+    fn reap_expired_caches_keeps_everything_for_huge_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = temp_judge_config(&dir);
+        config.ars.llm_judge.cache_ttl_secs = u64::MAX;
+        let store = SqliteStore::in_memory().unwrap();
+        let now = chrono::Utc::now();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO concept_summary_instances \
+                 (summary_id, concept_id, summary_text, refreshed_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params!["cs", "concept", "text", now.timestamp() - 3600],
+            )
+            .unwrap();
+        let cache_path = crate::ops::handlers::judge::synthesis_cache_path_for_config(&config);
+        let entry = serde_json::json!({
+            "synthesis_id": "s1",
+            "stamp_hash": "h",
+            "stamped_at": (now - chrono::Duration::hours(1)).to_rfc3339()
+        });
+        crate::ops::handlers::judge::append_jsonl_line(&cache_path, &entry).unwrap();
+
+        reap_expired_caches(&store, &config);
+
+        let rows: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM concept_summary_instances", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1, "a TTL above i64::MAX must not reap fresh rows");
+        let text = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(text.contains("\"s1\""), "cache entry must survive");
+        assert_eq!(ttl_secs_i64(u64::MAX), i64::MAX);
+        assert_eq!(ttl_secs_i64(60), 60);
     }
 
     #[test]

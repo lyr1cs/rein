@@ -368,7 +368,9 @@ pub fn no_self_reinforce(ctx: &JudgeContext) -> Result<(), JudgeViolation> {
         // via doctor (a one-line operator info, not warn).
         return Ok(());
     }
-    if ctx.surface_kappa < LLM_JUDGE_KAPPA_FLOOR {
+    // A NaN κ with enough pairs is not evidence of agreement; refuse
+    // the raise instead of letting the comparison below pass it.
+    if ctx.surface_kappa.is_nan() || ctx.surface_kappa < LLM_JUDGE_KAPPA_FLOOR {
         return Err(JudgeViolation::SelfReinforce {
             kappa: ctx.surface_kappa,
             floor: LLM_JUDGE_KAPPA_FLOOR,
@@ -614,6 +616,13 @@ mod tests {
             true,
         );
         assert!(no_self_reinforce(&ctx).is_ok());
+    }
+
+    #[test]
+    fn j3_blocks_nan_kappa_when_defined() {
+        let ctx = ctx_for("h", LLM_JUDGE_J3_MIN_PAIRS + 5, f64::NAN, true);
+        let err = no_self_reinforce(&ctx).unwrap_err();
+        assert!(matches!(err, JudgeViolation::SelfReinforce { .. }));
     }
 
     #[test]
