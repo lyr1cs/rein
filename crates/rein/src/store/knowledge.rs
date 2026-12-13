@@ -64,9 +64,11 @@ impl SqliteStore {
         let result = self.store_knowledge_units_inner(concepts, links, source_memory_ids);
         match &result {
             Ok(_) => {
-                self.conn
-                    .execute_batch("RELEASE knowledge_units")
-                    .map_err(crate::types::ReinError::Database)?;
+                if let Err(e) = self.conn.execute_batch("RELEASE knowledge_units") {
+                    let _ = self.conn.execute_batch("ROLLBACK TO knowledge_units");
+                    let _ = self.conn.execute_batch("RELEASE knowledge_units");
+                    return Err(crate::types::ReinError::Database(e));
+                }
             }
             Err(_) => {
                 let _ = self.conn.execute_batch("ROLLBACK TO knowledge_units");
@@ -389,9 +391,11 @@ impl SqliteStore {
 
         match &result {
             Ok(_) => {
-                self.conn
-                    .execute_batch("RELEASE n_merge")
-                    .map_err(crate::types::ReinError::Database)?;
+                if let Err(e) = self.conn.execute_batch("RELEASE n_merge") {
+                    let _ = self.conn.execute_batch("ROLLBACK TO n_merge");
+                    let _ = self.conn.execute_batch("RELEASE n_merge");
+                    return Err(crate::types::ReinError::Database(e));
+                }
                 // v0.27 R9 P2 fix: enqueue Tantivy/HNSW scrub on the
                 // store's deferred queue instead of running it
                 // synchronously. `store_with_dedup` drains this queue
@@ -639,9 +643,11 @@ impl SqliteStore {
 
         match &result {
             Ok(_) => {
-                self.conn
-                    .execute_batch("RELEASE evolution")
-                    .map_err(crate::types::ReinError::Database)?;
+                if let Err(e) = self.conn.execute_batch("RELEASE evolution") {
+                    let _ = self.conn.execute_batch("ROLLBACK TO evolution");
+                    let _ = self.conn.execute_batch("RELEASE evolution");
+                    return Err(crate::types::ReinError::Database(e));
+                }
                 // External side indexes (Tantivy + HNSW) are fire-and-forget
                 // AFTER the savepoint releases, so their failure can't roll
                 // back the successful DB writes. Mirrors `delete()`.

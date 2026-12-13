@@ -37,7 +37,8 @@ enum HnswLocked<R> {
     Busy,
     /// No index to work on: a database in memory, a lock file that could
     /// not be made or locked, an index that could not be opened (marked
-    /// dirty then).
+    /// dirty then). Also when `f` ran but the index could not be saved
+    /// (marked dirty then): what `f` did is not on disk.
     Unavailable,
 }
 
@@ -1677,18 +1678,28 @@ impl MemoryStore for SqliteStore {
         // Use SAVEPOINT instead of BEGIN TRANSACTION so this can nest inside
         // an outer SAVEPOINT (e.g., GC dry-run preview).
         self.conn.execute_batch("SAVEPOINT decay_batch")?;
-        for u in &updates {
+        // Any failure, the RELEASE included, rolls back to the savepoint and
+        // releases it, so the connection is not left inside it.
+        let result = (|| -> ReinResult<()> {
+            for u in &updates {
+                self.conn.execute(
+                    "UPDATE memories SET strength = ?1 WHERE id = ?2 AND last_accessed = ?3",
+                    rusqlite::params![u.new_strength, u.id, u.last_accessed_snapshot],
+                )?;
+            }
+            // Record last decay time inside the savepoint (not after)
             self.conn.execute(
-                "UPDATE memories SET strength = ?1 WHERE id = ?2 AND last_accessed = ?3",
-                rusqlite::params![u.new_strength, u.id, u.last_accessed_snapshot],
+                "INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_decay_at', ?1)",
+                rusqlite::params![now.to_rfc3339()],
             )?;
+            self.conn.execute_batch("RELEASE decay_batch")?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = self.conn.execute_batch("ROLLBACK TO decay_batch");
+            let _ = self.conn.execute_batch("RELEASE decay_batch");
+            return Err(e);
         }
-        // Record last decay time inside the savepoint (not after)
-        self.conn.execute(
-            "INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_decay_at', ?1)",
-            rusqlite::params![now.to_rfc3339()],
-        )?;
-        self.conn.execute_batch("RELEASE decay_batch")?;
 
         Ok(count)
     }
@@ -1916,89 +1927,96 @@ impl SqliteStore {
         // candidate set.  Without this, another writer can insert or decay a memory
         // between the two statements, making side-index cleanup incorrect.
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        // Any failure up to and including the COMMIT rolls the transaction
+        // back, so the connection is not left inside it.
+        let result = (|| -> ReinResult<(Vec<String>, usize)> {
+            let ids: Vec<String> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM memories WHERE layer = 'STM' AND strength < ?1
+                     AND importance NOT IN ('critical', 'high')",
+                )?;
+                let result: Vec<String> = stmt
+                    .query_map(rusqlite::params![threshold], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                result
+            };
 
-        let ids: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id FROM memories WHERE layer = 'STM' AND strength < ?1
+            // v1.2 audit F28 / codex remediation R1 P2: reference scrubbing runs
+            // BEFORE the DELETE — clean_memory_refs splices supersede chains by
+            // reading the victim's own superseded_by, which requires the row to
+            // still exist (mirrors delete()'s clean-then-delete order).
+            for id in &ids {
+                clean_memory_refs(&self.conn, id)?;
+            }
+
+            let rows = self.conn.execute(
+                "DELETE FROM memories WHERE layer = 'STM' AND strength < ?1
                  AND importance NOT IN ('critical', 'high')",
+                rusqlite::params![threshold],
             )?;
-            let result: Vec<String> = stmt
-                .query_map(rusqlite::params![threshold], |row| row.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-            result
-        };
 
-        // v1.2 audit F28 / codex remediation R1 P2: reference scrubbing runs
-        // BEFORE the DELETE — clean_memory_refs splices supersede chains by
-        // reading the victim's own superseded_by, which requires the row to
-        // still exist (mirrors delete()'s clean-then-delete order).
-        for id in &ids {
-            if let Err(e) = clean_memory_refs(&self.conn, id) {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                return Err(e);
+            // sqlite-vec row deletion lives INSIDE the transaction. `vec_memories`
+            // is a vec0 virtual table with NO FK cascade — the same invariant the
+            // single-row `delete()` path enforces (sqlite.rs ~line 1048). Without
+            // this, every pruned STM row leaves a ghost embedding that the vector
+            // channel keeps returning forever, growing unboundedly with each prune
+            // sweep. On any failure we abort the transaction so DB + side index
+            // never diverge.
+            for id in &ids {
+                vec::delete_embedding(&self.conn, id)?;
             }
-        }
 
-        let rows = self.conn.execute(
-            "DELETE FROM memories WHERE layer = 'STM' AND strength < ?1
-             AND importance NOT IN ('critical', 'high')",
-            rusqlite::params![threshold],
-        )?;
-
-        // sqlite-vec row deletion lives INSIDE the transaction. `vec_memories`
-        // is a vec0 virtual table with NO FK cascade — the same invariant the
-        // single-row `delete()` path enforces (sqlite.rs ~line 1048). Without
-        // this, every pruned STM row leaves a ghost embedding that the vector
-        // channel keeps returning forever, growing unboundedly with each prune
-        // sweep. On any failure we abort the transaction so DB + side index
-        // never diverge.
-        for id in &ids {
-            if let Err(e) = vec::delete_embedding(&self.conn, id) {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                return Err(e);
-            }
-        }
-
-        // Remove pruned memory IDs from concept.source_memory_ids in a single pass.
-        // We load all concepts once, filter to those with any pruned ID, and update them.
-        // This avoids one LIKE full-table scan per pruned memory (O(n*m) → O(m)).
-        if !ids.is_empty() {
-            let pruned_set: std::collections::HashSet<&str> =
-                ids.iter().map(|s| s.as_str()).collect();
-            let all_concepts: Vec<(String, String)> = self
-                .conn
-                .prepare(
-                    "SELECT id, source_memory_ids FROM concepts WHERE source_memory_ids != '[]'",
-                )
-                .and_then(|mut stmt| {
-                    stmt.query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            // Remove pruned memory IDs from concept.source_memory_ids in a single pass.
+            // We load all concepts once, filter to those with any pruned ID, and update them.
+            // This avoids one LIKE full-table scan per pruned memory (O(n*m) → O(m)).
+            if !ids.is_empty() {
+                let pruned_set: std::collections::HashSet<&str> =
+                    ids.iter().map(|s| s.as_str()).collect();
+                let all_concepts: Vec<(String, String)> = self
+                    .conn
+                    .prepare(
+                        "SELECT id, source_memory_ids FROM concepts WHERE source_memory_ids != '[]'",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map(|mapped| mapped.filter_map(|r| r.ok()).collect())
                     })
-                    .map(|mapped| mapped.filter_map(|r| r.ok()).collect())
-                })
-                .unwrap_or_default();
-            for (concept_id, raw_ids) in all_concepts {
-                if let Ok(mut mids) = serde_json::from_str::<Vec<String>>(&raw_ids) {
-                    let before = mids.len();
-                    mids.retain(|mid| !pruned_set.contains(mid.as_str()));
-                    if mids.len() != before {
-                        let updated = serde_json::to_string(&mids).unwrap_or_default();
-                        self.conn.execute(
-                            "UPDATE concepts SET source_memory_ids = ?1 WHERE id = ?2",
-                            rusqlite::params![updated, concept_id],
-                        )?;
+                    .unwrap_or_default();
+                for (concept_id, raw_ids) in all_concepts {
+                    if let Ok(mut mids) = serde_json::from_str::<Vec<String>>(&raw_ids) {
+                        let before = mids.len();
+                        mids.retain(|mid| !pruned_set.contains(mid.as_str()));
+                        if mids.len() != before {
+                            let updated = serde_json::to_string(&mids).unwrap_or_default();
+                            self.conn.execute(
+                                "UPDATE concepts SET source_memory_ids = ?1 WHERE id = ?2",
+                                rusqlite::params![updated, concept_id],
+                            )?;
+                        }
                     }
                 }
+
+                // (v1.2 audit F28: full reference scrubbing — including chain
+                // splicing — runs via clean_memory_refs BEFORE the DELETE above;
+                // this batched concepts pass remains as the fast path and is
+                // idempotent with it.)
             }
 
-            // (v1.2 audit F28: full reference scrubbing — including chain
-            // splicing — runs via clean_memory_refs BEFORE the DELETE above;
-            // this batched concepts pass remains as the fast path and is
-            // idempotent with it.)
-        }
-
-        self.conn.execute_batch("COMMIT")?;
+            self.conn.execute_batch("COMMIT")?;
+            Ok((ids, rows))
+        })();
+        let (ids, rows) = match result {
+            Ok(done) => done,
+            Err(e) => {
+                if !self.conn.is_autocommit() {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                return Err(e);
+            }
+        };
 
         // Side-index cleanup runs outside the transaction (non-SQL, fire-and-forget)
         for id in &ids {
@@ -2396,6 +2414,10 @@ impl SqliteStore {
                 // for rows whose DB changes were never durable. Match
                 // explicitly so we can clear the queue on commit failure.
                 if let Err(e) = self.conn.execute_batch("COMMIT") {
+                    // A failed COMMIT can leave the transaction open.
+                    if !self.conn.is_autocommit() {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                    }
                     self.pending_index_scrub.borrow_mut().clear();
                     return Err(e.into());
                 }
@@ -3026,11 +3048,15 @@ impl SqliteStore {
             }
         };
         let result = f(&mut index);
-        if let Err(e) = index.save() {
-            tracing::debug!(error = %e, "HNSW index save failed");
-            tracing::warn!("HNSW index save failed; index marked dirty");
-            crate::store::hnsw::HnswIndex::mark_dirty(&hnsw_path);
-        }
+        let saved = match index.save() {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, "HNSW index save failed");
+                tracing::warn!("HNSW index save failed; index marked dirty");
+                crate::store::hnsw::HnswIndex::mark_dirty(&hnsw_path);
+                false
+            }
+        };
 
         #[cfg(unix)]
         {
@@ -3039,7 +3065,11 @@ impl SqliteStore {
         }
         drop(lock_file);
 
-        HnswLocked::Done(result)
+        if saved {
+            HnswLocked::Done(result)
+        } else {
+            HnswLocked::Unavailable
+        }
     }
 
     /// Fire-and-forget: update HNSW index after a write (if embedding available).
@@ -3499,7 +3529,13 @@ impl SqliteStore {
 
         match result {
             Ok(deleted) => {
-                self.conn.execute("COMMIT", [])?;
+                if let Err(e) = self.conn.execute("COMMIT", []) {
+                    // A failed COMMIT can leave the transaction open.
+                    if !self.conn.is_autocommit() {
+                        let _ = self.conn.execute("ROLLBACK", []);
+                    }
+                    return Err(e.into());
+                }
                 if !deleted {
                     return Err(ReinError::NotFound(format!("memory {id} not found")));
                 }
@@ -3569,7 +3605,11 @@ impl SqliteStore {
         })();
         match result {
             Ok(()) => {
-                self.conn.execute("RELEASE mark_superseded", [])?;
+                if let Err(e) = self.conn.execute("RELEASE mark_superseded", []) {
+                    let _ = self.conn.execute("ROLLBACK TO mark_superseded", []);
+                    let _ = self.conn.execute("RELEASE mark_superseded", []);
+                    return Err(e.into());
+                }
                 Ok(())
             }
             Err(e) => {
@@ -6578,5 +6618,92 @@ enabled = true
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(foreign_keys, 1, "foreign_keys must be ON");
+    }
+
+    /// A failed index save leaves what the closure did off disk, so the
+    /// batch removal must report `false` (nothing written), not `true`.
+    #[test]
+    fn hnsw_batch_removal_reports_false_when_the_index_save_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("hnsw-save-fail.db");
+        let store = SqliteStore::new(&path, "text-embedding-3-large", 3).unwrap();
+        // A directory where the metadata temp file goes makes `save` fail.
+        let meta_tmp = store.hnsw_path().with_extension("usearch.meta.tmp");
+        std::fs::create_dir_all(&meta_tmp).unwrap();
+
+        assert!(
+            !store.remove_unvectored_from_hnsw(&["no-vector-row"], true),
+            "a failed save must not count as written"
+        );
+        assert!(crate::store::hnsw::HnswIndex::is_dirty(&store.hnsw_path()));
+    }
+
+    /// A failure inside the prune transaction rolls it back: the connection
+    /// is not left inside an open transaction, and the next call works.
+    #[test]
+    fn prune_memories_only_rolls_back_on_a_failure_inside_the_transaction() {
+        let store = SqliteStore::in_memory().unwrap();
+        let id = store
+            .store(test_memory("prune", "weak", Importance::Low))
+            .unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_prune BEFORE DELETE ON memories
+                 BEGIN SELECT RAISE(ABORT, 'injected prune failure'); END",
+            )
+            .unwrap();
+
+        let err = store
+            .prune_memories_only(2.0, false)
+            .expect_err("the injected failure must surface");
+        assert!(err.to_string().contains("injected prune failure"), "{err}");
+        assert!(
+            store.conn().is_autocommit(),
+            "the transaction must be rolled back, not left open"
+        );
+        assert!(
+            store.get(&id).is_ok(),
+            "the memory must survive the rollback"
+        );
+
+        store
+            .conn()
+            .execute_batch("DROP TRIGGER fail_prune")
+            .unwrap();
+        assert_eq!(store.prune_memories_only(2.0, false).unwrap(), 1);
+        assert!(store.get(&id).is_err());
+    }
+
+    /// A failure inside the decay savepoint rolls back to it and releases it.
+    #[test]
+    fn apply_decay_releases_its_savepoint_on_a_failure() {
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .store(test_memory("decay", "row", Importance::Low))
+            .unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_decay BEFORE INSERT ON metadata
+                 WHEN NEW.key = 'last_decay_at'
+                 BEGIN SELECT RAISE(ABORT, 'injected decay failure'); END",
+            )
+            .unwrap();
+
+        let err = store
+            .apply_decay()
+            .expect_err("the injected failure must surface");
+        assert!(err.to_string().contains("injected decay failure"), "{err}");
+        assert!(
+            store.conn().is_autocommit(),
+            "the savepoint must be released, not left open"
+        );
+
+        store
+            .conn()
+            .execute_batch("DROP TRIGGER fail_decay")
+            .unwrap();
+        store.apply_decay().expect("the connection is usable again");
     }
 }

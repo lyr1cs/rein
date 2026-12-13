@@ -475,20 +475,29 @@ impl SqliteStore {
         let conn = self.conn();
         conn.execute_batch("SAVEPOINT refine_concept")?;
         let result = (|| -> ReinResult<()> {
-            if let Some(old) = self.get_concept(memoir_name, concept_name)? {
-                let rev_id = ulid::Ulid::new().to_string();
-                let labels_json = serde_json::to_string(&old.labels).unwrap_or_default();
-                let source_json = serde_json::to_string(&old.source_memory_ids).unwrap_or_default();
-                conn.execute(
-                    "INSERT INTO concept_revisions (id, concept_id, revision, definition, confidence, labels, source_memory_ids, episode_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    rusqlite::params![
-                        rev_id, old.id, old.revision, old.definition, old.confidence,
-                        labels_json, source_json, old.last_episode_id,
-                        old.updated_at.to_rfc3339(),
-                    ],
-                )?;
-            }
+            // `get_concept` matches the normalized name; the UPDATE below
+            // targets the row it found by id, so a name that differs only in
+            // case or spacing refines that row instead of reporting NotFound.
+            let not_found = || {
+                ReinError::NotFound(format!(
+                    "concept '{concept_name}' not found in memoir '{memoir_name}'"
+                ))
+            };
+            let old = self
+                .get_concept(memoir_name, concept_name)?
+                .ok_or_else(not_found)?;
+            let rev_id = ulid::Ulid::new().to_string();
+            let labels_json = serde_json::to_string(&old.labels).unwrap_or_default();
+            let source_json = serde_json::to_string(&old.source_memory_ids).unwrap_or_default();
+            conn.execute(
+                "INSERT INTO concept_revisions (id, concept_id, revision, definition, confidence, labels, source_memory_ids, episode_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    rev_id, old.id, old.revision, old.definition, old.confidence,
+                    labels_json, source_json, old.last_episode_id,
+                    old.updated_at.to_rfc3339(),
+                ],
+            )?;
 
             let now = Utc::now();
             // E1: invalidate Cap A `living_summary*` only when the
@@ -510,14 +519,12 @@ impl SqliteStore {
                      living_summary_id = CASE WHEN definition = ?1 THEN living_summary_id ELSE NULL END,
                      living_summary_updated_at = CASE WHEN definition = ?1 THEN living_summary_updated_at ELSE NULL END,
                      living_summary_source_revision = CASE WHEN definition = ?1 THEN living_summary_source_revision ELSE NULL END
-                 WHERE memoir_id = ?3 AND name = ?4",
-                rusqlite::params![new_definition, now.to_rfc3339(), memoir.id, concept_name],
+                 WHERE memoir_id = ?3 AND id = ?4",
+                rusqlite::params![new_definition, now.to_rfc3339(), memoir.id, old.id],
             )?;
 
             if rows == 0 {
-                return Err(ReinError::NotFound(format!(
-                    "concept '{concept_name}' not found in memoir '{memoir_name}'"
-                )));
+                return Err(not_found());
             }
             Ok(())
         })();
@@ -785,6 +792,27 @@ impl SqliteStore {
                             "UPDATE memories SET concept_ids = REPLACE(concept_ids, ?1, ?2) WHERE concept_ids LIKE ?3",
                             rusqlite::params![old_ref, new_ref, like_pat],
                         )?;
+                        // A memory that already listed the canonical now
+                        // lists it twice: keep each id once, in its first
+                        // slot, as the episodes below do.
+                        self.conn().execute(
+                            "UPDATE memories
+                             SET concept_ids = (
+                                SELECT json_group_array(value)
+                                FROM (
+                                    SELECT value, MIN(key) AS first_key
+                                    FROM json_each(memories.concept_ids)
+                                    GROUP BY value
+                                    ORDER BY first_key
+                                )
+                             )
+                             WHERE concept_ids LIKE ?2
+                               AND CASE WHEN json_valid(concept_ids)
+                                   THEN (SELECT COUNT(*) FROM json_each(memories.concept_ids)
+                                         WHERE value = ?1) > 1
+                                   ELSE 0 END",
+                            rusqlite::params![canonical.id, format!("%{}%", canonical.id)],
+                        )?;
                     }
                     // Episodes reference concepts in a JSON array as well;
                     // repoint the duplicate to the canonical and collapse the
@@ -833,9 +861,11 @@ impl SqliteStore {
 
         match &result {
             Ok(_) => {
-                self.conn()
-                    .execute_batch("RELEASE dedup_concepts")
-                    .map_err(ReinError::Database)?;
+                if let Err(e) = self.conn().execute_batch("RELEASE dedup_concepts") {
+                    let _ = self.conn().execute_batch("ROLLBACK TO dedup_concepts");
+                    let _ = self.conn().execute_batch("RELEASE dedup_concepts");
+                    return Err(ReinError::Database(e));
+                }
             }
             Err(_) => {
                 let _ = self.conn().execute_batch("ROLLBACK TO dedup_concepts");
@@ -2634,5 +2664,71 @@ mod tests {
         // Revision should have incremented and definition updated.
         assert_eq!(after.revision, 2);
         assert!(after.definition.contains("TTL"));
+    }
+
+    /// A name that matches only after normalization refines the row that
+    /// `get_concept` found, instead of reporting NotFound.
+    #[test]
+    fn refine_concept_by_a_normalized_name_updates_the_found_row() {
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .create_memoir(make_memoir("arch", "Architecture"))
+            .unwrap();
+        store
+            .add_concept(make_concept("arch", "Adaptive Engine", "v1"))
+            .unwrap();
+
+        store
+            .refine_concept("arch", "adaptive-engine", "v2")
+            .expect("a normalized name must refine the concept");
+        let after = store
+            .get_concept("arch", "Adaptive Engine")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.definition, "v2");
+        assert_eq!(after.revision, 2);
+
+        let missing = store.refine_concept("arch", "nonexistent", "v3");
+        assert!(matches!(missing, Err(ReinError::NotFound(_))));
+    }
+
+    /// A memory that lists both the canonical and the duplicate ends up
+    /// listing the canonical once, in its first slot.
+    #[test]
+    fn test_dedup_concepts_repoints_memory_concept_ids_without_duplicates() {
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .create_memoir(make_memoir("arch", "Architecture"))
+            .unwrap();
+        let canonical_id = store
+            .add_concept(make_concept("arch", "HNSW Index", "the index"))
+            .unwrap();
+        let dupe_id = store
+            .add_concept(make_concept("arch", "hnsw-index", "the index again"))
+            .unwrap();
+        let memory_id = ulid::Ulid::new().to_string();
+        let both = serde_json::to_string(&[&canonical_id, &dupe_id]).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO memories (id, layer, topic, summary, content, importance, source,
+                                       decay_lambda, concept_ids, created_at, updated_at, last_accessed)
+                 VALUES (?1, 'STM', 't', 's', 'c', 'low', 'manual', 0.1, ?2, ?3, ?3, ?3)",
+                rusqlite::params![memory_id, both, Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+
+        let (groups, removed) = store.dedup_concepts().unwrap();
+        assert_eq!((groups, removed), (1, 1));
+        let raw: String = store
+            .conn()
+            .query_row(
+                "SELECT concept_ids FROM memories WHERE id = ?1",
+                rusqlite::params![memory_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ids: Vec<String> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(ids, vec![canonical_id]);
     }
 }

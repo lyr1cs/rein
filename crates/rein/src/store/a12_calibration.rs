@@ -1369,6 +1369,19 @@ pub fn compare_and_swap_a12_calibration(
     finish_a12_savepoint(conn, operation)
 }
 
+/// Whether the epoch-guarded triggers can bump `raw`: the same test as the
+/// trigger's (non-empty, ASCII digits only, at most 19 characters, below
+/// `i64::MAX`). A value they refuse blocks every guarded write, so it must
+/// count as malformed here too.
+fn a12_input_epoch_is_bumpable(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 19
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw
+            .parse::<u64>()
+            .is_ok_and(|epoch| epoch < i64::MAX as u64)
+}
+
 /// Outcome of an explicit `a12_input_epoch` re-baseline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RepairA12InputEpochOutcome {
@@ -1406,10 +1419,7 @@ pub fn repair_malformed_a12_input_epoch(
                 observed_value: None,
             });
         };
-        let healthy = raw
-            .parse::<u64>()
-            .is_ok_and(|epoch| epoch <= i64::MAX as u64);
-        if healthy {
+        if a12_input_epoch_is_bumpable(&raw) {
             return Ok(RepairA12InputEpochOutcome {
                 reset: false,
                 calibration_invalidated: false,
@@ -2456,5 +2466,37 @@ mod tests {
         assert!(out_of_range.reset);
         assert!(out_of_range.calibration_invalidated);
         assert_eq!(load_a12_input_epoch(&conn).unwrap(), 0);
+    }
+
+    /// Values the bump trigger refuses must be repaired, or every guarded
+    /// write stays blocked; a value it accepts must be left alone.
+    #[test]
+    fn repair_malformed_a12_input_epoch_matches_the_bump_trigger() {
+        let conn = conn();
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, '0')",
+            params![A12_INPUT_EPOCH_METADATA_KEY],
+        )
+        .unwrap();
+        let set = |value: &str| {
+            conn.execute(
+                "UPDATE metadata SET value = ?1 WHERE key = ?2",
+                params![value, A12_INPUT_EPOCH_METADATA_KEY],
+            )
+            .unwrap();
+        };
+        let zero_padded_21 = format!("{}1", "0".repeat(20));
+        for refused in ["+1", "9223372036854775807", zero_padded_21.as_str()] {
+            set(refused);
+            let outcome = repair_malformed_a12_input_epoch(&conn).unwrap();
+            assert!(outcome.reset, "{refused} must be re-baselined");
+            assert_eq!(outcome.observed_value.as_deref(), Some(refused));
+            assert_eq!(load_a12_input_epoch(&conn).unwrap(), 0);
+        }
+        for accepted in ["0", "9223372036854775806", "0000000000000000001"] {
+            set(accepted);
+            let outcome = repair_malformed_a12_input_epoch(&conn).unwrap();
+            assert!(!outcome.reset, "{accepted} must be left alone");
+        }
     }
 }

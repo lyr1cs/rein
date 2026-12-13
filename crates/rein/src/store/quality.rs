@@ -309,14 +309,22 @@ impl SqliteStore {
                 // We protect any concept with at least one active reference, regardless of
                 // how many source_memory_ids the concept tracks — those may be stale after
                 // STM prune removed memories without updating concept.source_memory_ids.
-                let external_ref_count: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM memories WHERE concept_ids LIKE ?1 ESCAPE '\\'",
-                        rusqlite::params![format!("%\"{}\"%", escaped_cid)],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
+                // A failed count is not "no references": the concept is kept.
+                let external_ref_count: i64 = match self.conn.query_row(
+                    "SELECT COUNT(*) FROM memories WHERE concept_ids LIKE ?1 ESCAPE '\\'",
+                    rusqlite::params![format!("%\"{}\"%", escaped_cid)],
+                    |r| r.get(0),
+                ) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        tracing::warn!(
+                            concept = %concept.id,
+                            error = %error,
+                            "concept reference count failed; concept kept"
+                        );
+                        continue;
+                    }
+                };
                 if external_ref_count > 0 {
                     continue;
                 }
@@ -333,10 +341,17 @@ impl SqliteStore {
                         "DELETE FROM concept_links WHERE source_id = ?1 OR target_id = ?1",
                         rusqlite::params![concept.id],
                     );
-                    let _ = self.conn.execute(
+                    if let Err(error) = self.conn.execute(
                         "DELETE FROM concepts WHERE id = ?1",
                         rusqlite::params![concept.id],
-                    );
+                    ) {
+                        tracing::warn!(
+                            concept = %concept.id,
+                            error = %error,
+                            "low-quality concept delete failed"
+                        );
+                        continue;
+                    }
                     pruned += 1;
 
                     // Not on a hub: a memory row there is derived from its
@@ -667,5 +682,58 @@ mod tests {
             .get_concept("test-memoir", "low-quality-concept")
             .unwrap();
         assert!(after.is_none(), "Low-quality concept should be deleted");
+    }
+
+    /// A failed reference count must not read as "no references": the
+    /// concept is kept, and pruned once the count works again.
+    #[test]
+    fn prune_low_quality_concepts_keeps_a_concept_when_the_ref_count_fails() {
+        let store = SqliteStore::in_memory().unwrap();
+        let memoir = Memoir {
+            id: String::new(),
+            name: "test-memoir".to_string(),
+            description: "test".to_string(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        store.create_memoir(memoir).unwrap();
+        // Orphaned (no source memories) and below the score threshold.
+        let concept = Concept {
+            id: String::new(),
+            memoir_id: "test-memoir".to_string(),
+            name: "orphan-concept".to_string(),
+            definition: "orphan".to_string(),
+            labels: vec![],
+            source_memory_ids: vec![],
+            confidence: 0.1,
+            revision: 1,
+            last_episode_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            living_summary: None,
+            living_summary_updated_at: None,
+            living_summary_source_revision: None,
+            living_summary_id: None,
+        };
+        store.add_concept(concept).unwrap();
+
+        // A temp view shadows `memories`; reading its concept_ids fails.
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TEMP VIEW memories AS SELECT json_extract('not json', '$') AS concept_ids",
+            )
+            .unwrap();
+        assert_eq!(store.prune_low_quality_concepts().unwrap(), 0);
+        assert!(store
+            .get_concept("test-memoir", "orphan-concept")
+            .unwrap()
+            .is_some());
+
+        store
+            .conn()
+            .execute_batch("DROP VIEW temp.memories")
+            .unwrap();
+        assert_eq!(store.prune_low_quality_concepts().unwrap(), 1);
     }
 }
