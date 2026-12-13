@@ -72,8 +72,9 @@ pub struct ConsolidationGroupReport {
     pub source_topics: Vec<String>,
     pub memory_count: usize,
     pub created_id: Option<String>,
-    /// Set when the group was left untouched because the LLM synthesis
-    /// call failed; the sources stay as they were for a later run.
+    /// Set when the group was left untouched: the LLM synthesis call
+    /// failed, or the replacement was refused (a source changed since it
+    /// was loaded). The sources stay as they were for a later run.
     pub skipped_reason: Option<String>,
 }
 
@@ -476,9 +477,7 @@ pub fn run_consolidation(
             continue;
         }
 
-        report.memories_replaced += memories.len();
-        report.groups_processed += 1;
-
+        let mut skipped_reason = None;
         let created_id = if dry_run {
             None
         } else {
@@ -505,17 +504,22 @@ pub fn run_consolidation(
                         "consolidation: group '{}' skipped: {e}",
                         group.canonical_topic
                     );
+                    skipped_reason = Some(e.to_string());
                     None
                 }
             }
         };
+        if skipped_reason.is_none() {
+            report.memories_replaced += memories.len();
+            report.groups_processed += 1;
+        }
 
         report.groups.push(ConsolidationGroupReport {
             canonical_topic: group.canonical_topic.clone(),
             source_topics: group.topics.clone(),
             memory_count: memories.len(),
             created_id,
-            skipped_reason: None,
+            skipped_reason,
         });
     }
 
@@ -681,9 +685,7 @@ pub async fn run_consolidation_async(
                 PreparedReplacement::DryRun => None,
                 PreparedReplacement::Ready(memory, _) => Some(*memory),
             };
-            report.memories_replaced += memories.len();
-            report.groups_processed += 1;
-
+            let mut skipped_reason = None;
             let created_id = if let Some(replacement) = replacement {
                 let new_id = replacement.id.clone();
                 // Snapshot-checked, ID-based replacement (see the single-group
@@ -700,20 +702,24 @@ pub async fn run_consolidation_async(
                             "consolidation: group '{}' skipped: {e}",
                             group.canonical_topic
                         );
-                        report.memories_replaced -= memories.len();
+                        skipped_reason = Some(e.to_string());
                         None
                     }
                 }
             } else {
                 None
             };
+            if skipped_reason.is_none() {
+                report.memories_replaced += memories.len();
+                report.groups_processed += 1;
+            }
 
             report.groups.push(ConsolidationGroupReport {
                 canonical_topic: group.canonical_topic.clone(),
                 source_topics: group.topics.clone(),
                 memory_count: memories.len(),
                 created_id,
-                skipped_reason: None,
+                skipped_reason,
             });
         }
     }
@@ -1640,5 +1646,57 @@ mod tests {
         let mut expected = vec![id_a, id_b];
         expected.sort();
         assert_eq!(remaining_ids, expected);
+    }
+
+    // A group whose replacement the store refuses is reported as skipped,
+    // with the reason, and is not counted as processed or replaced.
+    fn store_two_and_refuse_inserts(store: &SqliteStore) {
+        for (summary, content) in [
+            ("unit tests", "Write unit tests with #[test]"),
+            ("integration tests", "Integration tests in tests/ directory"),
+        ] {
+            store
+                .store(test_memory("rust-testing", summary, content, vec!["rust"]))
+                .unwrap();
+        }
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_insert BEFORE INSERT ON memories \
+                 BEGIN SELECT RAISE(ABORT, 'refused for test'); END;",
+            )
+            .unwrap();
+    }
+
+    fn assert_refused_group_is_skipped(report: &ConsolidateReport) {
+        assert_eq!(report.groups_processed, 0);
+        assert_eq!(report.memories_replaced, 0);
+        assert_eq!(report.groups.len(), 1);
+        assert!(report.groups[0].created_id.is_none());
+        assert!(report.groups[0].skipped_reason.is_some());
+    }
+
+    #[test]
+    fn refused_consolidation_is_not_counted_sync() {
+        let store = SqliteStore::in_memory().unwrap();
+        let config = ReinConfig::default();
+        store_two_and_refuse_inserts(&store);
+        let groups =
+            crate::ops::resolve_topic_groups(&store, None, &[], None, true, false).unwrap();
+        let report = run_consolidation(&store, &config, &groups, None, false).unwrap();
+        assert_refused_group_is_skipped(&report);
+    }
+
+    #[tokio::test]
+    async fn refused_consolidation_is_not_counted_async() {
+        let store = SqliteStore::in_memory().unwrap();
+        let config = ReinConfig::default();
+        store_two_and_refuse_inserts(&store);
+        let groups =
+            crate::ops::resolve_topic_groups(&store, None, &[], None, true, false).unwrap();
+        let report = run_consolidation_async(&store, &config, &groups, None, false)
+            .await
+            .unwrap();
+        assert_refused_group_is_skipped(&report);
     }
 }

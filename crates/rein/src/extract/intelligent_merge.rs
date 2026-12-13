@@ -230,8 +230,7 @@ pub fn classify_insertion(
             Some(v)
         }
         Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("JSON parse") || msg.contains("missing ") {
+            if is_parse_error(&e.to_string()) {
                 METRICS.parse_err.fetch_add(1, Ordering::Relaxed);
             } else {
                 METRICS.http_err.fetch_add(1, Ordering::Relaxed);
@@ -240,6 +239,16 @@ pub fn classify_insertion(
             None
         }
     }
+}
+
+/// Whether a classify error is about the model's answer rather than the
+/// call: a response without the expected field, or a verdict that does not
+/// parse (`parse_verdict` reports those through `unparseable_output_error`).
+fn is_parse_error(msg: &str) -> bool {
+    msg.contains("JSON parse")
+        || msg.contains("missing ")
+        || msg.contains("failed to parse")
+        || msg.contains("unparseable")
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +496,15 @@ fn strip_fences(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // A verdict that does not parse counts as a parse error, not an HTTP one.
+    #[test]
+    fn unparseable_verdict_is_classified_as_parse_error() {
+        let err = super::parse_verdict("not json at all").unwrap_err();
+        assert!(super::is_parse_error(&err.to_string()), "{err}");
+        assert!(super::is_parse_error("missing choices[0].message.content"));
+        assert!(!super::is_parse_error("HTTP 503 Service Unavailable"));
+    }
+
     use super::*;
 
     #[test]

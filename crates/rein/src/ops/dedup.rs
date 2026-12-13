@@ -190,6 +190,10 @@ fn merge_memory_into_winner(
                 .take(crate::types::SUMMARY_MAX_CHARS)
                 .collect()
         });
+        // mark_superseded first: it is pure SQL and rolls back with the
+        // savepoint, while update() also writes the side indexes, which a
+        // rollback does not undo (same order as the vec_dedup merge).
+        store.mark_superseded(&loser.id, winner_id)?;
         store.update(&winner)?;
         if content_capped {
             store.conn().execute(
@@ -197,7 +201,6 @@ fn merge_memory_into_winner(
                 rusqlite::params![winner_id],
             )?;
         }
-        store.mark_superseded(&loser.id, winner_id)?;
         record_dedup_artifacts(
             store,
             winner_id,
@@ -316,27 +319,30 @@ pub async fn resolve_dedup_job_async(
             // Wrap in SAVEPOINT for atomicity (same as Duplicate branch)
             store.conn().execute_batch("SAVEPOINT dedup_update")?;
             let update_result = (|| -> ReinResult<()> {
-                if let Ok(mut winner) = store.get(new_id) {
-                    for kw in &existing.keywords {
-                        if !winner.keywords.contains(kw) {
-                            winner.keywords.push(kw.clone());
-                        }
+                // The winner must still exist: superseding `existing` by a
+                // row that is gone would leave it pointing at nothing.
+                let mut winner = store.get(new_id)?;
+                for kw in &existing.keywords {
+                    if !winner.keywords.contains(kw) {
+                        winner.keywords.push(kw.clone());
                     }
-                    winner.importance = winner.importance.max(existing.importance);
-                    winner.layer = winner.importance.auto_layer();
-                    winner.decay_lambda = winner.decay_lambda.min(existing.decay_lambda);
-                    winner.strength = (winner.strength + 0.05).min(1.0);
-                    if !verdict.merged_summary.trim().is_empty() {
-                        winner.summary = verdict
-                            .merged_summary
-                            .chars()
-                            .take(crate::types::SUMMARY_MAX_CHARS)
-                            .collect();
-                    }
-                    winner.updated_at = chrono::Utc::now();
-                    store.update(&winner)?;
                 }
+                winner.importance = winner.importance.max(existing.importance);
+                winner.layer = winner.importance.auto_layer();
+                winner.decay_lambda = winner.decay_lambda.min(existing.decay_lambda);
+                winner.strength = (winner.strength + 0.05).min(1.0);
+                if !verdict.merged_summary.trim().is_empty() {
+                    winner.summary = verdict
+                        .merged_summary
+                        .chars()
+                        .take(crate::types::SUMMARY_MAX_CHARS)
+                        .collect();
+                }
+                winner.updated_at = chrono::Utc::now();
+                // Pure-SQL supersede before update(), whose side-index
+                // writes a rollback cannot undo.
                 store.mark_superseded(existing_id, new_id)?;
+                store.update(&winner)?;
                 record_dedup_artifacts(
                     store,
                     new_id,
@@ -477,6 +483,55 @@ fn clear_vec_dedup_flag_if_text_unchanged(conn: &rusqlite::Connection, id: &str,
          WHERE id = ?1 AND ('topic:' || topic || ' | ' || summary || ' | ' || content) = ?2",
         rusqlite::params![id, enriched],
     );
+}
+
+/// Where a pending vec_dedup row stands when its turn in the pass comes.
+#[derive(Debug, PartialEq, Eq)]
+enum VecDedupRowState {
+    /// Live canonical still holding the text the pass loaded.
+    Current,
+    /// Live, but its topic, summary or content changed since it was loaded
+    /// (or it can no longer be read).
+    Changed,
+    /// Superseded, or no longer `active`/`updated`.
+    NotLive,
+}
+
+fn vec_dedup_row_state(
+    conn: &rusqlite::Connection,
+    id: &str,
+    topic: &str,
+    summary: &str,
+    content: &str,
+) -> VecDedupRowState {
+    use rusqlite::OptionalExtension;
+    let row: Option<(String, String, String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT topic, summary, content, superseded_by, status FROM memories WHERE id = ?1",
+            rusqlite::params![id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((cur_topic, cur_summary, cur_content, superseded_by, status)) = row else {
+        return VecDedupRowState::Changed;
+    };
+    if superseded_by.is_some() || !matches!(status.as_str(), "active" | "updated") {
+        return VecDedupRowState::NotLive;
+    }
+    if cur_topic != topic || cur_summary != summary || cur_content != content {
+        return VecDedupRowState::Changed;
+    }
+    VecDedupRowState::Current
 }
 
 /// Embed `texts` for a dedup pass: one result per text, and whether a
@@ -881,7 +936,7 @@ fn run_vec_dedup_inner(
         );
     }
 
-    for (id, _topic, _summary, content) in &pending {
+    for (id, topic, summary, content) in &pending {
         let Some(embedding) = embeddings_by_id.get(id).cloned() else {
             // Codex round-5 H-2: preserve `needs_vec_dedup = 1` on embed
             // failure so a transient network blip doesn't permanently
@@ -898,21 +953,21 @@ fn run_vec_dedup_inner(
         // pre-merge text; inserting it into HNSW and clearing the flag would
         // leave the merged row with a stale vector and no retry. Leave such
         // rows flagged for the next sweep.
-        {
-            use rusqlite::OptionalExtension;
-            let current: Option<String> = conn
-                .query_row(
-                    "SELECT content FROM memories WHERE id = ?1",
-                    rusqlite::params![id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten();
-            if current.as_deref() != Some(content.as_str()) {
+        //
+        // An earlier row of this batch may also have merged this one INTO
+        // itself, superseding it without touching its text. Such a row is no
+        // longer a live canonical: it must not re-enter HNSW or be merged a
+        // second time.
+        match vec_dedup_row_state(conn, id, topic, summary, content) {
+            VecDedupRowState::Current => {}
+            VecDedupRowState::Changed => {
                 tracing::debug!(
                     "vec_dedup: {id} changed since its embedding was computed; preserving flag for retry"
                 );
+                continue;
+            }
+            VecDedupRowState::NotLive => {
+                tracing::debug!("vec_dedup: {id} is no longer a live canonical; skipping");
                 continue;
             }
         }
@@ -1033,46 +1088,48 @@ fn run_vec_dedup_inner(
                     // evicted from HNSW with no dirty marker. Same
                     // do-fallible-DB-work-first rule as the v0.27 R7 P2
                     // MergeIntoMany fix.
+                    // The winner must still exist: a missing one rolls the
+                    // savepoint back instead of superseding the loser by a
+                    // row that does not hold its content.
+                    let mut kept = store.get(keep_id)?;
                     store.mark_superseded(discard_id, keep_id)?;
-                    if let Ok(mut kept) = store.get(keep_id) {
-                        let unique = extract_unique_lines(&discard_content, &kept.content);
-                        if !unique.is_empty() {
-                            kept.content.push_str(&format!(
-                                "\n\n[merged from {discard_id} on {discard_created}]\n{unique}"
-                            ));
-                        }
-                        // Merge metadata (match merge_memory_into_winner behavior)
-                        for kw in &discard_mem.keywords {
-                            if !kept.keywords.contains(kw) {
-                                kept.keywords.push(kw.clone());
-                            }
-                        }
-                        kept.access_count = kept
-                            .access_count
-                            .saturating_add(discard_mem.access_count)
-                            .saturating_add(1);
-                        kept.importance = kept.importance.max(discard_mem.importance);
-                        kept.layer = kept.importance.auto_layer();
-                        kept.decay_lambda = kept.decay_lambda.min(discard_mem.decay_lambda);
-                        kept.tier = stronger_tier(kept.tier, discard_mem.tier);
-                        kept.last_accessed = kept.last_accessed.max(discard_mem.last_accessed);
-                        kept.summary = kept
-                            .content
-                            .chars()
-                            .take(crate::types::SUMMARY_MAX_CHARS)
-                            .collect();
-                        kept.strength = (kept.strength + 0.2).min(1.0);
-                        kept.updated_at = chrono::Utc::now();
-                        store.update(&kept)?;
-                        // v1.2 audit F16 (sibling): update() ran with
-                        // embedding=None on enriched text (guaranteed
-                        // EmbedCache miss) and evicted the winner from the
-                        // vector channel — re-flag it for the next sweep.
-                        let _ = store.conn().execute(
-                            "UPDATE memories SET needs_vec_dedup = 1 WHERE id = ?1",
-                            rusqlite::params![keep_id],
-                        );
+                    let unique = extract_unique_lines(&discard_content, &kept.content);
+                    if !unique.is_empty() {
+                        kept.content.push_str(&format!(
+                            "\n\n[merged from {discard_id} on {discard_created}]\n{unique}"
+                        ));
                     }
+                    // Merge metadata (match merge_memory_into_winner behavior)
+                    for kw in &discard_mem.keywords {
+                        if !kept.keywords.contains(kw) {
+                            kept.keywords.push(kw.clone());
+                        }
+                    }
+                    kept.access_count = kept
+                        .access_count
+                        .saturating_add(discard_mem.access_count)
+                        .saturating_add(1);
+                    kept.importance = kept.importance.max(discard_mem.importance);
+                    kept.layer = kept.importance.auto_layer();
+                    kept.decay_lambda = kept.decay_lambda.min(discard_mem.decay_lambda);
+                    kept.tier = stronger_tier(kept.tier, discard_mem.tier);
+                    kept.last_accessed = kept.last_accessed.max(discard_mem.last_accessed);
+                    kept.summary = kept
+                        .content
+                        .chars()
+                        .take(crate::types::SUMMARY_MAX_CHARS)
+                        .collect();
+                    kept.strength = (kept.strength + 0.2).min(1.0);
+                    kept.updated_at = chrono::Utc::now();
+                    store.update(&kept)?;
+                    // v1.2 audit F16 (sibling): update() ran with
+                    // embedding=None on enriched text (guaranteed
+                    // EmbedCache miss) and evicted the winner from the
+                    // vector channel — re-flag it for the next sweep.
+                    let _ = store.conn().execute(
+                        "UPDATE memories SET needs_vec_dedup = 1 WHERE id = ?1",
+                        rusqlite::params![keep_id],
+                    );
                     if let Ok(discard_memory) = store.get(discard_id) {
                         record_dedup_artifacts(
                             store,
@@ -1198,10 +1255,11 @@ fn run_vec_dedup_inner(
         }
 
         if flag_clear_ok {
-            let _ = conn.execute(
-                "UPDATE memories SET needs_vec_dedup = 0 WHERE id = ?1",
-                rusqlite::params![id],
-            );
+            // Cleared only while the row still holds the text this pass
+            // embedded: an edit that landed during the candidate search or
+            // the verdict call keeps its flag and is swept again.
+            let enriched = crate::embed::prepend_metadata(topic, summary, content);
+            clear_vec_dedup_flag_if_text_unchanged(conn, id, &enriched);
         }
     }
 
@@ -1342,47 +1400,48 @@ pub fn run_dedup_scoped(
                                 continue;
                             }
 
-                            let unique = extract_unique_lines(
-                                &mems[loser_idx].content,
-                                &mems[winner_idx].content,
-                            );
                             let canonical_id = store
                                 .canonical_id_for(&mems[winner_idx].id)
                                 .unwrap_or_else(|_| mems[winner_idx].id.clone());
 
                             let merge_result = (|| -> ReinResult<()> {
+                                // Both rows are read fresh: an earlier merge
+                                // of this scan may have appended to either,
+                                // and a diff against the loaded snapshot
+                                // would append lines the winner already has.
+                                let loser = store.get(&mems[loser_idx].id)?;
                                 let mut winner = store.get(&mems[winner_idx].id)?;
+                                let unique = extract_unique_lines(&loser.content, &winner.content);
                                 if !unique.is_empty() {
                                     let provenance = format!(
                                         "\n\n[merged from {} on {}]\n{}",
-                                        mems[loser_idx].id,
-                                        mems[loser_idx].created_at.format("%Y-%m-%d"),
+                                        loser.id,
+                                        loser.created_at.format("%Y-%m-%d"),
                                         unique,
                                     );
                                     winner.content.push_str(&provenance);
                                 }
-                                for kw in &mems[loser_idx].keywords {
+                                for kw in &loser.keywords {
                                     if !winner.keywords.contains(kw) {
                                         winner.keywords.push(kw.clone());
                                     }
                                 }
                                 winner.access_count = winner
                                     .access_count
-                                    .saturating_add(mems[loser_idx].access_count)
+                                    .saturating_add(loser.access_count)
                                     .saturating_add(1);
                                 winner.strength = (winner.strength + 0.1).min(1.0);
-                                winner.importance =
-                                    winner.importance.max(mems[loser_idx].importance);
+                                winner.importance = winner.importance.max(loser.importance);
                                 winner.layer = winner.importance.auto_layer();
-                                winner.decay_lambda =
-                                    winner.decay_lambda.min(mems[loser_idx].decay_lambda);
-                                winner.tier = stronger_tier(winner.tier, mems[loser_idx].tier);
+                                winner.decay_lambda = winner.decay_lambda.min(loser.decay_lambda);
+                                winner.tier = stronger_tier(winner.tier, loser.tier);
                                 winner.last_accessed = chrono::Utc::now();
                                 winner.updated_at = chrono::Utc::now();
+                                // Pure-SQL supersede before update(), whose
+                                // side-index writes a rollback cannot undo.
+                                store.mark_superseded(&loser.id, &winner.id)?;
                                 store.update(&winner)?;
-                                store.mark_superseded(&mems[loser_idx].id, &mems[winner_idx].id)?;
-                                store
-                                    .snapshot_memory_as_evidence(&canonical_id, &mems[loser_idx])?;
+                                store.snapshot_memory_as_evidence(&canonical_id, &loser)?;
                                 store.record_dedup_decision(DedupDecision {
                                     id: String::new(),
                                     winner_id: Some(mems[winner_idx].id.clone()),
@@ -2098,6 +2157,151 @@ mod tests {
             loser_after.superseded_by.is_none(),
             "loser should not be superseded after rollback"
         );
+    }
+
+    fn flag_of(store: &SqliteStore, id: &str) -> i64 {
+        store
+            .conn()
+            .query_row(
+                "SELECT needs_vec_dedup FROM memories WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    // A row superseded earlier in the same pass is not live any more; a
+    // summary-only edit counts as a change of the embedded text.
+    #[test]
+    fn vec_dedup_row_state_sees_supersede_and_summary_edits() {
+        let store = SqliteStore::in_memory().unwrap();
+        let a = store.store(test_memory("docker", "alpha text")).unwrap();
+        let b = store.store(test_memory("docker", "beta text")).unwrap();
+        let row = store.get(&b).unwrap();
+        let state = |store: &SqliteStore| {
+            vec_dedup_row_state(store.conn(), &b, &row.topic, &row.summary, &row.content)
+        };
+        assert_eq!(state(&store), VecDedupRowState::Current);
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET summary = 'edited summary' WHERE id = ?1",
+                rusqlite::params![&b],
+            )
+            .unwrap();
+        assert_eq!(state(&store), VecDedupRowState::Changed);
+        store.mark_superseded(&b, &a).unwrap();
+        assert_eq!(state(&store), VecDedupRowState::NotLive);
+    }
+
+    // The end-of-row clear of a vec_dedup pass keeps the flag of a row whose
+    // text changed after the pass loaded it.
+    #[test]
+    fn vec_dedup_final_clear_keeps_flag_after_concurrent_edit() {
+        let store = SqliteStore::in_memory().unwrap();
+        let id = store.store(test_memory("docker", "original text")).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET needs_vec_dedup = 1 WHERE id = ?1",
+                rusqlite::params![&id],
+            )
+            .unwrap();
+        let loaded = store.get(&id).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET topic = 'edited-topic' WHERE id = ?1",
+                rusqlite::params![&id],
+            )
+            .unwrap();
+        let enriched =
+            crate::embed::prepend_metadata(&loaded.topic, &loaded.summary, &loaded.content);
+        clear_vec_dedup_flag_if_text_unchanged(store.conn(), &id, &enriched);
+        assert_eq!(flag_of(&store, &id), 1);
+    }
+
+    // Rows merged away earlier in a pass must not be merged again, as winner
+    // or loser: every dedup decision of the pass names a live winner.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn vec_dedup_skips_rows_superseded_earlier_in_the_pass() {
+        use crate::embed::{EmbedderKind, MockEmbedder};
+        let tmp = tempfile::tempdir().unwrap();
+        let dims = 8usize;
+        let store = SqliteStore::new(&tmp.path().join("h09.db"), "mock-embedder", dims).unwrap();
+        let mut config = ReinConfig::default();
+        config.embedding.dimensions = dims;
+        for content in [
+            "kubernetes ingress notes",
+            "kubernetes ingress notes v2",
+            "kubernetes ingress notes v2 extra",
+        ] {
+            store.store(test_memory("k8s", content)).unwrap();
+        }
+        store
+            .conn()
+            .execute("UPDATE memories SET needs_vec_dedup = 1", [])
+            .unwrap();
+        let fixed: Vec<f32> = (0..dims).map(|i| (i + 1) as f32 / dims as f32).collect();
+        run_vec_dedup_with_embedder(
+            &store,
+            &config,
+            EmbedderKind::Mock(MockEmbedder::always(dims, fixed)),
+        );
+
+        let decisions: Vec<(String, String)> = {
+            let mut stmt = store
+                .conn()
+                .prepare("SELECT winner_id, loser_id FROM dedup_decisions")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        for (winner, _) in &decisions {
+            assert!(store.get(winner).unwrap().superseded_by.is_none());
+        }
+    }
+
+    // A loser merged into a winner that itself absorbed another row earlier
+    // in the same scan carries that row's lines on: the diff is taken
+    // against the rows as they are now, not as they were loaded.
+    #[test]
+    fn batch_dedup_carries_lines_merged_earlier_in_the_scan() {
+        let store = SqliteStore::in_memory().unwrap();
+        let config = ReinConfig::default();
+        let base: String = (0..12)
+            .map(|i| format!("shared deployment step number {i} for the service\n"))
+            .collect();
+        let x = store
+            .store(test_memory("deploy", &format!("{base}xonly marker")))
+            .unwrap();
+        store
+            .store(test_memory("deploy", &format!("{base}yonly marker longer")))
+            .unwrap();
+        store
+            .store(test_memory(
+                "deploy",
+                &format!("{base}zonly marker much longer than others"),
+            ))
+            .unwrap();
+
+        run_dedup(&store, &config, 0.70, false, false).unwrap();
+
+        let live: Vec<Memory> = store
+            .get_by_topic("deploy")
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.superseded_by.is_none())
+            .collect();
+        assert_eq!(live.len(), 1, "all three rows collapse into one");
+        assert!(store.get(&x).unwrap().superseded_by.is_some());
+        let content = &live[0].content;
+        assert!(content.contains("xonly marker"), "{content}");
+        assert!(content.contains("yonly marker longer"), "{content}");
+        assert_eq!(content.matches("xonly marker").count(), 1, "{content}");
     }
 
     #[test]

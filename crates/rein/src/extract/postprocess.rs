@@ -67,6 +67,20 @@ pub fn extract_date_keywords(content: &str) -> Vec<String> {
                 let abs_pos = search_from + pos;
                 search_from = abs_pos + name.len();
 
+                // Whole word only: "dec" inside "decided" or "mar" inside
+                // "summary" is not a month.
+                let before_alpha = lower[..abs_pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphabetic());
+                let after_alpha = lower[search_from..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic());
+                if before_alpha || after_alpha {
+                    continue;
+                }
+
                 // After month name, expect optional space then 1-2 digit day, optional suffix
                 let rest = &lower[search_from..];
                 let rest = rest.trim_start();
@@ -111,7 +125,11 @@ pub fn extract_date_keywords(content: &str) -> Vec<String> {
 
 /// Try to extract a 4-digit year from the start of a string.
 fn extract_nearby_year(s: &str) -> Option<u32> {
+    // At most this many non-digit chars may precede the year ("of 2026");
+    // a number further on belongs to something else.
+    const MAX_LEADING_NON_DIGITS: usize = 3;
     let mut digits = String::new();
+    let mut skipped = 0usize;
     for ch in s.chars() {
         if ch.is_ascii_digit() {
             digits.push(ch);
@@ -121,8 +139,10 @@ fn extract_nearby_year(s: &str) -> Option<u32> {
         } else if !digits.is_empty() {
             break;
         } else {
-            // skip leading non-digit chars but only a few
-            continue;
+            skipped += 1;
+            if skipped > MAX_LEADING_NON_DIGITS {
+                return None;
+            }
         }
     }
     if digits.len() == 4 {
@@ -330,6 +350,19 @@ mod tests {
         assert!(extract_date_keywords("since Jan 2024 the API changed").is_empty());
         let dates = extract_date_keywords("shipped on March 15th, 2025");
         assert_eq!(dates, vec!["date:2025-03-15".to_string()]);
+    }
+
+    // A month name inside another word is not a date, and a year far
+    // after the day is not that date's year.
+    #[test]
+    fn date_keywords_need_whole_month_word_and_a_near_year() {
+        assert!(extract_date_keywords("set the codec 5 profile").is_empty());
+        assert!(extract_date_keywords("to our dismay 3 runs failed").is_empty());
+        let dates = extract_date_keywords("Mar 3 and later the 2019 report");
+        assert_eq!(dates.len(), 1);
+        assert!(!dates[0].starts_with("date:2019-"), "{dates:?}");
+        assert_eq!(extract_nearby_year("of 2026"), Some(2026));
+        assert_eq!(extract_nearby_year("and later 2019"), None);
     }
 
     #[test]

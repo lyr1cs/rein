@@ -181,7 +181,8 @@ pub struct ExtractedMemory {
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, Default)]
 pub struct DedupVerdict {
-    #[serde(default)]
+    /// Required: an object without it is not a verdict (it may be a
+    /// wrapper around one), and must not read as `Distinct`.
     pub relation: DedupRelation,
     #[serde(default = "default_quality_confidence")]
     pub confidence: f64,
@@ -1598,7 +1599,7 @@ pub async fn extract_full_with_fallback(config: &ReinConfig, text: &str) -> Extr
     if let Some(extractor) = create_extractor(config) {
         let max_chars = resolve_max_input_chars(config);
         let context_prefix = build_context_prefix_if_enabled(config, text);
-        let chunks = chunk_for_extraction(text, max_chars, context_prefix.len());
+        let chunks = chunk_for_extraction(text, max_chars, context_prefix.chars().count());
         if chunks.len() > 1 {
             tracing::info!("session chunking: {} chunks for extraction", chunks.len());
         }
@@ -1639,7 +1640,7 @@ pub async fn extract_full_with_worker_preference(
         let worker_max =
             resolve_max_input_for_section_kind(config, "extract.async_memory", &extractor);
         let context_prefix = build_context_prefix_if_enabled(config, text);
-        let chunks = chunk_for_extraction(text, worker_max, context_prefix.len());
+        let chunks = chunk_for_extraction(text, worker_max, context_prefix.chars().count());
         if chunks.len() > 1 {
             tracing::info!(
                 "session chunking (worker): {} chunks for extraction",
@@ -2122,6 +2123,18 @@ mod tests {
         assert_eq!(verdict.relation, DedupRelation::Update);
         assert!(verdict.conflict_detected);
         assert_eq!(verdict.novel_facts.len(), 1);
+    }
+
+    // An object without `relation` is not a verdict: it errors instead of
+    // reading as Distinct, and a verdict wrapped in one key is unwrapped.
+    #[test]
+    fn parse_dedup_verdict_requires_relation_and_unwraps_nested() {
+        assert!(parse_dedup_verdict("{}").is_err());
+        assert!(parse_dedup_verdict(r#"{"confidence":0.9}"#).is_err());
+        let wrapped = parse_dedup_verdict(r#"{"verdict":{"relation":"duplicate"}}"#).unwrap();
+        assert_eq!(wrapped.relation, DedupRelation::Duplicate);
+        let flat = parse_dedup_verdict(r#"{"relation":"related"}"#).unwrap();
+        assert_eq!(flat.relation, DedupRelation::Related);
     }
 
     #[test]
