@@ -10,7 +10,7 @@
 
 rein 是一个 Rust 单文件程序，同时提供 MCP 服务（40 个工具）、命令行、REST API、网页界面、智能体 hook 和只记录不改写的代理，所有入口读写的都是你本机上的同一个 SQLite 文件。它会自我调节：排序权重、衰减曲线、去重阈值和冷热分层边界，都根据记忆实际被使用的情况学出来，而不是手工写死。
 
-**当前版本：[`v1.5.6`](https://github.com/lyr1cs/rein/releases/tag/v1.5.6)**（2026-12-06）：`rein init` 会检测本机装了哪些 coding agent，由你选择给哪些配置；`rein doctor` 会检查每个客户端里的 `rein` 条目。从源码构建需要 Rust 1.89 或更新。每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)，以前放在 README 里的长版发布说明移到了 [docs/release-history.md](docs/release-history.md)（英文）。
+**当前版本：[`v1.6.0`](https://github.com/lyr1cs/rein/releases/tag/v1.6.0)**（2026-12-13）：多台机器可以把长期记忆上传到你自己运行的 hub（[hub 同步](#7-在自己的服务器上同步hub)），并修复了一次全代码库审查发现的问题。数据库首次打开时会升级到 schema 8，之后 1.5.x 无法再打开，升级前请先备份 `~/.rein`。从源码构建需要 Rust 1.89 或更新。每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)，以前放在 README 里的长版发布说明移到了 [docs/release-history.md](docs/release-history.md)（英文）。
 
 > 配图和界面截图只放在[英文 README](README.md) 里。详细文档目前以英文为主，见 [docs/manual/](docs/manual/README.md)。
 
@@ -131,6 +131,17 @@ critical 级别的记忆永不衰减；经常用到的记忆衰减更慢；短�
 
 延伸阅读：[Security](docs/manual/07-security.md)、[Remote MCP deployment](docs/manual/02b-remote-mcp-deployment.md)。
 
+### 7. 在自己的服务器上同步（hub）
+
+v1.6.0 新增，默认关闭。如果你在多台机器上用 rein，每台机器都可以把长期记忆上传到一个 **hub**：它是另一个 rein 数据库，跑在你自己的服务器上，不经过任何第三方服务。
+
+- 在服务器上，`rein hub server enable` 把一个新的空数据库设为 hub，`rein hub device add` 给每台机器发一个 token。hub 通过 `POST /api/sync/push` 接收上传，同一段文本只存一条记忆，并记下每台上传过它的机器；普通写入会被拒绝。hub 只能在 `[server].auth = "bearer_required"` 或 `"oauth"` 下运行。
+- 在每台机器上，`rein hub enable --hub <url>` 打开上传（token 放在 `REIN_HUB_TOKEN`，见 `rein keys set`）。修改、替换、删除和遗忘都会同步到 hub；`rein hub status` 和 `rein doctor` 会显示排队情况。
+- 遗忘会把文本从 hub 的数据库文件、全文索引、预写日志和 Tantivy 段里删掉。
+- 这是第一步：机器可以上传，但召回还不会读 hub，后续版本会补上。
+
+详见（英文）：[Hub Sync](docs/manual/06-operations.md#hub-sync)、[Running A Hub](docs/manual/06-operations.md#running-a-hub)、[Hub device tokens](docs/manual/07-security.md)。
+
 ## 安装
 
 | 客户端 | 推荐方式 |
@@ -160,11 +171,11 @@ embedding 和 LLM 功能需要一个 API key。默认用 Google Gemini（有免�
 
 一键安装，不需要 Rust 工具链。
 
-1. 下载 [`rein-v1.5.6.mcpb`](https://github.com/lyr1cs/rein/releases/download/v1.5.6/rein-v1.5.6.mcpb)。
+1. 下载 [`rein-v1.6.0.mcpb`](https://github.com/lyr1cs/rein/releases/download/v1.6.0/rein-v1.6.0.mcpb)。
 2. 清除一次 macOS 隔离标记（安装包没有签名）：
 
    ```bash
-   xattr -d com.apple.quarantine ~/Downloads/rein-v1.5.6.mcpb
+   xattr -d com.apple.quarantine ~/Downloads/rein-v1.6.0.mcpb
    ```
 
 3. 双击文件，Claude Desktop 会弹出安装对话框。
@@ -184,7 +195,7 @@ embedding 和 LLM 功能需要一个 API key。默认用 Google Gemini（有免�
 
 ```bash
 # 固定版本（推荐）
-cargo install --git https://github.com/lyr1cs/rein --tag v1.5.6 --locked rein
+cargo install --git https://github.com/lyr1cs/rein --tag v1.6.0 --locked rein
 
 # 最新 master
 cargo install --git https://github.com/lyr1cs/rein --locked rein

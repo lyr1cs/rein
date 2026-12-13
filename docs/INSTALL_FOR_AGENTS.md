@@ -44,14 +44,14 @@ Needs Rust 1.89 or newer (`cargo --version`). If Cargo is missing, ask the
 user before installing it from <https://rustup.rs>.
 
 Install a tagged release. Find the newest tag first, then install that tag
-(`v1.5.6` below is only an example):
+(`v1.6.0` below is only an example):
 
 ```bash
 git ls-remote --tags --refs https://github.com/lyr1cs/rein 'v*' \
   | sed 's#.*/##' | sort -V | tail -1
 
 # CLI + MCP server (no web GUI); add --force to upgrade an existing install
-cargo install --git https://github.com/lyr1cs/rein --tag v1.5.6 --locked rein
+cargo install --git https://github.com/lyr1cs/rein --tag v1.6.0 --locked rein
 ```
 
 Always keep `--locked`. Leaving out `--tag` builds the unreleased `master`

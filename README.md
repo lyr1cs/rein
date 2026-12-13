@@ -14,7 +14,7 @@ Each new agent session starts without the context of earlier ones, and what one 
 
 rein is a single Rust binary. It runs as an MCP server (40 tools), a CLI, a REST API, a web GUI, a set of agent hooks and a record-only proxy, all reading and writing one SQLite file on your machine. It is self-adaptive: ranking weights, decay curves, dedup thresholds and tier boundaries are learned from how memories are actually used, instead of being fixed by hand.
 
-**Current release: [`v1.5.6`](https://github.com/lyr1cs/rein/releases/tag/v1.5.6)** (2026-12-06): `rein init` detects the installed coding agents and lets you choose which to configure, and `rein doctor` checks every client's `rein` entry. Building from source needs Rust 1.89 or newer. See [CHANGELOG.md](CHANGELOG.md) for what changed in each release and [docs/release-history.md](docs/release-history.md) for the long-form release notes that used to live here.
+**Current release: [`v1.6.0`](https://github.com/lyr1cs/rein/releases/tag/v1.6.0)** (2026-12-13): machines can upload their long-term memories to a hub you run yourself ([hub sync](#7-hub-sync-on-a-server-you-run)), plus fixes from a whole-codebase review. The database moves to schema 8 on first open and 1.5.x can no longer open it afterwards, so back up `~/.rein` before upgrading. Building from source needs Rust 1.89 or newer. See [CHANGELOG.md](CHANGELOG.md) for what changed in each release and [docs/release-history.md](docs/release-history.md) for the long-form release notes that used to live here.
 
 ## Contents
 
@@ -157,6 +157,21 @@ Your memories stay on your machine. rein needs no GPU and runs no local model by
 
 Learn more: [Security](docs/manual/07-security.md), [Remote MCP deployment](docs/manual/02b-remote-mcp-deployment.md).
 
+### 7. Hub sync on a server you run
+
+<p align="center">
+  <img src="docs/assets/readme/hub.webp" alt="Illustration: memories travelling from distant homes to one lone, lit tower above the clouds" width="85%">
+</p>
+
+New in v1.6.0, and off by default. If you use rein on more than one machine, each one can upload its long-term memories to a **hub**: another rein database, on a server you run yourself. Nothing goes to a third-party service.
+
+- On the server, `rein hub server enable` makes a new, empty database a hub, and `rein hub device add` issues one token per machine. The hub takes uploads at `POST /api/sync/push`, keeps one memory per text with every machine that sent it as an origin, and refuses ordinary writes. It is served only under `[server].auth = "bearer_required"` or `"oauth"`.
+- On each machine, `rein hub enable --hub <url>` turns uploading on (the token goes in `REIN_HUB_TOKEN`, see `rein keys set`). Edits, replacements, deletions and forgets follow the memory to the hub; `rein hub status` and `rein doctor` show what is queued.
+- A forget removes the text from the hub's database file, its full-text index, its write-ahead log and its Tantivy segments.
+- This is the first step: machines upload, but recall does not read from the hub yet. Later releases add that.
+
+Learn more: [Hub Sync](docs/manual/06-operations.md#hub-sync), [Running A Hub](docs/manual/06-operations.md#running-a-hub), [Hub device tokens](docs/manual/07-security.md).
+
 ## Installation
 
 | Client | Recommended path |
@@ -189,11 +204,11 @@ You need an API key for embeddings and LLM features. Google Gemini is the defaul
 
 One-click install, no Rust toolchain.
 
-1. Download [`rein-v1.5.6.mcpb`](https://github.com/lyr1cs/rein/releases/download/v1.5.6/rein-v1.5.6.mcpb).
+1. Download [`rein-v1.6.0.mcpb`](https://github.com/lyr1cs/rein/releases/download/v1.6.0/rein-v1.6.0.mcpb).
 2. Clear the macOS quarantine flag once (the build is unsigned):
 
    ```bash
-   xattr -d com.apple.quarantine ~/Downloads/rein-v1.5.6.mcpb
+   xattr -d com.apple.quarantine ~/Downloads/rein-v1.6.0.mcpb
    ```
 
 3. Double-click the file. Claude Desktop opens its install dialog.
@@ -215,7 +230,7 @@ The plugin registers the MCP server entry. You still need the `rein` binary on y
 
 ```bash
 # Pinned release (recommended)
-cargo install --git https://github.com/lyr1cs/rein --tag v1.5.6 --locked rein
+cargo install --git https://github.com/lyr1cs/rein --tag v1.6.0 --locked rein
 
 # Latest master
 cargo install --git https://github.com/lyr1cs/rein --locked rein

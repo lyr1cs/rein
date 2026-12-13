@@ -11,7 +11,9 @@ This file is a condensed index intended for quick scanning.
 
 ## [Unreleased]
 
-What will be 1.6.0. Hub sync: a device uploads its long-term memories to a
+## [1.6.0] — 2026-12-13
+
+Hub sync: a device uploads its long-term memories to a
 hub you run yourself, and a rein database can be that hub. **Database schema
 8, one-way**: a
 database opened by 1.6.0 is migrated on first open and can then no longer be
@@ -80,6 +82,74 @@ Config schema unchanged.
 - A connection that ends with an error is logged at DEBUG, not WARN, and
   REST failures inside the server log their error text at DEBUG with a fixed
   WARN line.
+
+### Security
+
+- A GUI request whose target has no path (a `CONNECT`, for example) no
+  longer stops the HTTP server when the GUI is enabled. The GUI's
+  token-free pass now covers only `GET` and `HEAD` of its own pages.
+- `serde_json` 1.0.154 -> 1.0.157 (RUSTSEC-2026-0649, -0650, -0659).
+- A plain-HTTP Gemini endpoint is accepted only when its host really is
+  `localhost`, `127.0.0.1` or `[::1]`; a URL with user information is
+  refused.
+- `rein gui off` / `rein proxy off` treat a PID file holding 0 or a number
+  above `i32::MAX` as stale instead of signalling a process group.
+
+### Fixed
+
+From a whole-codebase review; each fix has a regression test.
+
+- **HTTP and auth**: HTTP/2 requests that carry the host only in
+  `:authority` pass the host check (server and proxy) and get the right
+  OAuth metadata; a refresh token that simply expired returns
+  `invalid_grant` without revoking the client's other grants; the OAuth
+  owner and CSRF cookies are read from every `Cookie` header; the request
+  body is no longer reserved up front from the advertised length.
+- **Config and keys**: the legacy loopback-auth migration sees an owner
+  token kept in `~/.rein/secrets.env`; `validate()` rejects NaN and
+  infinite values for `cc_alpha`, `base_lambda`, `prune_threshold` and the
+  vector-dedup thresholds; `rein providers set` with `none` / `inherit`
+  refuses table options such as `--model` instead of ignoring them; a secret that starts and ends with a single quote
+  survives a round trip; a blank `api_key` counts as missing.
+- **REST and CLI**: `/api/canonicals` and `/api/evidence` cap `limit`;
+  `recall` and `timeline` reject an unreadable `from` / `to` (surrounding
+  blanks are ignored); `rein_ingest_session` keeps the session's metadata
+  and surface label on the content path; `rein export` with an unknown
+  format exits non-zero; the key probe reaches loopback endpoints without
+  the system proxy and reports a dimension mismatch as one.
+- **Proxy**: a path that starts with `//` is refused; the upstream
+  WebSocket handshake times out and keeps repeated headers; a failed or
+  cancelled WebSocket turn no longer leaves its query for the next turn.
+- **Store**: transactions and savepoints roll back on every error path; a
+  failed HNSW save is reported as not written, so a hub keeps the forget
+  pending until the index is rebuilt; concept pruning keeps a concept when
+  the reference count cannot be read; concept refine matches the
+  normalised name and concept dedup writes no duplicate ids; malformed A12
+  input epochs are repaired with the same rule the trigger applies.
+- **Dedup and extraction**: vector dedup skips rows that an earlier merge
+  in the same pass superseded, and clears its flag only when the text is
+  unchanged; dedup merges mark the loser superseded before rewriting the
+  winner, re-read the winner, and do not supersede onto a winner that is
+  gone; an LLM dedup verdict without a `relation` is no longer read as
+  "distinct"; date keywords need word boundaries; extraction chunking
+  counts characters; consolidation counts skipped groups correctly.
+- **Adaptive and judge**: reranker weights stay non-negative and finite;
+  a future timestamp no longer inflates a memory's recency; the global
+  judge drift alert fires in the first window with enough pairs; the
+  judge-weight decay rate is kept per surface; cron judge events name the
+  configured vendor; a cache TTL above `i64::MAX` no longer expires every
+  entry; no LLM call is made for an empty rerank or synthesis input.
+- **Resummerize and archive summaries**: a worker whose claim was taken
+  over no longer clears the new owner's flag; an archive summary is not
+  written for a row that was superseded or edited meanwhile.
+- **GUI**: `doctor --fix` results are shown; changing or clearing the
+  session token refreshes every page's data; the reveal timer on the AI
+  Keys page no longer races; the graph page stops re-fetching on every
+  poll and resets after a memoir is deleted; query and mutation errors are
+  shown instead of empty pages; the `architecture` doctor category has a
+  label.
+- `rein_trust_measurement` reports an index check it could not run as
+  `unknown`, not consistent.
 
 ## [1.5.6] — 2026-12-06
 
