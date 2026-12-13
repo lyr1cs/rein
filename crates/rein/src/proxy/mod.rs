@@ -322,18 +322,26 @@ fn proxy_token_eq(left: &str, right: &str) -> bool {
 /// A wildcard bind (`0.0.0.0`, `::`) intentionally falls through to a
 /// permissive accept since the proxy does not (yet) carry an explicit
 /// `[proxy].allowed_hosts` knob; tightening that is tracked separately.
+///
+/// The host comes from the `Host` header, or, when a request has none,
+/// from the authority of its URI: an HTTP/2 request carries the host in
+/// the `:authority` pseudo-header, which arrives as the URI's authority.
 fn proxy_host_is_allowed(
     headers: &hyper::HeaderMap,
+    uri: &hyper::Uri,
     bind_host: &str,
     port: u16,
     token_protected: bool,
 ) -> bool {
-    let host_value = match headers
-        .get(hyper::header::HOST)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(v) => v.trim(),
-        None => return false,
+    let host_value = match headers.get(hyper::header::HOST) {
+        Some(v) => match v.to_str() {
+            Ok(v) => v.trim(),
+            Err(_) => return false,
+        },
+        None => match uri.authority() {
+            Some(authority) => authority.as_str().trim(),
+            None => return false,
+        },
     };
     if host_value.is_empty() {
         return false;
@@ -435,7 +443,7 @@ fn has_traversal_segments(path: &str) -> bool {
     // Also catch `//` (empty segment) which some servers collapse asymmetrically.
     // We allow exactly one leading `/` but reject any `//` inside.
     if let Some(rest) = path_only.strip_prefix('/') {
-        if rest.contains("//") {
+        if rest.starts_with('/') || rest.contains("//") {
             return true;
         }
     }
@@ -476,7 +484,74 @@ fn segment_resolves_to_dot_segment(seg: &str) -> bool {
 
 #[cfg(test)]
 mod host_guard_tests {
-    use super::proxy_host_is_allowed;
+    /// Origin-form URI, as an HTTP/1.1 request carries it.
+    fn proxy_host_is_allowed(
+        headers: &hyper::HeaderMap,
+        bind_host: &str,
+        port: u16,
+        token_protected: bool,
+    ) -> bool {
+        super::proxy_host_is_allowed(
+            headers,
+            &hyper::Uri::from_static("/v1/messages"),
+            bind_host,
+            port,
+            token_protected,
+        )
+    }
+
+    #[test]
+    fn m01_uri_authority_used_when_host_header_absent() {
+        // An HTTP/2 request has no Host header; its host is the URI
+        // authority (`:authority`).
+        let h = hyper::HeaderMap::new();
+        let uri = hyper::Uri::from_static("http://127.0.0.1:8690/v1/messages");
+        assert!(super::proxy_host_is_allowed(
+            &h,
+            &uri,
+            "127.0.0.1",
+            8690,
+            false
+        ));
+        let uri = hyper::Uri::from_static("http://localhost:8690/v1/messages");
+        assert!(super::proxy_host_is_allowed(
+            &h,
+            &uri,
+            "127.0.0.1",
+            8690,
+            false
+        ));
+        // A mismatched authority is still rejected.
+        let uri = hyper::Uri::from_static("http://attacker.example:8690/v1/messages");
+        assert!(!super::proxy_host_is_allowed(
+            &h,
+            &uri,
+            "127.0.0.1",
+            8690,
+            false
+        ));
+        // No Host header and no authority: rejected.
+        let uri = hyper::Uri::from_static("/v1/messages");
+        assert!(!super::proxy_host_is_allowed(
+            &h,
+            &uri,
+            "127.0.0.1",
+            8690,
+            false
+        ));
+    }
+
+    #[test]
+    fn m01_host_header_wins_over_uri_authority() {
+        let uri = hyper::Uri::from_static("http://localhost:8690/v1/messages");
+        assert!(!super::proxy_host_is_allowed(
+            &headers_with_host("attacker.example:8690"),
+            &uri,
+            "127.0.0.1",
+            8690,
+            false
+        ));
+    }
 
     fn headers_with_host(value: &str) -> hyper::HeaderMap {
         let mut h = hyper::HeaderMap::new();
@@ -614,6 +689,9 @@ mod traversal_guard_tests {
     #[test]
     fn rejects_double_slash() {
         assert!(has_traversal_segments("/foo//bar"));
+        // A leading `//` is an empty first segment too.
+        assert!(has_traversal_segments("//v1/messages"));
+        assert!(has_traversal_segments("//"));
     }
 
     #[test]
@@ -1165,6 +1243,7 @@ async fn handle_request(
     let token_protected = expected_token.is_some();
     if !proxy_host_is_allowed(
         req.headers(),
+        req.uri(),
         &config.proxy.bind,
         config.proxy.port,
         token_protected,
@@ -2017,46 +2096,8 @@ async fn connect_upstream_websocket(
         )));
     };
 
-    let mut request = ws_url.clone().into_client_request().map_err(|e| {
-        UpstreamWsError::Other(anyhow::anyhow!("failed to build websocket request: {e}"))
-    })?;
-    for (name, value) in headers.iter() {
-        let name_str = name.as_str();
-        if should_strip_ws_handshake_header(name_str) {
-            continue;
-        }
-        request.headers_mut().insert(name, value.clone());
-    }
-    if request.headers().contains_key("origin") {
-        if let Some(origin) = websocket_upstream_origin(&ws_url) {
-            if let Ok(value) = hyper::header::HeaderValue::from_str(&origin) {
-                request.headers_mut().insert("origin", value);
-            }
-        }
-    }
-    if !request.headers().contains_key("originator") {
-        request.headers_mut().insert(
-            "originator",
-            hyper::header::HeaderValue::from_static(default_codex_originator()),
-        );
-    }
-    if !request.headers().contains_key("user-agent") {
-        if let Ok(value) = hyper::header::HeaderValue::from_str(&default_codex_user_agent()) {
-            request.headers_mut().insert("user-agent", value);
-        }
-    }
-
-    let (stream, response) = match connect_async(request).await {
-        Ok(pair) => pair,
-        Err(WsError::Http(resp)) if resp.status().as_u16() == 401 => {
-            return Err(UpstreamWsError::Unauthorized);
-        }
-        Err(e) => {
-            return Err(UpstreamWsError::Other(anyhow::anyhow!(
-                "upstream websocket handshake failed: {e}"
-            )));
-        }
-    };
+    let request = build_upstream_ws_request(&ws_url, headers)?;
+    let (stream, response) = upstream_ws_handshake(request, UPSTREAM_CONNECT_TIMEOUT).await?;
     let response_headers = response
         .headers()
         .iter()
@@ -2079,6 +2120,75 @@ async fn connect_upstream_websocket(
             .map(ToString::to_string),
         headers: response_headers,
     })
+}
+
+/// The upstream websocket handshake request: the client's handshake
+/// headers minus the hop-by-hop and rein-only ones, with `origin` rewritten
+/// to the upstream and default `originator` / `user-agent` values.
+fn build_upstream_ws_request(
+    ws_url: &str,
+    headers: &hyper::HeaderMap,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, UpstreamWsError> {
+    let mut request = ws_url.into_client_request().map_err(|e| {
+        UpstreamWsError::Other(anyhow::anyhow!("failed to build websocket request: {e}"))
+    })?;
+    for (name, value) in headers.iter() {
+        let name_str = name.as_str();
+        if should_strip_ws_handshake_header(name_str) {
+            continue;
+        }
+        // `append`, not `insert`: a header the client sent more than once
+        // keeps every value.
+        request.headers_mut().append(name, value.clone());
+    }
+    if request.headers().contains_key("origin") {
+        if let Some(origin) = websocket_upstream_origin(ws_url) {
+            if let Ok(value) = hyper::header::HeaderValue::from_str(&origin) {
+                request.headers_mut().insert("origin", value);
+            }
+        }
+    }
+    if !request.headers().contains_key("originator") {
+        request.headers_mut().insert(
+            "originator",
+            hyper::header::HeaderValue::from_static(default_codex_originator()),
+        );
+    }
+    if !request.headers().contains_key("user-agent") {
+        if let Ok(value) = hyper::header::HeaderValue::from_str(&default_codex_user_agent()) {
+            request.headers_mut().insert("user-agent", value);
+        }
+    }
+
+    Ok(request)
+}
+
+/// Runs the upstream websocket handshake, bounded by `timeout` so an
+/// upstream that accepts the connection but never answers cannot hold the
+/// client's upgrade request open indefinitely.
+async fn upstream_ws_handshake(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    timeout: Duration,
+) -> Result<
+    (
+        UpstreamWsStream,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    UpstreamWsError,
+> {
+    match tokio::time::timeout(timeout, connect_async(request)).await {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(WsError::Http(resp))) if resp.status().as_u16() == 401 => {
+            Err(UpstreamWsError::Unauthorized)
+        }
+        Ok(Err(e)) => Err(UpstreamWsError::Other(anyhow::anyhow!(
+            "upstream websocket handshake failed: {e}"
+        ))),
+        Err(_) => Err(UpstreamWsError::Other(anyhow::anyhow!(
+            "upstream websocket handshake timed out after {}s",
+            timeout.as_secs()
+        ))),
+    }
 }
 
 async fn relay_websocket_with_mirror(
@@ -2476,6 +2586,57 @@ mod tests {
     /// v1.2 Phase 3 startup-auth resolution (codex R2 P2: explicit public on
     /// loopback must win over an exported token; public is never honored off
     /// loopback; default/bearer without token refuses startup).
+    #[tokio::test]
+    async fn m06_upstream_ws_handshake_times_out_on_silent_upstream() {
+        // An upstream that accepts TCP but never answers the handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let request = build_upstream_ws_request(
+            &format!("ws://{addr}/v1/responses"),
+            &hyper::HeaderMap::new(),
+        )
+        .ok()
+        .expect("websocket request builds");
+        let started = std::time::Instant::now();
+        let result = upstream_ws_handshake(request, Duration::from_millis(200)).await;
+        assert!(matches!(result, Err(UpstreamWsError::Other(_))));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        hold.abort();
+    }
+
+    #[test]
+    fn m06_upstream_ws_request_keeps_repeated_headers() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.append("x-test-multi", "one".parse().unwrap());
+        headers.append("x-test-multi", "two".parse().unwrap());
+        headers.insert("origin", "http://localhost:1234".parse().unwrap());
+        headers.insert("host", "localhost:8690".parse().unwrap());
+        let request =
+            build_upstream_ws_request("wss://chatgpt.com/backend-api/codex/responses", &headers)
+                .ok()
+                .expect("websocket request builds");
+        let values: Vec<_> = request
+            .headers()
+            .get_all("x-test-multi")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(values, vec!["one".to_string(), "two".to_string()]);
+        // Origin is rewritten to a single upstream value; Host is the
+        // upstream's, not the client's.
+        assert_eq!(request.headers().get_all("origin").iter().count(), 1);
+        assert_eq!(request.headers().get_all("host").iter().count(), 1);
+        assert_ne!(
+            request.headers().get("host").unwrap().to_str().unwrap(),
+            "localhost:8690"
+        );
+    }
+
     #[test]
     fn proxy_startup_auth_resolution_matrix() {
         use crate::config::ProxyAuthPolicyConfig as P;
@@ -4709,6 +4870,30 @@ x-openai-subagent: worker_abc\r\n\
             mirror.request_query.as_deref(),
             Some("what did we decide about the schema")
         );
+    }
+
+    #[test]
+    fn websocket_request_mirror_replaces_query_of_an_untaken_turn() {
+        // A turn that failed or was cancelled leaves its query untaken; the
+        // next `response.create` must replace it, not be ignored.
+        let mut mirror = WebSocketMirrorState::default();
+        let create = |q: &str| {
+            Message::Text(
+                format!(
+                    r#"{{"type":"response.create","input":[{{"role":"user","content":"{q}"}}]}}"#
+                )
+                .into(),
+            )
+        };
+        mirror.record_message(&create("first question"), false);
+        mirror.record_message(&create("second question"), false);
+        assert_eq!(mirror.request_query.as_deref(), Some("second question"));
+        // A message without a query leaves the current one in place.
+        mirror.record_message(
+            &Message::Text(r#"{"type":"session.update"}"#.to_string().into()),
+            false,
+        );
+        assert_eq!(mirror.request_query.as_deref(), Some("second question"));
     }
 
     #[test]

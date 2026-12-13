@@ -309,10 +309,16 @@ impl WebSocketMirrorState {
         max_event_bytes: usize,
     ) {
         let text = crate::extract::hooks::parsing::redact_secrets(&text);
-        if !collect_assistant_text && self.request_query.is_none() {
-            self.request_query = responses::extract_query_ws_message(&text)
+        // Each `response.create` starts a new turn, so its query replaces
+        // any earlier one. A turn that failed or was cancelled never had its
+        // query taken; keeping that query would pair it with the next turn.
+        if !collect_assistant_text {
+            if let Some(query) = responses::extract_query_ws_message(&text)
                 .map(|query| query.trim().to_string())
-                .filter(|query| !query.is_empty());
+                .filter(|query| !query.is_empty())
+            {
+                self.request_query = Some(query);
+            }
         }
         self.push_event_limited(text.clone(), max_event_bytes);
         if collect_assistant_text {
