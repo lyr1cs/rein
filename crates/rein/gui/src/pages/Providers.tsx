@@ -6,6 +6,7 @@ import { useProviders } from '../hooks/useApi';
 import FlowDiagram from './providers/FlowDiagram';
 import KeyCard from './providers/KeyCard';
 import RoleCard from './providers/RoleCard';
+import { RevealTimers } from './providers/revealTimers';
 import { ROLE_COPY } from './providers/copy';
 import { credentialName, groupByRole, roleStatus, summarize } from './providers/providersModel';
 
@@ -33,20 +34,18 @@ export default function Providers() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<Record<string, { value: string; until: number }>>({});
   const [revealErrors, setRevealErrors] = useState<Record<string, string>>({});
-  const timers = useRef<Record<string, number>>({});
+  const timers = useRef(new RevealTimers());
   const [showTables, setShowTables] = useState(false);
 
   // Plaintext lives only here; cleared on unmount and after the TTL.
   useEffect(() => {
     const t = timers.current;
-    return () => {
-      Object.values(t).forEach((id) => window.clearTimeout(id));
-    };
+    t.activate();
+    return () => t.dispose();
   }, []);
 
   const hide = useCallback((id: string) => {
-    window.clearTimeout(timers.current[id]);
-    delete timers.current[id];
+    timers.current.cancel(id);
     setRevealed((r) => {
       const next = { ...r };
       delete next[id];
@@ -59,13 +58,19 @@ export default function Providers() {
       hide(id);
       return;
     }
+    const t = timers.current;
+    // Ignore a second click while this key's reveal is still running.
+    if (!t.begin(id)) return;
     setRevealErrors((e) => ({ ...e, [id]: '' }));
     try {
       const res = await apiPost<{ id: string; value: string }>('/api/providers/reveal', { credential: id });
+      if (!t.isActive()) return;
       setRevealed((r) => ({ ...r, [id]: { value: res.value, until: Date.now() + REVEAL_TTL_MS } }));
-      timers.current[id] = window.setTimeout(() => hide(id), REVEAL_TTL_MS);
+      t.arm(id, REVEAL_TTL_MS, () => hide(id));
     } catch (err) {
-      setRevealErrors((e) => ({ ...e, [id]: describeError(err) }));
+      if (t.isActive()) setRevealErrors((e) => ({ ...e, [id]: describeError(err) }));
+    } finally {
+      t.end(id);
     }
   }, [revealed, hide]);
 

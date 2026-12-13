@@ -48,7 +48,7 @@ export default function Timeline() {
   const [to, setTo] = useState(defaultTo);
   const [limit, setLimit] = useState(50);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['timeline', from, to, limit],
     queryFn: () => {
       const params = new URLSearchParams();
@@ -132,6 +132,10 @@ export default function Timeline() {
         {isLoading ? (
           <div className="flex items-center justify-center py-20 text-[var(--text-muted)]">
             Loading...
+          </div>
+        ) : error && !data ? (
+          <div className="flex items-center justify-center py-20 text-sm text-[var(--hot)]">
+            Failed to load timeline: {error instanceof Error ? error.message : 'Unknown error'}
           </div>
         ) : events.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-[var(--text-muted)]">

@@ -398,7 +398,7 @@ export type FeedbackPayload =
 
 export interface DoctorCheck {
   name: string;
-  category: 'configuration' | 'runtime' | 'storage' | 'index' | 'queue' | 'network';
+  category: 'configuration' | 'runtime' | 'storage' | 'index' | 'queue' | 'network' | 'architecture';
   severity: 'info' | 'warning' | 'error';
   status: 'ok' | 'warn' | 'fail';
   fixable: boolean;

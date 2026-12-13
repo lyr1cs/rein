@@ -12,6 +12,7 @@ import {
   type LinkEndpoint as LinkEndpointGeneric,
 } from '../utils/forceGraph';
 import { timeAgo } from '../utils/time';
+import { nextSelectedMemoir } from '../utils/memoirSelection';
 import type { ConceptState } from '../api/types';
 
 /* ------------------------------------------------------------------ */
@@ -134,6 +135,8 @@ export default function Graph() {
   /* Show the loading overlay while the export is in-flight OR when the
    * underlying selected-memoir id is set but no data has arrived yet. */
   const graphLoading = exportQuery.isFetching && !exportQuery.data;
+  const exportError =
+    exportQuery.isError && !exportQuery.data ? errorMessage(exportQuery.error) : '';
 
   /* Auto-select the first memoir on the first successful directory fetch.
    * Side-effect — must be in an effect, not inline derivation, so subsequent
@@ -141,11 +144,16 @@ export default function Graph() {
    * legitimately sync external (react-query) data into local UI state. */
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
-    if (!selectedMemoir && memoirs.length > 0) {
+    const next = nextSelectedMemoir(
+      selectedMemoir,
+      memoirs.map((m) => m.name),
+      memoirsQuery.data !== undefined,
+    );
+    if (next !== selectedMemoir) {
       setSelectedNode(null);
-      setSelectedMemoir(memoirs[0].name);
+      setSelectedMemoir(next);
     }
-  }, [memoirs, selectedMemoir]);
+  }, [memoirs, memoirsQuery.data, selectedMemoir]);
   /* eslint-enable react-hooks/set-state-in-effect */
 
   const refreshGraph = useCallback(() => {
@@ -250,14 +258,19 @@ export default function Graph() {
    * stale state before a new fetch and on selection clear — both are
    * external-store synchronization, not derived state. */
   /* eslint-disable react-hooks/set-state-in-effect */
+  /* Keyed on the node id and revision, not the node object: a poll that
+   * replaces the object without changing this concept must not clear and
+   * refetch its state. */
+  const selectedNodeId = selectedNode?.id;
+  const selectedNodeRevision = selectedNode?.revision;
   useEffect(() => {
-    if (!selectedNode) {
+    if (!selectedNodeId) {
       setConceptState(null);
       return;
     }
     let cancelled = false;
     setConceptState(null);
-    getConceptState(selectedNode.id)
+    getConceptState(selectedNodeId)
       .then((state) => {
         if (!cancelled) setConceptState(state);
       })
@@ -265,7 +278,7 @@ export default function Graph() {
         if (!cancelled) setConceptState(null);
       });
     return () => { cancelled = true; };
-  }, [selectedNode]);
+  }, [selectedNodeId, selectedNodeRevision]);
   /* eslint-enable react-hooks/set-state-in-effect */
 
   /* ---- Search helpers ---- */
@@ -489,7 +502,13 @@ export default function Graph() {
             </div>
           )}
 
-          {!graphLoading && graphData.nodes.length === 0 && (
+          {!graphLoading && exportError && (
+            <div className="absolute inset-0 flex items-center justify-center z-10 text-[var(--hot)]">
+              <div className="text-center text-sm">Failed to load memoir: {exportError}</div>
+            </div>
+          )}
+
+          {!graphLoading && !exportError && graphData.nodes.length === 0 && (
             <div className="absolute inset-0 flex items-center justify-center z-10 text-[var(--text-muted)]">
               <div className="text-center">
                 <div className="text-lg mb-2">This memoir has no concepts yet.</div>

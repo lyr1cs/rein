@@ -54,6 +54,9 @@ export default function Connectors() {
       {error && (
         <div className="text-sm text-[var(--hot)]">{describeConnectorsError(error)}</div>
       )}
+      {revoke.error && (
+        <div className="text-sm text-[var(--hot)]">Revoke failed: {describeConnectorsError(revoke.error)}</div>
+      )}
 
       <div className="overflow-hidden border border-[var(--border)] bg-[var(--bg-primary)]">
         <table className="w-full text-left text-sm">

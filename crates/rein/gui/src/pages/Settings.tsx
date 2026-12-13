@@ -1,17 +1,11 @@
 import { useState, useEffect } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { apiPost } from '../api/client';
 import EyeToggle from '../components/EyeToggle';
 import { useDoctor, useServerVersion } from '../hooks/useApi';
 import type { DoctorCheck, DoctorReport } from '../api/types';
-
-const CATEGORY_LABELS: Record<DoctorCheck['category'], string> = {
-  configuration: 'Configuration',
-  runtime: 'Runtime',
-  storage: 'Storage',
-  index: 'Index',
-  queue: 'Queue',
-  network: 'Network',
-};
+import { categoryLabel, fixesToShow, syncCacheAfterSessionChange } from '../utils/doctor';
+import { readPollingSeconds, savePollingSeconds } from '../utils/polling';
 
 const SEVERITY_STYLES: Record<DoctorCheck['severity'], string> = {
   info: 'text-[var(--success)] bg-[var(--success)]/10 border-[var(--success)]/20',
@@ -28,10 +22,7 @@ const STATUS_STYLES: Record<'healthy' | 'degraded' | 'unhealthy', string> = {
 /* ── Settings page ──────────────────────────────────────────────── */
 
 export default function Settings() {
-  const [pollingInterval, setPollingInterval] = useState(() => {
-    const saved = localStorage.getItem('rein_polling_interval');
-    return saved ? parseInt(saved, 10) : 5;
-  });
+  const [pollingInterval, setPollingInterval] = useState(readPollingSeconds);
 
   const [token, setToken] = useState('');
 
@@ -41,18 +32,25 @@ export default function Settings() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [fixRunning, setFixRunning] = useState(false);
   const [fixError, setFixError] = useState<string | null>(null);
+  // Report returned by the fix run; the GET refetch below has no fix list.
+  const [fixReport, setFixReport] = useState<DoctorReport | null>(null);
+  const queryClient = useQueryClient();
   const { data: doctor, isLoading: doctorLoading, error: doctorError, refetch } = useDoctor();
   const { data: serverVersion } = useServerVersion();
 
   // Persist polling interval on change
   useEffect(() => {
-    localStorage.setItem('rein_polling_interval', String(pollingInterval));
+    savePollingSeconds(pollingInterval);
   }, [pollingInterval]);
 
   // Clear legacy client-side token storage; GUI now uses an HttpOnly cookie session.
   useEffect(() => {
-    sessionStorage.removeItem('rein_token');
-    localStorage.removeItem('rein_token');
+    try {
+      sessionStorage.removeItem('rein_token');
+      localStorage.removeItem('rein_token');
+    } catch {
+      // Storage unavailable: nothing to clear.
+    }
   }, []);
 
   async function applySessionToken() {
@@ -80,7 +78,7 @@ export default function Settings() {
       }
       setToken('');
       setAuthMessage('Browser session established.');
-      await refetch();
+      await syncCacheAfterSessionChange(queryClient, 'applied');
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : 'Failed to apply token');
     } finally {
@@ -108,7 +106,8 @@ export default function Settings() {
       }
       setToken('');
       setAuthMessage('Browser session cleared.');
-      await refetch();
+      setFixReport(null);
+      await syncCacheAfterSessionChange(queryClient, 'cleared');
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : 'Failed to clear session');
     } finally {
@@ -131,8 +130,10 @@ export default function Settings() {
     }
     setFixRunning(true);
     setFixError(null);
+    setFixReport(null);
     try {
-      await apiPost<DoctorReport>('/api/doctor', { fix: true });
+      const report = await apiPost<DoctorReport>('/api/doctor', { fix: true });
+      setFixReport(report);
       await refetch();
     } catch (error) {
       setFixError(error instanceof Error ? error.message : 'Failed to run doctor fix');
@@ -270,7 +271,10 @@ export default function Settings() {
             </div>
             <button
               type="button"
-              onClick={() => refetch()}
+              onClick={() => {
+                setFixReport(null);
+                void refetch();
+              }}
               className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-primary)] transition-colors"
             >
               Refresh
@@ -321,11 +325,11 @@ export default function Settings() {
                 </div>
               </div>
 
-              {doctor.fixes_applied && doctor.fixes_applied.length > 0 && (
+              {fixesToShow(fixReport, doctor).length > 0 && (
                 <div className="rounded-lg border border-[var(--accent)]/20 bg-[var(--accent)]/8 px-4 py-3 space-y-2">
                   <div className="text-xs uppercase tracking-wider text-[var(--text-muted)]">Fixes Applied</div>
                   <div className="space-y-1">
-                    {doctor.fixes_applied.map((fix, index) => (
+                    {fixesToShow(fixReport, doctor).map((fix, index) => (
                       <div key={`${fix}-${index}`} className="text-xs text-[var(--text-secondary)]">
                         {fix}
                       </div>
@@ -345,7 +349,7 @@ export default function Settings() {
                         {check.name}
                       </div>
                       <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                        {CATEGORY_LABELS[check.category]}
+                        {categoryLabel(check.category)}
                       </span>
                       <span className={`rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-wider ${SEVERITY_STYLES[check.severity]}`}>
                         {check.severity}

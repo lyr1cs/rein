@@ -4,6 +4,7 @@ import SynthesisCard from '../components/SynthesisCard';
 import type { RecallResult } from '../api/types';
 import { postSynthesisInteraction } from '../api/feedback';
 import { timeAgo } from '../utils/time';
+import { requeryMetadata } from '../utils/requeryMetadata';
 import {
   PRESET_QUERIES,
   clearRecentQueries,
@@ -178,6 +179,7 @@ export default function SynthesisLab() {
   useEffect(() => {
     if (debouncedQuery.length > 0) {
       startedAtRef.current = Date.now();
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- see comment above
       setElapsedMs(null);
     }
   }, [debouncedQuery, limit]);
@@ -246,22 +248,10 @@ export default function SynthesisLab() {
   // arrive.
   const lastQueryTypeRef = useRef<string | undefined>(undefined);
   const lastClusterIdRef = useRef<number | null | undefined>(undefined);
-
-  // External-state sync: when a fresh synthesis lands, latch the new id +
-  // arrival timestamp. We stamp arrival time once per synthesis_id so the
-  // gap measures user reading time, not API round-trip jitter.
-  useEffect(() => {
-    if (
-      synthesisId !== undefined &&
-      synthesisId !== lastSynthesisIdRef.current
-    ) {
-      lastSynthesisIdRef.current = synthesisId;
-      lastSynthesisAtRef.current = Date.now();
-      lastRecallIdRef.current = requestId;
-      lastQueryTypeRef.current = queryType;
-      lastClusterIdRef.current = clusterId;
-    }
-  }, [synthesisId, requestId, queryType, clusterId]);
+  // Size facts of the synthesis in scope, latched with its id so the requery
+  // event describes the synthesis the user left, not the next response.
+  const lastSourceCountRef = useRef<number | undefined>(undefined);
+  const lastSynthesisCharsRef = useRef<number | undefined>(undefined);
 
   // External-state sync: detect query commit and emit ImmediateRequery
   // BEFORE the new synthesis arrives. We compare against the previous
@@ -276,48 +266,53 @@ export default function SynthesisLab() {
     ) {
       const gap_ms = Date.now() - lastSynthesisAtRef.current;
       // Fire-and-forget — postSynthesisInteraction guards both ids.
-      // R7 F2: include query_type + cluster_id from the LATCHED refs so
-      // the bucket attribution matches the synthesis the user is leaving.
-      const lastQt = lastQueryTypeRef.current;
-      const lastCid = lastClusterIdRef.current;
+      // All metadata comes from the LATCHED refs so it describes the
+      // synthesis the user is leaving (R7 F2 bucket key included).
       void postSynthesisInteraction(
         lastSynthesisIdRef.current,
         lastRecallIdRef.current,
         { kind: 'immediate_requery', gap_ms },
-        typeof sourceCount === 'number' ||
-        typeof synthesisChars === 'number' ||
-        typeof lastQt === 'string' ||
-        typeof lastCid === 'number'
-          ? {
-              ...(typeof sourceCount === 'number'
-                ? { source_count: sourceCount }
-                : {}),
-              ...(typeof synthesisChars === 'number'
-                ? { synthesis_chars: synthesisChars }
-                : {}),
-              ...(typeof lastQt === 'string'
-                ? { query_type: lastQt }
-                : {}),
-              ...(typeof lastCid === 'number'
-                ? { cluster_id: lastCid }
-                : {}),
-            }
-          : undefined,
+        requeryMetadata({
+          sourceCount: lastSourceCountRef.current,
+          synthesisChars: lastSynthesisCharsRef.current,
+          queryType: lastQueryTypeRef.current,
+          clusterId: lastClusterIdRef.current,
+        }),
       );
       // Clear the latch so we only emit once per (prior synthesis,
       // new query) pair. The new synthesis will re-arm the refs on
-      // arrival via the effect above.
+      // arrival via the effect below.
       lastSynthesisIdRef.current = undefined;
       lastSynthesisAtRef.current = null;
       lastRecallIdRef.current = undefined;
     }
     lastDebouncedQueryRef.current = debouncedQuery;
-    // synthesisId/sourceCount/synthesisChars omitted from deps: the
-    // requery emission must NOT re-fire when a new synthesis lands,
-    // only when the user commits a NEW query. They're read at the
-    // moment of the requery for metadata fidelity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Only `debouncedQuery` drives this effect: the requery emission must
+    // NOT re-fire when a new synthesis lands, only when the user commits a
+    // NEW query. Everything else is read from refs.
   }, [debouncedQuery]);
+
+  // External-state sync: when a fresh synthesis lands, latch the new id +
+  // arrival timestamp. Declared after the requery effect so that, when the
+  // new query is answered from cache in the same render, the requery event
+  // is emitted for the old synthesis before this effect latches the new one.
+  // Arrival time is stamped once per synthesis_id so the gap measures user
+  // reading time, not API round-trip jitter.
+  useEffect(() => {
+    if (
+      synthesisId !== undefined &&
+      synthesisId !== lastSynthesisIdRef.current
+    ) {
+      lastSynthesisIdRef.current = synthesisId;
+      lastSynthesisAtRef.current = Date.now();
+      lastRecallIdRef.current = requestId;
+      lastQueryTypeRef.current = queryType;
+      lastClusterIdRef.current = clusterId;
+      lastSourceCountRef.current = sourceCount;
+      lastSynthesisCharsRef.current = synthesisChars;
+    }
+  }, [synthesisId, requestId, queryType, clusterId, sourceCount, synthesisChars]);
+
   const showBadge = !isInitialState && elapsedMs !== null;
   const latencyColor = error
     ? 'var(--hot)'

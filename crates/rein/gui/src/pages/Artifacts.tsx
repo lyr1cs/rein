@@ -61,7 +61,7 @@ export default function Artifacts() {
   const detailRequestRef = useRef(0);
   const appliedPageRef = useRef<string | null>(null);
 
-  const { data, isLoading, isFetching } = useArtifacts(ARTIFACT_PAGE_SIZE, offset);
+  const { data, isLoading, isFetching, error } = useArtifacts(ARTIFACT_PAGE_SIZE, offset);
 
   useEffect(() => () => detailAbortRef.current?.abort(), []);
 
@@ -153,6 +153,10 @@ export default function Artifacts() {
         {isLoading && artifacts.length === 0 ? (
           <div className="flex items-center justify-center py-20 text-[var(--text-muted)]">
             Loading...
+          </div>
+        ) : error && artifacts.length === 0 ? (
+          <div className="flex items-center justify-center py-20 text-sm text-[var(--hot)]">
+            Failed to load artifacts: {error instanceof Error ? error.message : 'Unknown error'}
           </div>
         ) : artifacts.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-[var(--text-muted)]">
@@ -259,6 +263,12 @@ export default function Artifacts() {
                 )}
               </div>
             ))}
+
+            {error && (
+              <div className="py-3 text-center text-xs text-[var(--hot)]">
+                Failed to load artifacts: {error instanceof Error ? error.message : 'Unknown error'}
+              </div>
+            )}
 
             {/* Load More */}
             {hasMore && (
